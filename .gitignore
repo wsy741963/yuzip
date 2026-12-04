@@ -1,0 +1,49 @@
+# ---- build output (regenerate with ./build.sh) ----
+dist/
+stage-x86/
+stage-arm/
+yuzip.fpk
+
+# ---- third-party downloads (fetched by build.sh --deps-only) ----
+workdir/deps/
+workdir/*.tar.xz
+workdir/fnpack
+workdir/extract*/
+workdir/x64extract/
+workdir/armextract/
+workdir/zxdump/
+workdir/sdk/
+workdir/t/
+workdir/yuzip/
+workdir/debs/
+workdir/trimjs-web-app.tgz
+
+# ---- local scratch ----
+/tmp/
+*.log
+*.pid
+
+# ---- python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- macOS ----
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+Icon?
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# ---- editors / OS misc ----
+.idea/
+.vscode/
+*.swp
+*~
+Thumbs.db
+desktop.ini

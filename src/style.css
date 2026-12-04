@@ -1,0 +1,34 @@
+:root{--bg:#f4f7fb;--card:#fff;--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;--accent:#2563eb;--accent2:#16a34a;--danger:#dc2626}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.app{max-width:960px;margin:0 auto;padding:0 18px 60px}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:18px 0;border-bottom:1px solid var(--line);margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:8px;font-size:20px}.logo{width:28px;height:28px;border-radius:7px}.tag{font-size:12px;color:var(--muted);background:#edf2ff;padding:2px 8px;border-radius:12px}
+.top-actions{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--danger)}.dot.online{background:var(--accent2)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.card-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:14px;gap:12px}.card-head h2{margin:0;font-size:16px}.card-head small{color:var(--muted)}
+.path-row,.src-row,.extract-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,select,button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff;color:var(--ink)}
+input[type=text]{flex:1;min-width:220px}
+button{cursor:pointer;border-color:var(--line)}button:hover{border-color:var(--accent)}
+.primary{background:var(--accent);color:#fff;border-color:var(--accent)}.primary:hover{background:#1d4ed8}.primary:disabled{opacity:.45;cursor:not-allowed}
+.ghost{background:#f9fafb}.wide{width:100%;margin-top:14px;padding:10px}
+.muted{color:var(--muted);font-size:12px}
+.open-actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-top:14px}.grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.chip{background:#eef2ff;color:#3730a3;border-radius:12px;padding:3px 10px;font-size:12px}.chip span{cursor:pointer;margin-left:6px;color:#818cf8}
+.filelist{border:1px solid var(--line);border-radius:8px;max-height:260px;overflow:auto}.file-row{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid #f1f5f9;font-size:13px}.file-row:last-child{border-bottom:0}.file-row>span:first-of-type{flex:1;word-break:break-all}.file-row .bad{color:#b45309}
+.extract-row{margin-top:12px}.extract-row label{display:flex;align-items:center;gap:6px;font-size:13px}
+.progress{height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden}#progress-bar{height:100%;width:0;background:var(--accent);transition:width .2s}
+pre{background:#0f172a;color:#cbd5e1;border-radius:8px;padding:12px;max-height:220px;overflow:auto;font-size:12px;white-space:pre-wrap}
+.task-actions{display:flex;align-items:center;gap:10px;margin-top:10px}
+
+/* Floating message: the task card can be hidden when a hint is needed. */
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+  max-width: min(560px, 90vw); padding: 10px 16px; border-radius: 10px;
+  background: rgba(20, 22, 40, .92); color: #f4f6fb; font-size: 13px;
+  line-height: 1.5; box-shadow: 0 8px 24px rgba(0,0,0,.28); z-index: 50;
+  white-space: pre-wrap;
+}

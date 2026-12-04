@@ -1,0 +1,85 @@
+#!/bin/bash
+# yuzip 服务控制脚本（fnOS cmd/main 规范：start / stop / status / restart）
+set -u
+
+# fnOS 会注入这些变量；未注入时（本地调试）给出安全默认值，避免写到 / 根目录。
+TRIM_APPDEST="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)}"
+TRIM_PKGVAR="${TRIM_PKGVAR:-/tmp/yuzip-var}"
+export TRIM_APPDEST TRIM_PKGVAR
+mkdir -p "$TRIM_PKGVAR" 2>/dev/null
+
+LOG_FILE="${TRIM_PKGVAR}/info.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+
+PID=""
+if [ -f "$PID_FILE" ]; then
+  PID=$(cat "$PID_FILE" 2>/dev/null)
+fi
+
+running() {
+  [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null
+}
+
+start() {
+  if running; then
+    echo "yuzip is already running (pid $PID)"
+    return 0
+  fi
+  export PATH="/var/apps/python312/target/bin:/usr/local/bin:$PATH"
+  export PYTHONDONTWRITEBYTECODE=1
+  export PYTHONUNBUFFERED=1
+  local PY
+  PY=$(command -v python3 || true)
+  if [ -z "$PY" ]; then
+    echo "python3 not found (install_dep_apps=python312 required)"
+    return 1
+  fi
+  cd "$TRIM_APPDEST" || return 1
+  nohup "$PY" "$TRIM_APPDEST/app/server.py" >> "$LOG_FILE" 2>&1 &
+  PID=$!
+  echo "$PID" > "$PID_FILE"
+  sleep 1
+  if ! running; then
+    echo "yuzip failed to start, see $LOG_FILE"
+    rm -f "$PID_FILE"
+    return 1
+  fi
+  echo "yuzip started (pid $PID)"
+  return 0
+}
+
+stop() {
+  if running; then
+    kill "$PID" 2>/dev/null
+    for _ in 1 2 3 4 5; do
+      running || break
+      sleep 1
+    done
+    if running; then
+      kill -9 "$PID" 2>/dev/null
+    fi
+    echo "yuzip stopped"
+  else
+    echo "yuzip is not running"
+  fi
+  rm -f "$PID_FILE"
+  return 0
+}
+
+status() {
+  if running; then
+    echo "yuzip is running (pid $PID)"
+    return 0
+  fi
+  rm -f "$PID_FILE"
+  echo "yuzip is not running"
+  return 3
+}
+
+case "${1:-}" in
+  start)   start;   exit $? ;;
+  stop)    stop;    exit $? ;;
+  status)  status;  exit $? ;;
+  restart) stop; start; exit $? ;;
+  *)       echo "Usage: $0 {start|stop|status|restart}"; exit 1 ;;
+esac

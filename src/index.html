@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>压缩软件 yuzip</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand"><img class="logo" src="images/icon_64.png" alt="" width="28" height="28"><b>yuzip</b><span class="tag">fnOS 原生压缩工具</span></div>
+    <div class="top-actions">
+      <button id="btn-refresh" class="ghost" title="刷新配置">↻</button>
+      <span id="status-dot" class="dot offline"></span><span id="status-text">连接中…</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card" id="open-card">
+      <div class="card-head"><h2>打开的文件</h2><small id="path-hint">若从文件管理器右键打开，路径会自动出现在这里</small></div>
+      <div class="path-row">
+        <input id="open-path" type="text" placeholder="例如 /vol1/1000/文档/资料.zip（也可粘贴路径）">
+        <button id="btn-pick" class="ghost" hidden>浏览…</button>
+        <button id="btn-list" class="primary">列出内容</button>
+      </div>
+      <div class="open-actions">
+        <label>文件名编码 <select id="codepage"></select></label>
+        <label>密码（加密包） <input id="password" type="password" placeholder="留空表示无密码" autocomplete="off"></label>
+        <button id="btn-extract" class="primary" disabled>解压到这里</button>
+        <span class="muted">乱码包请选择 GBK / BIG5 / SHIFT-JIS 后重新列出</span>
+      </div>
+    </section>
+
+    <section class="card" id="list-card" hidden>
+      <div class="card-head"><h2>压缩包内容</h2><small id="list-summary"></small></div>
+      <div class="filelist" id="filelist"></div>
+      <div class="extract-row">
+        <label>解压到 <input id="extract-dest" type="text" placeholder="留空 = 压缩包旁的同名文件夹"></label>
+        <label>线程数 <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
+        <label><input type="checkbox" id="overwrite"> 覆盖已有文件</label>
+        <button id="btn-extract2" class="primary" disabled>解压选中/全部</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h2>创建压缩包</h2><small>支持分批添加路径，分卷与多线程</small></div>
+      <div class="src-row">
+        <input id="src-path" type="text" placeholder="要压缩的文件或目录路径，多个用英文逗号分隔">
+        <button id="btn-pick-src" class="ghost" hidden>浏览…</button>
+        <button id="btn-add-src" class="ghost">添加</button>
+      </div>
+      <div class="chips" id="src-chips"></div>
+      <div class="grid">
+        <label>格式 <select id="archive-fmt"></select></label>
+        <label>压缩级别 <select id="level"><option value="1">1 最快</option><option value="3">3</option><option value="6" selected>6 标准</option><option value="9">9 最小</option></select></label>
+        <label>线程数 <select id="ar-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
+        <label>分卷大小 <select id="volume"><option value="0" selected>不分卷</option><option value="10m">10 MB</option><option value="50m">50 MB</option><option value="100m">100 MB</option><option value="500m">500 MB</option><option value="1g">1 GB</option><option value="4g">4 GB (FAT32)</option></select></label>
+        <label>密码（可选） <input id="archive-password" type="password" placeholder="留空不加密" autocomplete="off"></label>
+        <label>输出文件 <input id="archive-out" type="text" placeholder="留空自动生成（与源文件同目录）"></label>
+        <label>文件名编码 <select id="archive-codepage">
+          <option value="utf-8" selected>UTF-8（通用）</option>
+          <option value="gbk">GBK / CP936（简体中文，仅 ZIP）</option>
+        </select></label>
+      </div>
+      <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
+    </section>
+
+    <section class="card" id="task-card" hidden>
+      <div class="card-head"><h2>任务进度</h2><small id="task-title"></small></div>
+      <div class="progress"><div id="progress-bar"></div></div>
+      <pre id="task-log"></pre>
+      <div class="task-actions"><button id="btn-cancel" class="ghost">取消任务</button><span id="task-result"></span></div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
