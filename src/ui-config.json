@@ -9,6 +9,21 @@
             "gatewaySocket": "app.sock",
             "url": "/app/yuzip/",
             "allUsers": true,
+            "control": {
+                "fullUrlPerm": "hidden",
+                "pathPerm": "hidden",
+                "accessPerm": "readonly"
+            }
+        },
+        "yuzip.Open": {
+            "title": "用雨压缩打开",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "",
+            "gatewayPrefix": "/app/yuzip",
+            "gatewaySocket": "app.sock",
+            "url": "/app/yuzip/",
+            "allUsers": true,
             "fileTypes": [
                 "zip", "7z", "rar", "rar5", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
                 "zst", "tzst", "lzma", "lz", "lzh", "arj", "cab", "iso", "wim", "ar", "deb",

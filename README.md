@@ -8,13 +8,20 @@
 
 | | |
 |---|---|
-| **原生文件关联** | 在 `app/ui/config` 注册文件入口，`fileTypes` 覆盖 47 种扩展名。文件管理器右键 →「打开方式」→「雨压缩」，fnOS 自动追加 `?path=/vol1/...`，页面直接列出包内内容 |
+| **原生文件关联** | 在 `app/ui/config` 注册两个入口：桌面可见的 `yuzip.Application`，以及 `noDisplay` 的 `yuzip.Open`（`fileTypes` 覆盖 47 种扩展名）专做右键关联。文件管理器右键 →「打开方式」→「雨压缩」，fnOS 自动追加 `?path=/vol1/...`，页面直接列出包内内容 |
 | **全格式解压** | 7z、ZIP/GZ/BZ2/XZ/ZST、RAR/RAR5、TAR 全家、ISO、CAB、ARJ、LZH、RPM、DEB、CPIO、WIM、MSI、CHM、NSIS、SquashFS、DMG 等 7-Zip 支持的全部格式 |
 | **分卷** | 读取 `.001/.002`、`.z01`、`.part1.rar`；创建时可选 10 MB – 4 GB 分卷，结束时报告分卷数量 |
 | **乱码修复** | ZIP 文件名非 UTF-8 时自动探测并还原（默认 GBK），也可手动指定 GBK / BIG5 / SHIFT-JIS / CP949 / CP437 / CP850；压缩时能反向输出 GBK 文件名，给 Windows 用户打开不乱码 |
 | **多线程** | `-mmt` 全流程多线程，可选 1/2/4/8/16 或自动 |
 | **后台任务** | 压缩/解压跑在子线程，前端轮询进度与日志，可随时取消（会终止子进程并清理半成品） |
+| **三页分离** | 顶部「解压 / 压缩 / 密码库」三个标签页，压缩与解压不再挤在同一屏 |
+| **密码库** | 常用解压密码可保存、查看、删除；打开或解压加密包时自动套用，不必每次手输。按网关用户（`X-Trim-Userid`）隔离，落盘 `TRIM_PKGVAR/passwords.json`，权限 `0600` |
+| **按需要密码** | 只有 7-Zip 真的报密码错误时才弹框；未加密的包全程不出现密码输入 |
 | **安全** | 只接受 `/volN/...`、realpath 双侧校验、成员路径逐段过滤、按网关用户 uid 走 `trim.file.checkUserACL`，且**失败一律拒绝** |
+
+## 更新日志
+
+各版本的详细改动见 [CHANGELOG.md](CHANGELOG.md)；`manifest` 里的 `change_log` 只保留应用中心展示用的精简版。
 
 ## 安装
 
@@ -54,12 +61,12 @@ fnpack build -d stage-x86          # 去掉 --nosign 即签名
 
 ## 测试
 
-`tests-regress.py` 有 57 项功能回归（各格式压缩/解压、分卷、密码、GBK、按成员解压、路径穿越与越界拒绝）。它不依赖 fnOS，任何平台的 7-Zip CLI 都能跑：
+`tests-regress.py` 有 68 项功能回归（各格式压缩/解压、分卷、密码、GBK、按成员解压、路径穿越与越界拒绝、密码库与按需弹框）。它不依赖 fnOS，任何平台的 7-Zip CLI 都能跑：
 
 ```bash
 YUZIP_7Z=/path/to/7zz python3 tests-regress.py
 # 默认 /tmp/7zmac/7zz；可用 YUZIP_TMP 换测试目录
-# 期望输出：57 pass, 0 fail
+# 期望输出：68 pass, 0 fail
 ```
 
 ## 项目结构

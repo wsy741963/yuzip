@@ -8,72 +8,147 @@
 </head>
 <body>
 <div class="app">
+  <!-- No in-page title: the fnOS window chrome already shows the app name. -->
   <header class="topbar">
-    <div class="brand"><img class="logo" src="images/icon_64.png" alt="" width="28" height="28"><b>yuzip</b><span class="tag">fnOS 原生压缩工具</span></div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="extract" role="tab">解压</button>
+      <button class="tab" data-tab="create" role="tab">压缩</button>
+      <button class="tab" data-tab="vault" role="tab">密码库</button>
+    </nav>
     <div class="top-actions">
-      <button id="btn-refresh" class="ghost" title="刷新配置">↻</button>
+      <button id="btn-refresh" class="ghost icon" title="刷新">↻</button>
       <span id="status-dot" class="dot offline"></span><span id="status-text">连接中…</span>
     </div>
   </header>
 
   <main>
-    <section class="card" id="open-card">
-      <div class="card-head"><h2>打开的文件</h2><small id="path-hint">若从文件管理器右键打开，路径会自动出现在这里</small></div>
-      <div class="path-row">
-        <input id="open-path" type="text" placeholder="例如 /vol1/1000/文档/资料.zip（也可粘贴路径）">
-        <button id="btn-pick" class="ghost" hidden>浏览…</button>
-        <button id="btn-list" class="primary">列出内容</button>
-      </div>
-      <div class="open-actions">
-        <label>文件名编码 <select id="codepage"></select></label>
-        <label>密码（加密包） <input id="password" type="password" placeholder="留空表示无密码" autocomplete="off"></label>
-        <button id="btn-extract" class="primary" disabled>解压到这里</button>
-        <span class="muted">乱码包请选择 GBK / BIG5 / SHIFT-JIS 后重新列出</span>
-      </div>
+    <!-- ================= 解压 ================= -->
+    <section class="panel" id="panel-extract">
+      <section class="card">
+        <div class="card-head"><h2>选择压缩包</h2><small id="path-hint">从文件管理器右键「用雨压缩打开」会自动填入</small></div>
+        <div class="path-row">
+          <input id="open-path" type="text" placeholder="压缩包路径，例如 /vol1/1000/文档/资料.zip">
+          <button id="btn-pick" class="ghost" hidden>浏览…</button>
+          <button id="btn-list" class="primary">打开</button>
+        </div>
+        <div class="open-actions">
+          <label>文件名编码
+            <select id="codepage"></select>
+          </label>
+          <span class="muted">仅旧版 ZIP 乱码时需调整</span>
+        </div>
+      </section>
+
+      <section class="card" id="list-card" hidden>
+        <div class="card-head">
+          <h2>包内文件</h2>
+          <small id="list-summary"></small>
+        </div>
+        <div class="list-tools">
+          <label class="check"><input type="checkbox" id="sel-all"> 全选</label>
+          <span class="muted" id="sel-count">未选择时解压全部内容</span>
+        </div>
+        <div class="filelist" id="filelist"></div>
+        <div class="extract-row">
+          <label class="grow">解压到
+            <input id="extract-dest" type="text" placeholder="留空则解压到包旁的同名文件夹">
+          </label>
+          <button id="btn-pick-dest" class="ghost" hidden>浏览…</button>
+        </div>
+        <div class="extract-row">
+          <label>线程数
+            <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
+          </label>
+          <label class="check"><input type="checkbox" id="overwrite"> 覆盖已有文件</label>
+          <label class="check"><input type="checkbox" id="save-pwd" checked> 记住密码</label>
+          <button id="btn-extract" class="primary" disabled>开始解压</button>
+        </div>
+      </section>
     </section>
 
-    <section class="card" id="list-card" hidden>
-      <div class="card-head"><h2>压缩包内容</h2><small id="list-summary"></small></div>
-      <div class="filelist" id="filelist"></div>
-      <div class="extract-row">
-        <label>解压到 <input id="extract-dest" type="text" placeholder="留空 = 压缩包旁的同名文件夹"></label>
-        <label>线程数 <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
-        <label><input type="checkbox" id="overwrite"> 覆盖已有文件</label>
-        <button id="btn-extract2" class="primary" disabled>解压选中/全部</button>
-      </div>
+    <!-- ================= 压缩 ================= -->
+    <section class="panel" id="panel-create" hidden>
+      <section class="card">
+        <div class="card-head"><h2>要压缩的内容</h2><small>可分批添加多个文件或文件夹</small></div>
+        <div class="src-row">
+          <input id="src-path" type="text" placeholder="文件或文件夹路径，多个用英文逗号分隔">
+          <button id="btn-pick-src" class="ghost" hidden>浏览…</button>
+          <button id="btn-add-src" class="ghost">添加</button>
+        </div>
+        <div class="chips" id="src-chips"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><h2>压缩设置</h2><small></small></div>
+        <div class="grid">
+          <label>格式 <select id="archive-fmt"></select></label>
+          <label>压缩级别
+            <select id="level"><option value="1">1 最快</option><option value="3">3</option><option value="6" selected>6 标准</option><option value="9">9 最小</option></select>
+          </label>
+          <label>线程数
+            <select id="ar-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
+          </label>
+          <label>分卷大小
+            <select id="volume"><option value="0" selected>不分卷</option><option value="10m">10 MB</option><option value="50m">50 MB</option><option value="100m">100 MB</option><option value="500m">500 MB</option><option value="1g">1 GB</option><option value="4g">4 GB (FAT32)</option></select>
+          </label>
+          <label>文件名编码
+            <select id="archive-codepage">
+              <option value="utf-8" selected>UTF-8（通用）</option>
+              <option value="gbk">GBK / CP936（简体中文，仅 ZIP）</option>
+            </select>
+          </label>
+          <label>输出文件 <input id="archive-out" type="text" placeholder="留空自动生成"></label>
+        </div>
+        <div class="grid">
+          <label>加密密码（可选） <input id="archive-password" type="password" placeholder="留空则不加密" autocomplete="new-password"></label>
+          <label class="check inline"><input type="checkbox" id="save-archive-pwd"> 同时存入密码库</label>
+        </div>
+        <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
+      </section>
     </section>
 
-    <section class="card">
-      <div class="card-head"><h2>创建压缩包</h2><small>支持分批添加路径，分卷与多线程</small></div>
-      <div class="src-row">
-        <input id="src-path" type="text" placeholder="要压缩的文件或目录路径，多个用英文逗号分隔">
-        <button id="btn-pick-src" class="ghost" hidden>浏览…</button>
-        <button id="btn-add-src" class="ghost">添加</button>
-      </div>
-      <div class="chips" id="src-chips"></div>
-      <div class="grid">
-        <label>格式 <select id="archive-fmt"></select></label>
-        <label>压缩级别 <select id="level"><option value="1">1 最快</option><option value="3">3</option><option value="6" selected>6 标准</option><option value="9">9 最小</option></select></label>
-        <label>线程数 <select id="ar-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select></label>
-        <label>分卷大小 <select id="volume"><option value="0" selected>不分卷</option><option value="10m">10 MB</option><option value="50m">50 MB</option><option value="100m">100 MB</option><option value="500m">500 MB</option><option value="1g">1 GB</option><option value="4g">4 GB (FAT32)</option></select></label>
-        <label>密码（可选） <input id="archive-password" type="password" placeholder="留空不加密" autocomplete="off"></label>
-        <label>输出文件 <input id="archive-out" type="text" placeholder="留空自动生成（与源文件同目录）"></label>
-        <label>文件名编码 <select id="archive-codepage">
-          <option value="utf-8" selected>UTF-8（通用）</option>
-          <option value="gbk">GBK / CP936（简体中文，仅 ZIP）</option>
-        </select></label>
-      </div>
-      <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
+    <!-- ================= 密码库 ================= -->
+    <section class="panel" id="panel-vault" hidden>
+      <section class="card">
+        <div class="card-head"><h2>常用密码</h2><small>密码只保存在本机，仅当前账号可见</small></div>
+        <div class="vault-add">
+          <input id="vault-pass" type="password" placeholder="密码" autocomplete="new-password">
+          <input id="vault-label" type="text" placeholder="备注，例如「公司资料包」">
+          <button id="btn-vault-add" class="primary">保存</button>
+        </div>
+        <div class="vault-list" id="vault-list"></div>
+      </section>
     </section>
 
+    <!-- ================= 任务 ================= -->
     <section class="card" id="task-card" hidden>
-      <div class="card-head"><h2>任务进度</h2><small id="task-title"></small></div>
+      <div class="card-head"><h2 id="task-title">任务进度</h2><small id="task-result"></small></div>
       <div class="progress"><div id="progress-bar"></div></div>
       <pre id="task-log"></pre>
-      <div class="task-actions"><button id="btn-cancel" class="ghost">取消任务</button><span id="task-result"></span></div>
+      <div class="task-actions"><button id="btn-cancel" class="ghost">取消任务</button></div>
     </section>
   </main>
 </div>
+
+<!-- Password prompt: only opened when an archive actually needs one. -->
+<div class="modal" id="pwd-modal" hidden>
+  <div class="modal-box">
+    <h3 id="pwd-title">需要密码</h3>
+    <p class="muted" id="pwd-desc">该压缩包已加密，请输入解压密码。</p>
+    <input id="pwd-input" type="password" placeholder="解压密码" autocomplete="off">
+    <div class="pwd-saved" id="pwd-saved-wrap" hidden>
+      <label>从密码库选择
+        <select id="pwd-saved"></select>
+      </label>
+    </div>
+    <label class="check"><input type="checkbox" id="pwd-remember" checked> 记住这个密码</label>
+    <div class="modal-actions">
+      <button id="pwd-cancel" class="ghost">取消</button>
+      <button id="pwd-ok" class="primary">确定</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 <script type="module" src="app.js"></script>
 </body>

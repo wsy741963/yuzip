@@ -60,8 +60,22 @@ def json_response(handler, code, obj):
     handler.wfile.write(body)
 
 
-def error(handler, code, message):
-    json_response(handler, code, {"ok": False, "error": message})
+def error(handler, code, message, **extra):
+    payload = {"ok": False, "error": message}
+    payload.update(extra)
+    json_response(handler, code, payload)
+
+
+class PasswordRequired(Exception):
+    """Raised when an archive's contents are unreadable without a password.
+
+    Carries a flag so the front end can turn this into a password prompt
+    instead of a plain red error line.
+    """
+
+    def __init__(self, message, encrypted=True):
+        super(PasswordRequired, self).__init__(message)
+        self.encrypted = encrypted
 
 
 def read_json(handler):
@@ -238,6 +252,134 @@ def mask_secrets(argv):
         else:
             out.append(arg)
     return " ".join(out)
+
+
+# ---------------------------------------------------------------------------
+# password vault
+# ---------------------------------------------------------------------------
+# Saved extraction passwords, so a repeated archive does not have to be typed
+# again. Stored per gateway user, 0600, never echoed back to the browser in
+# clear text.
+
+VAULT_FILE = os.environ.get("YUZIP_VAULT", os.path.join(
+    os.environ.get("TRIM_PKGVAR") or os.environ.get("TRIM_APPDATA") or APPDEST,
+    "passwords.json"))
+VAULT_LOCK = threading.Lock()
+VAULT_MAX = 200
+
+
+def _vault_load():
+    try:
+        with open(VAULT_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _vault_save(data):
+    directory = os.path.dirname(VAULT_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = VAULT_FILE + ".tmp"
+    # Create with 0600 from the start: the file holds plain passwords.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, VAULT_FILE)
+    try:
+        os.chmod(VAULT_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def _vault_key(uid):
+    return str(uid or 0)
+
+
+def vault_list(uid):
+    """Saved password entries for one user (passwords included: the user owns them)."""
+    with VAULT_LOCK:
+        items = _vault_load().get(_vault_key(uid)) or []
+    return [it for it in items if isinstance(it, dict) and it.get("password")]
+
+
+def vault_remember(uid, password, label="", path=""):
+    """Store a password once; updating the label/path when it already exists."""
+    password = (password or "").strip()
+    if not password:
+        return False
+    with VAULT_LOCK:
+        data = _vault_load()
+        key = _vault_key(uid)
+        items = data.get(key) or []
+        entry = None
+        for it in items:
+            if isinstance(it, dict) and it.get("password") == password:
+                entry = it
+                break
+        if entry is None:
+            entry = {"id": uuid.uuid4().hex[:10], "password": password,
+                     "label": (label or "未命名").strip(), "path": path or "",
+                     "created": int(time.time())}
+            items.append(entry)
+        else:
+            if label:
+                entry["label"] = label.strip()
+            if path:
+                entry["path"] = path
+        data[key] = items[-VAULT_MAX:]
+        _vault_save(data)
+    return True
+
+
+def vault_forget(uid, entry_id):
+    with VAULT_LOCK:
+        data = _vault_load()
+        key = _vault_key(uid)
+        items = [it for it in (data.get(key) or [])
+                 if not (isinstance(it, dict) and it.get("id") == entry_id)]
+        data[key] = items
+        _vault_save(data)
+    return True
+
+
+def vault_unlock(uid, path):
+    """Try every saved password against an archive until one lists it.
+
+    Returns the working password or "" — this is what makes "already configured
+    passwords can be picked directly" work without asking the user again.
+    """
+    if not path:
+        return ""
+    items = vault_list(uid)
+    if not items:
+        return ""
+    # Entries tied to this exact path first, then everything else.
+    items.sort(key=lambda it: 0 if it.get("path") == path else 1)
+    for it in items:
+        pwd = it.get("password") or ""
+        try:
+            if _password_opens(path, pwd):
+                return pwd
+        except Exception:
+            continue
+    return ""
+
+
+def _password_opens(path, password):
+    """Cheap probe: does this password let 7-Zip read the archive at all?"""
+    try:
+        wrapper = tar_wrapper(path)
+        if wrapper:
+            return False
+        rc, out = run7z(["t", "-p%s" % password, "-bso0", "-bsp0", "--", path], timeout=25)
+        lowered = (out or "").lower()
+        if "wrong password" in lowered or "enter password" in lowered:
+            return False
+        return rc == 0
+    except Exception:
+        return False
 
 
 def run7z(args, job=None, timeout=None):
@@ -531,6 +673,9 @@ def job_view(jid):
             "id": job["id"], "kind": job["kind"], "done": job["done"],
             "ok": job["ok"], "progress": job["progress"],
             "log": job["log"][-60:], "error": job["error"], "result": job["result"],
+            # Set when the archive needs a password: the UI then prompts
+            # instead of showing a bare error.
+            "needPassword": job.get("needPassword", False),
         }
 
 
@@ -541,6 +686,10 @@ def worker(jid, fn, params):
         job["result"] = result
         job["ok"] = True
         job["progress"] = 100
+    except PasswordRequired as exc:
+        job["error"] = str(exc)
+        job["needPassword"] = True
+        log("job %s needs password" % jid)
     except Exception as exc:
         if job.get("cancelled"):
             job["error"] = "任务已取消"
@@ -565,8 +714,15 @@ def do_list(job, params):
     if allowed is False:
         raise ValueError("当前用户没有读取该文件的权限")
     codec = params.get("codepage") or ""
-    largs = ["l", "-slt"]
     lpassword = params.get("password") or ""
+    auto_unlocked = False
+    if not lpassword and params.get("useVault", True):
+        # No password typed yet: reuse one the user already saved for this
+        # archive instead of prompting again.
+        saved = vault_unlock(uid, path)
+        if saved:
+            lpassword, auto_unlocked = saved, True
+    largs = ["l", "-slt"]
     if lpassword:
         largs.append("-p%s" % lpassword)
     wrapper = tar_wrapper(path)
@@ -578,7 +734,10 @@ def do_list(job, params):
         rc, out = run7z(largs, job=job)
     lowered = (out or "").lower()
     if "enter password" in lowered or "wrong password" in lowered:
-        raise ValueError("该压缩包已加密（含文件名），请填写密码后再列出")
+        if auto_unlocked:
+            # The saved password no longer fits: fall through to asking.
+            raise PasswordRequired("保存的密码打不开这个压缩包，请输入密码")
+        raise PasswordRequired("该压缩包已加密（含文件名），需要密码才能列出内容")
     if rc != 0 and not parse_7z_listing(out):
         raise RuntimeError("7-Zip 无法读取压缩包（可能需要密码或分卷不完整）")
     entries = parse_7z_listing(out)
@@ -594,6 +753,10 @@ def do_list(job, params):
         "zip": is_zip(path), "codepage": codec,
         "suggestCodepage": any(e.get("Garbled") for e in entries) and is_zip(path),
         "output": out[-4000:],
+        # Tell the front end a vault password was used so it can show a hint
+        # and offer the value in the dropdown.
+        "autoUnlocked": auto_unlocked,
+        "usedPassword": lpassword if auto_unlocked else "",
     }
 
 
@@ -759,7 +922,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password):
     if p2.returncode != 0:
         lowered = out.lower()
         if "wrong password" in lowered or "enter password" in lowered:
-            raise RuntimeError("密码错误或压缩包已损坏，请检查密码后重试")
+            raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）" % p2.returncode)
     return {"dest": dest, "method": "7zzs-tar-stream", "output": out[-4000:]}
 
@@ -792,6 +955,10 @@ def do_extract(job, params):
 
     codec = params.get("codepage") or ""
     password = params.get("password") or ""
+    if not password and params.get("useVault", True):
+        saved = vault_unlock(uid, path)
+        if saved:
+            password = saved
     overwrite = bool(params.get("overwrite"))
     threads = params.get("threads")
     try:
@@ -835,7 +1002,7 @@ def do_extract(job, params):
     if rc != 0:
         lowered = (out or "").lower()
         if "wrong password" in lowered or "enter password" in lowered or "data error" in lowered:
-            raise RuntimeError("密码错误或压缩包已损坏，请检查密码后重试")
+            raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）。若因文件名乱码，请在列表中切换编码后重试；若因加密请填写密码。" % rc)
     return {"dest": dest, "method": "7zzs", "output": out[-4000:]}
 
@@ -1138,11 +1305,41 @@ class Handler(BaseHTTPRequestHandler):
                    "proc": None, "procs": [], "cancelled": False}
             try:
                 result = do_list(job, data)
+            except PasswordRequired as exc:
+                error(self, 401, str(exc), needPassword=True)
+                return
             except Exception as exc:
                 error(self, 400, str(exc))
                 return
             result["ok"] = True
             json_response(self, 200, result)
+            return
+
+        if path == "/api/vault":
+            action = data.get("action") or "list"
+            uid = data.get("uid")
+            try:
+                if action == "list":
+                    items = vault_list(uid)
+                elif action == "save":
+                    vault_remember(uid, data.get("password"), data.get("label"),
+                                   data.get("path"))
+                    items = vault_list(uid)
+                elif action == "delete":
+                    vault_forget(uid, data.get("id"))
+                    items = vault_list(uid)
+                else:
+                    error(self, 400, "未知操作: %s" % action)
+                    return
+            except Exception as exc:
+                error(self, 500, "密码库操作失败: %s" % exc)
+                return
+            # Passwords are only ever sent back to the owning gateway user.
+            safe = [{"id": it.get("id"), "label": it.get("label"),
+                     "path": it.get("path"), "password": it.get("password")}
+                    for it in items]
+            json_response(self, 200, {"ok": True, "items": safe,
+                                      "defaults": uid})
             return
 
         routes = {"/api/extract": do_extract, "/api/archive": do_archive}

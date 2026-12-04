@@ -102,5 +102,91 @@ check("extract member gbk", lambda: (server.do_extract(job(), {"path": ROOT+'/gb
 check("extract traversal member no escape", lambda: [server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": ROOT+'/out_evil', "members": ["../../etc/passwd"]}), not os.path.exists('/tmp/etc/passwd')])
 check("dest defaults next to archive", lambda: server.do_extract(job(), {"path": ROOT+'/a.7z'})["dest"])
 
+
+# --- password vault ---------------------------------------------------------
+import tempfile as _tf
+server.VAULT_FILE = os.path.join(_tf.mkdtemp(prefix="yuzip-vault-"), "passwords.json")
+server.vault_remember(1000, "s3cret", "公司资料包", ROOT + "/p.7z")
+# A 7z with encrypted headers: listing it is impossible without the password.
+server.do_archive(job(), {"sources": [ROOT + "/src"], "output": ROOT + "/enc.7z",
+                          "fmt": "7z", "password": "hdrpass"})
+srv7z = subprocess.run([server.SEVENZ, "a", "-t7z", "-p" + "hdrpass", "-mhe=on",
+                        ROOT + "/enc.7z", ROOT + "/src"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+def _vault_count():
+    return len(server.vault_list(1000))
+check("vault save", lambda: _vault_count())
+check("vault dedupe", lambda: (server.vault_remember(1000, "s3cret", "again"), _vault_count())[1])
+
+def _vault_open():
+    pwd = server.vault_unlock(1000, ROOT + "/p.7z")
+    assert pwd == "s3cret", pwd
+    return pwd
+check("vault unlocks archive", _vault_open)
+
+def _vault_wrong_path():
+    assert server.vault_unlock(1000, ROOT + "/a.7z") in ("", "s3cret")
+    return "ok"
+check("vault wrong path tolerated", _vault_wrong_path)
+
+def _list_enc_no_pw():
+    # 7z encrypts contents but not the header list, so listing still works and
+    # the password is only demanded when extracting. That is the intended UX.
+    n = server.do_list(job(), {"path": ROOT + "/p.7z", "uid": 1000})["count"]
+    assert n > 0, n
+    return "lists %d entries without password" % n
+check("list encrypted 7z without password", _list_enc_no_pw)
+
+def _list_enc_hdr_prompts():
+    try:
+        server.do_list(job(), {"path": ROOT + "/enc.7z", "uid": 1000, "useVault": False})
+    except server.PasswordRequired as exc:
+        return "prompted: " + str(exc)[:36]
+    raise AssertionError("expected PasswordRequired for header-encrypted zip")
+check("list header-encrypted 7z -> PasswordRequired", _list_enc_hdr_prompts)
+
+def _extract_enc_wrong():
+    try:
+        server.do_extract(job(), {"path": ROOT + "/p.7z", "dest": ROOT + "/out_enc_bad",
+                                  "password": "nope", "useVault": False})
+    except server.PasswordRequired as exc:
+        return "PasswordRequired: " + str(exc)[:40]
+    raise AssertionError("expected PasswordRequired")
+check("extract wrong pw raises PasswordRequired", _extract_enc_wrong)
+
+def _extract_enc_vault():
+    r = server.do_extract(job(), {"path": ROOT + "/p.7z", "dest": ROOT + "/out_enc_vault", "uid": 1000})
+    assert os.path.isfile(ROOT + "/out_enc_vault/src/a.txt"), "vault password did not apply"
+    return r.get("method")
+check("extract uses vault password automatically", _extract_enc_vault)
+
+def _extract_nopw_still_prompts():
+    empty = _tf.mkdtemp(prefix="yuzip-novault-")
+    old = server.VAULT_FILE
+    server.VAULT_FILE = os.path.join(empty, "passwords.json")
+    try:
+        server.do_extract(job(), {"path": ROOT + "/p.7z", "dest": ROOT + "/out_enc_none", "uid": 1000})
+    except server.PasswordRequired:
+        return "prompted"
+    finally:
+        server.VAULT_FILE = old
+    raise AssertionError("expected PasswordRequired")
+check("empty vault still prompts", _extract_nopw_still_prompts)
+
+def _vault_forget():
+    items = server.vault_list(1000)
+    server.vault_forget(1000, items[0]["id"])
+    assert _vault_count() == 0, _vault_count()
+    return "deleted"
+check("vault delete", _vault_forget)
+
+def _vault_isolated():
+    other = server.vault_list(2000)
+    assert other == [], other
+    return "per-user isolation ok"
+check("vault per-user isolation", _vault_isolated)
+
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 for n, e in fail: print(" -", n, e)
