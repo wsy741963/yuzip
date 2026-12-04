@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Generate yuzip app icons (64/256) for an FPK stage directory.
+"""Generate 雨压缩 app icons (64/256) for an FPK stage directory.
 
 Usage: python3 gen_icon.py <stage-dir>
-Requires Pillow (the bundled DSH Python has it).
+Requires Pillow.
+
+Design: a modern blue->teal tile holding a classic "compressed folder"
+with a prominent zipper (the universal shorthand for an archive), so the
+icon reads as a compression tool at a glance.
 """
 import os
 import sys
@@ -16,76 +20,64 @@ def lerp(a, b, t):
     return tuple(int(round(x + (y - x) * t)) for x, y in zip(a, b))
 
 
-def rounded(draw, box, radius, fill):
-    draw.rounded_rectangle(box, radius=radius, fill=fill)
-
-
 def build_icon():
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 
-    # Tile mask
+    # ---- Rounded tile background ----
     mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((24, 24, S - 24, S - 24), radius=232, fill=255)
+    ImageDraw.Draw(mask).rounded_rectangle((28, 28, S - 28, S - 28), radius=224, fill=255)
 
-    # Diagonal gradient: indigo -> teal
     grad = Image.new("RGBA", (S, S))
     px = grad.load()
-    c0, c1 = (32, 38, 104), (10, 132, 138)
+    c0, c1 = (22, 52, 128), (16, 152, 190)
     for y in range(S):
-        row = y / (2 * S)
         for x in range(S):
-            px[x, y] = (*lerp(c0, c1, (x / S + row)), 255)
+            t = (x / S) * 0.55 + (y / S) * 0.45
+            px[x, y] = (*lerp(c0, c1, t), 255)
     img.paste(grad, (0, 0), mask)
 
-    # Soft top-left highlight
+    # soft top-left highlight
     gloss = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    ImageDraw.Draw(gloss).ellipse((-200, -460, S + 120, 420), fill=(255, 255, 255, 30))
-    gloss = gloss.filter(ImageFilter.GaussianBlur(70))
+    ImageDraw.Draw(gloss).ellipse((-220, -500, S + 140, 380), fill=(255, 255, 255, 30))
+    gloss = gloss.filter(ImageFilter.GaussianBlur(80))
     img.paste(gloss, (0, 0), gloss)
 
     layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
 
-    # A stack of three "layers": the top one is a document with a folded corner,
-    # the two below are shorter — the visual shorthand for "packed tighter".
-    cx = S // 2
-    sheet_w, sheet_h = 470, 560
-    top_y = 210
-    # bottom layers (drawn first so the top overlaps them)
-    for i, (inset, alpha) in enumerate(((78, 120), (39, 175))):
-        y0 = top_y + sheet_h - 40 + (i + 1) * 0
-        rounded(d, (cx - sheet_w // 2 + inset, y0, cx + sheet_w // 2 - inset, y0 + 96),
-                34, (255, 255, 255, alpha))
-    # top sheet
-    left, right = cx - sheet_w // 2, cx + sheet_w // 2
-    bottom = top_y + sheet_h
-    rounded(d, (left, top_y, right, bottom), 52, (255, 255, 255, 255))
+    # ---- Folder ----
+    # back tab
+    d.rounded_rectangle((196, 250, 556, 372), radius=42, fill=(226, 237, 250, 255))
+    d.rounded_rectangle((196, 300, 556, 402), radius=32, fill=(200, 218, 240, 255))
+    # main body, with a subtle outline
+    d.rounded_rectangle((150, 352, 874, 792), radius=66, fill=(249, 252, 255, 255))
+    d.rounded_rectangle((150, 352, 874, 792), radius=66,
+                        outline=(192, 212, 236, 255), width=8)
 
-    # Cut away the folded corner
-    fold = 130
-    d.polygon([(right - fold, top_y - 2), (right + 2, top_y - 2), (right + 2, top_y + fold)],
-              fill=(0, 0, 0, 0))
-    d.polygon([(right - fold, top_y), (right, top_y + fold), (right - fold, top_y + fold)],
-              fill=(214, 224, 236, 255))
+    # ---- Zipper (down the centre of the folder) ----
+    cx = 512
+    ztop, zbot = 388, 772
+    # two halves of the zipper tape
+    d.rounded_rectangle((cx - 48, ztop, cx - 14, zbot), radius=16, fill=(146, 166, 196, 255))
+    d.rounded_rectangle((cx + 14, ztop, cx + 48, zbot), radius=16, fill=(146, 166, 196, 255))
+    # interlocking teeth
+    y = ztop + 8
+    while y < zbot - 30:
+        d.rounded_rectangle((cx - 34, y, cx + 2, y + 26), radius=8, fill=(86, 106, 140, 255))
+        d.rounded_rectangle((cx - 2, y + 27, cx + 34, y + 53), radius=8, fill=(86, 106, 140, 255))
+        y += 54
+    # slider
+    d.rounded_rectangle((cx - 66, ztop - 4, cx + 66, ztop + 108), radius=26,
+                        fill=(255, 188, 60, 255))
+    d.rounded_rectangle((cx - 42, ztop + 20, cx + 42, ztop + 84), radius=18,
+                        fill=(255, 214, 122, 255))
+    # pull ring above the slider
+    d.ellipse((cx - 34, ztop - 66, cx + 34, ztop + 2), outline=(255, 205, 96, 255), width=18)
 
-    # Inner "compress" bars on the sheet
-    bar_x0, bar_x1 = left + 92, right - 92
-    for i, w in enumerate((0.0, 0.12, 0.30)):
-        y = top_y + 200 + i * 92
-        x1 = bar_x1 - int((bar_x1 - bar_x0) * w)
-        d.rounded_rectangle((bar_x0, y, x1, y + 44), radius=22,
-                            fill=(38 + i * 18, 44 + i * 22, 104 + i * 12, 255))
-
-    # Amber down-chevron: "extract / unpack"
-    ay = top_y + 470
-    d.polygon([(cx - 96, ay - 40), (cx, ay + 46), (cx + 96, ay - 40),
-               (cx + 96, ay + 12), (cx, ay + 98), (cx - 96, ay + 12)],
-              fill=(255, 199, 87, 255))
-
-    # Drop shadow under the whole stack
-    shadow = layer.filter(ImageFilter.GaussianBlur(26))
-    shadow.putalpha(shadow.getchannel("A").point(lambda v: int(v * 0.35)))
-    img.alpha_composite(shadow, (26, 34))
+    # ---- Drop shadow + composite ----
+    shadow = layer.filter(ImageFilter.GaussianBlur(28))
+    shadow.putalpha(shadow.getchannel("A").point(lambda v: int(v * 0.30)))
+    img.alpha_composite(shadow, (22, 30))
     img.alpha_composite(layer)
     return img
 

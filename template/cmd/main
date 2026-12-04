@@ -35,7 +35,7 @@ start() {
     return 1
   fi
   cd "$TRIM_APPDEST" || return 1
-  nohup "$PY" "$TRIM_APPDEST/app/server.py" >> "$LOG_FILE" 2>&1 &
+  nohup "$PY" "$TRIM_APPDEST/server.py" >> "$LOG_FILE" 2>&1 &
   PID=$!
   echo "$PID" > "$PID_FILE"
   sleep 1

@@ -8,7 +8,7 @@
 
 | | |
 |---|---|
-| **原生文件关联** | 在 `app/ui/config` 注册文件入口，`fileTypes` 覆盖 47 种扩展名。文件管理器右键 →「打开方式」→「压缩软件 yuzip」，fnOS 自动追加 `?path=/vol1/...`，页面直接列出包内内容 |
+| **原生文件关联** | 在 `app/ui/config` 注册文件入口，`fileTypes` 覆盖 47 种扩展名。文件管理器右键 →「打开方式」→「雨压缩」，fnOS 自动追加 `?path=/vol1/...`，页面直接列出包内内容 |
 | **全格式解压** | 7z、ZIP/GZ/BZ2/XZ/ZST、RAR/RAR5、TAR 全家、ISO、CAB、ARJ、LZH、RPM、DEB、CPIO、WIM、MSI、CHM、NSIS、SquashFS、DMG 等 7-Zip 支持的全部格式 |
 | **分卷** | 读取 `.001/.002`、`.z01`、`.part1.rar`；创建时可选 10 MB – 4 GB 分卷，结束时报告分卷数量 |
 | **乱码修复** | ZIP 文件名非 UTF-8 时自动探测并还原（默认 GBK），也可手动指定 GBK / BIG5 / SHIFT-JIS / CP949 / CP437 / CP850；压缩时能反向输出 GBK 文件名，给 Windows 用户打开不乱码 |
