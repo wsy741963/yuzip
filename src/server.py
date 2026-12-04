@@ -47,11 +47,35 @@ JOB_MAX = 200
 # ---------------------------------------------------------------------------
 
 def log(msg):
-    print("[yuzip] %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+    # Command lines can carry raw filename bytes (surrogate escapes), which
+    # cannot be encoded to UTF-8. Park them in the private use area so logging
+    # a tricky filename never takes the request down with it.
+    try:
+        msg = "%s" % msg
+    except Exception:
+        pass
+    print("[yuzip] %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), json_safe(msg)), flush=True)
+
+
+def json_safe(obj):
+    """Make a response encodable: lone surrogates cannot be written as UTF-8.
+
+    Listing names may legitimately contain undecodable filename bytes, which
+    arrive as surrogate escapes; they are parked in the private use area (the
+    same convention 7-Zip uses) so the JSON stays valid and the front end can
+    still hand the exact name back to us.
+    """
+    if isinstance(obj, str):
+        return pua_escape(obj)
+    if isinstance(obj, dict):
+        return {json_safe(k): json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    return obj
 
 
 def json_response(handler, code, obj):
-    body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    body = json.dumps(json_safe(obj), ensure_ascii=False).encode("utf-8")
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
@@ -132,40 +156,146 @@ def safe_join(base, member):
     return target_real
 
 
-# 7-Zip maps bytes it cannot decode into the Unicode private use area as
-# U+EF00 + byte; that range is how we recover the original filename bytes.
+# 7-Zip signals filename bytes it cannot decode in two different ways:
+#   * old builds (<= 24.x) mapped each byte to the private use area as U+EF00+byte
+#   * current builds (26.x) pass the raw bytes through, so Python's filesystem
+#     decoding turns them into surrogate escapes (U+DC80..U+DCFF)
+# Both markers are reversible, so a listing name can always be turned back into
+# the exact bytes the archive stores.
 PUA_BASE = 0xEF00
+SUR_BASE = 0xDC00
+
+
+def has_raw_bytes(name):
+    """True when the name carries undecodable filename bytes rather than text."""
+    return any(0xEF00 <= ord(ch) <= 0xEFFF or 0xDC80 <= ord(ch) <= 0xDCFF
+               for ch in name)
+
+
+def pua_escape(name):
+    """Park a raw-byte name in the private use area so it survives JSON.
+
+    Lone surrogates cannot be encoded as UTF-8, and every response is JSON, so
+    raw-byte names are normalised into U+EF00+byte on the way out.
+
+    The whole name is converted, not just its surrogate characters. A byte pair
+    inside a legacy-encoded name can happen to be valid UTF-8 on its own (GBK
+    bytes C4 BC are also U+013C), in which case that character decodes normally
+    and would be lost by a byte-wise restore that only rewrites surrogates.
+    """
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in name):
+        return name
+    # ASCII stays readable (paths keep their separators), every other byte
+    # becomes U+EF00+byte. Both forms convert back 1:1.
+    return "".join(chr(b) if b < 0x80 else chr(PUA_BASE + b)
+                   for b in name_to_bytes(name))
 
 
 def name_to_bytes(name):
     """Turn a 7-Zip listing name back into the raw bytes stored in the archive."""
     if any(0xEF00 <= ord(ch) <= 0xEFFF for ch in name):
-        return bytes((ord(ch) - PUA_BASE) & 0xFF for ch in name)
-    return name.encode("cp437", "replace")
+        # Placeholder form: one character per byte. Anything outside the private
+        # use area is plain ASCII (see pua_escape), so it maps back directly.
+        out = bytearray()
+        for ch in name:
+            code = ord(ch)
+            if 0xEF00 <= code <= 0xEFFF:
+                out.append(code - PUA_BASE)
+            elif code < 0x80:
+                out.append(code)
+            else:
+                out += ch.encode("utf-8", "surrogateescape")
+        return bytes(out)
+    if any(0xDC80 <= ord(ch) <= 0xDCFF for ch in name):
+        return name.encode("utf-8", "surrogateescape")
+    try:
+        return name.encode("utf-8")
+    except UnicodeEncodeError:
+        return name.encode("cp437", "replace")
 
 
 def fix_name(name, codec, from_bytes=False):
-    """Re-decode a ZIP member name with the chosen legacy codec.
+    """Re-decode an archive member name with the chosen legacy codec.
 
-    `from_bytes` is used for 7-Zip listings, where undecodable bytes arrive as
-    private-use characters rather than as CP437 text.
+    `from_bytes` is used for anything listed by 7-Zip, where undecodable bytes
+    arrive as private-use characters or surrogate escapes rather than as CP437
+    text. Plain ZIP members still need the CP437 round trip.
     """
     if not codec or codec.lower() in ("utf-8", "utf8", "auto"):
-        return name
+        return pua_escape(name)
     try:
         if from_bytes:
             return name_to_bytes(name).decode(codec)
         return name.encode("cp437").decode(codec)
     except (UnicodeEncodeError, UnicodeDecodeError, LookupError):
-        return name
+        return pua_escape(name)
 
 
 def looks_garbled(name):
-    if any(0xEF00 <= ord(ch) <= 0xEFFF for ch in name):
-        return True
-    return any(0x2500 <= ord(ch) <= 0x259F for ch in name) or bool(
+    """True when a listed name is not plain text, i.e. the bytes were not UTF-8."""
+    return has_raw_bytes(name) or any(0x2500 <= ord(ch) <= 0x259F for ch in name) or bool(
         re.search(r"[ÃÂÐÑÒÓÔÕÖØÙÚÛÜÝÞß][\x80-\xff]", name)
     )
+
+
+CODEPAGES = ("gbk", "big5", "cp932", "cp949", "cp850", "cp437")
+
+
+def score_decoded(text):
+    """How much a decoded name looks like real filename text.
+
+    Single-byte code pages can technically decode almost any byte sequence, so
+    "it decoded" is not evidence. Counting CJK ideographs and penalising the
+    fallout that wrong guesses produce (half-width katakana, C1 controls,
+    unknown CJK ranges) reliably separates GBK from CP932 on the same bytes.
+    """
+    score = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x20 or 0x7F <= cp <= 0x9F:
+            score -= 5
+        elif 0xFF61 <= cp <= 0xFF9F:
+            # Half-width katakana: what CP932 produces when it swallows GBK
+            # bytes it has no business decoding.
+            score -= 3
+        elif 0x3040 <= cp <= 0x30FF:
+            score += 1  # real kana
+        elif 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF:
+            score += 3
+        elif 0xAC00 <= cp <= 0xD7AF:
+            score += 3
+        elif cp >= 0xF900:
+            score -= 2  # private use / compatibility fallout
+    return score
+
+
+# This app ships on fnOS Mainland, where nearly every legacy archive comes from
+# a Chinese Windows box. Ties therefore go to GBK/Big5 rather than to a code
+# page that merely decodes the same bytes into rarer characters.
+CODEPAGE_PRIOR = {"gbk": 2, "big5": 1}
+
+
+def pick_codepage(names):
+    """Choose the legacy code page that best explains these raw-byte names."""
+    if not names:
+        return ""
+    best, best_score = "", 0
+    for codec in CODEPAGES:
+        score = CODEPAGE_PRIOR.get(codec, 0)
+        for name in names:
+            try:
+                decoded = name_to_bytes(name).decode(codec)
+            except (UnicodeDecodeError, LookupError):
+                continue
+            score += score_decoded(decoded)
+        if score > best_score:
+            best, best_score = codec, score
+    return best
+
+
+def guess_codepage(entries):
+    """Pick the legacy code page for a listing that has undecodable names."""
+    return pick_codepage([e.get("Path", "") for e in entries if has_raw_bytes(e.get("Path", ""))])
 
 
 def codepage_choices():
@@ -247,7 +377,10 @@ def mask_secrets(argv):
     """Hide -p<password> values before a command line is logged."""
     out = []
     for arg in argv:
-        if arg.startswith("-p") and len(arg) > 2:
+        if isinstance(arg, bytes):
+            text = arg.decode("utf-8", "surrogateescape")
+            out.append("-p***" if text.startswith("-p") and len(text) > 2 else text)
+        elif arg.startswith("-p") and len(arg) > 2:
             out.append("-p***")
         else:
             out.append(arg)
@@ -389,11 +522,12 @@ def run7z(args, job=None, timeout=None):
     log("run: %s" % mask_secrets(cmd))
     if job is None:
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors="replace",
-                              timeout=timeout)
+                              stderr=subprocess.STDOUT, text=True,
+                              errors="surrogateescape", timeout=timeout)
         return proc.returncode, proc.stdout
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+                            stderr=subprocess.STDOUT, text=True,
+                            errors="surrogateescape", bufsize=1)
     job["proc"] = proc
     lines = []
     for line in proc.stdout:
@@ -741,17 +875,24 @@ def do_list(job, params):
     if rc != 0 and not parse_7z_listing(out):
         raise RuntimeError("7-Zip 无法读取压缩包（可能需要密码或分卷不完整）")
     entries = parse_7z_listing(out)
+    # Names that 7-Zip could not decode (7z/rar/tar hold raw non-UTF-8 bytes just
+    # like ZIP does) are offered back as text via the chosen code page.
+    guessed = ""
+    if not codec and any(looks_garbled(e.get("Path", "")) for e in entries):
+        guessed = guess_codepage(entries)
+    effective = codec or guessed
     for e in entries:
         original = e.get("Path", "")
-        if codec and is_zip(path):
-            e["FixedPath"] = fix_name(original, codec, from_bytes=True)
+        if effective and looks_garbled(original):
+            e["FixedPath"] = fix_name(original, effective, from_bytes=True)
         else:
             e["FixedPath"] = original
         e["Garbled"] = looks_garbled(original)
     return {
         "path": path, "entries": entries, "count": len(entries),
-        "zip": is_zip(path), "codepage": codec,
-        "suggestCodepage": any(e.get("Garbled") for e in entries) and is_zip(path),
+        "zip": is_zip(path), "codepage": effective,
+        "guessedCodepage": guessed,
+        "suggestCodepage": bool(guessed),
         "output": out[-4000:],
         # Tell the front end a vault password was used so it can show a hint
         # and offer the value in the dropdown.
@@ -831,7 +972,7 @@ def list_tar_stream(job, path):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     p2 = subprocess.Popen([SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, errors="replace")
+                          text=True, errors="surrogateescape")
     p1.stdout.close()
     job["procs"] = [p1, p2]
     job["proc"] = p2
@@ -850,7 +991,7 @@ def list_tar_stream(job, path):
     return "\n".join(lines)
 
 
-def extract_tar_stream(job, path, dest, members, overwrite, threads, password):
+def extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec=""):
     """Extract foo.tar.gz/.tar.xz/... by piping the outer stream into tar.
 
     7-Zip cannot apply member filters to a stream read from stdin, so when
@@ -878,7 +1019,12 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password):
         if stage.returncode != 0:
             shutil.rmtree(staged, ignore_errors=True)
             raise RuntimeError("解压失败（退出码 %d）" % stage.returncode)
-        wanted = {m.replace("\\", "/").lstrip("./") for m in members}
+        # Staged names on disk are raw bytes; normalise the selection the same
+        # way so a repaired "中文.txt" still matches the file we just wrote.
+        wanted = set()
+        for m in members:
+            wanted.add(m.replace("\\", "/").lstrip("./"))
+            wanted.add(pua_escape(m).replace("\\", "/").lstrip("./"))
         count = 0
         try:
             for root, _dirs, files in os.walk(staged):
@@ -902,7 +1048,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password):
     if not overwrite:
         args.append("-aos")
     p2 = subprocess.Popen([SEVENZ] + args, stdin=p1.stdout, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, errors="replace")
+                          stderr=subprocess.STDOUT, text=True, errors="surrogateescape")
     p1.stdout.close()
     job["procs"] = [p1, p2]
     job["proc"] = p2
@@ -924,7 +1070,110 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password):
         if "wrong password" in lowered or "enter password" in lowered:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）" % p2.returncode)
-    return {"dest": dest, "method": "7zzs-tar-stream", "output": out[-4000:]}
+    renamed, used = repair_extracted_names(dest, codec)
+    result = {"dest": dest, "method": "7zzs-tar-stream", "output": out[-4000:]}
+    if renamed:
+        result["renamed"] = renamed
+        result["filenameEncoding"] = used
+        result["note"] = "文件名非 UTF-8，已按 %s 还原 %d 个名称" % (used.upper(), renamed)
+    return result
+
+
+def _raw_name_entries(root):
+    """Yield (dirpath_bytes, disk_name_bytes, raw_name_bytes) for legacy names.
+
+    7-Zip writes undecodable member names to disk in one of two ways, depending
+    on the build:
+      * 26.x passes the bytes through, so the name is not valid UTF-8 at all;
+      * older builds park each byte in U+EF00..U+EFFF, which *is* valid UTF-8.
+    We need both forms: `disk_name` is what actually exists on disk (for the
+    rename source) and `raw_name` is the recovered original bytes (for decoding).
+    """
+    for dirpath, dirnames, filenames in os.walk(root.encode(), topdown=False):
+        for name in list(dirnames) + list(filenames):
+            try:
+                text = name.decode("utf-8")
+            except UnicodeDecodeError:
+                yield dirpath, name, name          # raw bytes (26.x)
+                continue
+            if any(0xEF00 <= ord(ch) <= 0xEFFF for ch in text):
+                yield dirpath, name, name_to_bytes(text)  # PUA escapes (old builds)
+
+
+def repair_extracted_names(dest, codec=""):
+    """Rename files/dirs 7-Zip wrote with raw non-UTF-8 bytes to real text.
+
+    Extracting a legacy-encoded 7z/rar/tar leaves the archive's raw bytes on
+    disk, which every file manager renders as mojibake. The bytes are the
+    original name in some old code page, so decoding and renaming them makes
+    the result look like the archive was UTF-8 all along.
+    """
+    found = list(_raw_name_entries(dest))
+    if not found:
+        return 0, ""
+
+    if not codec or codec.lower() in ("utf-8", "utf8", "auto"):
+        # Score the candidates on the names actually on disk.
+        best, best_score = "", 0
+        for cand in CODEPAGES:
+            score = CODEPAGE_PRIOR.get(cand, 0)
+            for _d, _disk, name in found:
+                try:
+                    score += score_decoded(name.decode(cand))
+                except UnicodeDecodeError:
+                    continue
+            if score > best_score:
+                best, best_score = cand, score
+        if not best:
+            return 0, ""
+        codec = best
+
+    renamed = 0
+    for dirpath, disk_name, name in found:
+        try:
+            text = name.decode(codec)
+        except UnicodeDecodeError:
+            continue
+        src = os.path.join(dirpath, disk_name)
+        # Stay inside dest even if the archive stored slashes or "..".
+        if "/" in text or text in (".", ".."):
+            continue
+        target = os.path.join(dirpath, text.encode("utf-8"))
+        if os.path.exists(target):
+            continue
+        try:
+            os.rename(src, target)
+            renamed += 1
+        except OSError:
+            continue
+    return renamed, codec
+
+
+def member_filters(members, codec=""):
+    """Turn selected member names into argv entries 7-Zip will actually match.
+
+    Names shown in the UI may be repaired text ("中文.txt") or private-use
+    placeholders, while the archive stores raw non-UTF-8 bytes. Matching works
+    by bytes only, so every candidate is resolved back to the bytes stored in
+    the archive and passed to 7-Zip as bytes.
+    """
+    out = []
+    for m in members:
+        if not isinstance(m, str):
+            m = str(m)
+        raw = None
+        if has_raw_bytes(m):
+            raw = name_to_bytes(m)
+        elif codec and codec.lower() not in ("utf-8", "utf8", "auto"):
+            try:
+                raw = m.encode(codec)
+            except (UnicodeEncodeError, LookupError):
+                raw = None
+        if raw is None:
+            out.append(m)
+        else:
+            out.append(raw)
+    return out
 
 
 def do_extract(job, params):
@@ -986,7 +1235,7 @@ def do_extract(job, params):
 
     wrapper = tar_wrapper(path)
     if wrapper:
-        return extract_tar_stream(job, path, dest, members, overwrite, threads, password)
+        return extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec)
 
     args = ["x", "-mmt=%d" % threads if threads else "-mmt=on", "-o%s" % dest]
     if password:
@@ -997,14 +1246,30 @@ def do_extract(job, params):
     # must be the archive, with member filters following it.
     args += ["--", path]
     if members:
-        args += list(members)
+        args += member_filters(members, codec)
     rc, out = run7z(args, job=job)
     if rc != 0:
         lowered = (out or "").lower()
         if "wrong password" in lowered or "enter password" in lowered or "data error" in lowered:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）。若因文件名乱码，请在列表中切换编码后重试；若因加密请填写密码。" % rc)
-    return {"dest": dest, "method": "7zzs", "output": out[-4000:]}
+    # A selection 7-Zip silently ignores is almost always a name mismatch: the
+    # UI sent repaired text while the archive stores the original bytes. Only
+    # treat it as an error when the selection was non-ASCII (an encoding
+    # problem) and nothing pre-existed that -aos could have skipped.
+    if members and overwrite:
+        zero = re.search(r"Files:\s*0\b", out or "") or "No files to process" in (out or "")
+        suspect = any(has_raw_bytes(m) or any(ord(ch) > 127 for ch in str(m)) for m in members)
+        if zero and suspect:
+            raise RuntimeError(
+                "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
+    renamed, used = repair_extracted_names(dest, codec)
+    result = {"dest": dest, "method": "7zzs", "output": out[-4000:]}
+    if renamed:
+        result["renamed"] = renamed
+        result["filenameEncoding"] = used
+        result["note"] = "文件名非 UTF-8，已按 %s 还原 %d 个名称" % (used.upper(), renamed)
+    return result
 
 
 def _drop_partial(out):
@@ -1138,7 +1403,8 @@ def do_archive(job, params):
                  "-mx=%d" % level] + (["-mmt=%d" % threads] if threads else ["-mmt=on"])
                 + vol_args + ["--", out])
         p2 = subprocess.Popen(cmd2, stdin=p1.stdout, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+                              stderr=subprocess.STDOUT, text=True,
+                              errors="surrogateescape", bufsize=1)
         p1.stdout.close()
         job["proc"] = p2
         # Keep both ends so cancelling also stops the tar producer.

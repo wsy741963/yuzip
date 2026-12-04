@@ -188,5 +188,116 @@ def _vault_isolated():
     return "per-user isolation ok"
 check("vault per-user isolation", _vault_isolated)
 
+
+# --- non-UTF-8 filename handling (7z / tar) --------------------------------
+# A Chinese Windows archive holds member names as GBK bytes, which 7-Zip passes
+# through as raw bytes / surrogate escapes. APFS refuses to create such names
+# on disk, so the fixtures are embedded: the 7z as base64, the tar built by
+# hand (a tar header is a fixed 512-byte block, so any byte name fits).
+import base64 as _b64
+
+LEGACY_7Z_B64 = (
+    "N3q8ryccAAQC7cknbQAAAAAAAAAgAAAAAAAAAPSMS78BAARoZWxsbwAAAIEzB64P4OxyY2LTejR4"
+    "Zaj6VcxzqN/ldRyFArIRLz7VkSQsEpARbOyo4zN1L3uMnpB7gbDDR4ml3csqvBzh27T+B4AHouWz"
+    "rZIGP5VDqtfonYMcmS2pI7+Dcf0oFVaAywAAFwYJAQlkAAcLAQABIwMBAQVdABAAAAx2CgFNIjJkAAA="
+)
+L7Z = ROOT + "/gbk7.7z"
+with open(L7Z, "wb") as _f:
+    _f.write(_b64.b64decode(LEGACY_7Z_B64))
+
+def _tar_header(name_bytes, size, mode=0o644):
+    h = bytearray(512)
+    h[0:len(name_bytes)] = name_bytes
+    h[100:108] = ("%07o\0" % mode).encode()
+    h[108:116] = b"0000000\0"
+    h[116:124] = b"0000000\0"
+    h[124:136] = ("%011o\0" % size).encode()
+    h[136:148] = b"00000000000\0"
+    h[148:156] = b"        "          # checksum filled below
+    h[156:157] = b"0"                 # regular file
+    h[257:263] = b"ustar\0"
+    h[263:265] = b"00"
+    checksum = sum(h)
+    h[148:156] = ("%06o\0 " % checksum).encode()
+    return bytes(h)
+
+def _mk_legacy_tar(path):
+    payload = b"legacy\n"
+    with open(path, "wb") as f:
+        f.write(_tar_header("d/中文文件.txt".encode("gbk"), len(payload)))
+        f.write(payload)
+        f.write(b"\0" * ((-len(payload)) % 512))
+        f.write(b"\0" * 1024)
+
+LTAR = ROOT + "/gbk7.tar"
+_mk_legacy_tar(LTAR)
+
+def _legacy_bytes_roundtrip():
+    raw = b"d/\xd6\xd0\xce\xc4\xce\xc4\xbc\xfe.txt"
+    escaped = server.pua_escape(raw.decode("utf-8", "surrogateescape"))
+    assert server.name_to_bytes(escaped) == raw, server.name_to_bytes(escaped).hex()
+    return escaped.encode("unicode_escape")
+check("raw byte name roundtrip (C4BC is valid UTF-8 trap)", _legacy_bytes_roundtrip)
+
+def _legacy_guess():
+    d = server.do_list(job(), {"path": L7Z})
+    assert d["guessedCodepage"] == "gbk", (d["guessedCodepage"], d["codepage"])
+    bad = [e for e in d["entries"] if e["Garbled"]]
+    assert bad, d["entries"]
+    assert bad[0]["FixedPath"].endswith("中文文件.txt"), bad[0]["FixedPath"]
+    return bad[0]["FixedPath"]
+check("list non-UTF-8 7z guesses GBK and repairs", _legacy_guess)
+
+def _legacy_extract_full():
+    dest = ROOT + "/legacy_full"
+    shutil.rmtree(dest, ignore_errors=True)
+    r = server.do_extract(job(), {"path": L7Z, "dest": dest})
+    assert os.path.isfile(os.path.join(os.fsencode(dest), b"d", "中文文件.txt".encode("utf-8"))), \
+        list(os.walk(os.fsencode(dest)))
+    assert r.get("renamed") == 1, r
+    return r["filenameEncoding"]
+check("full extract renames non-UTF-8 7z member", _legacy_extract_full)
+
+def _legacy_extract_member():
+    d = server.do_list(job(), {"path": L7Z})
+    key = [e["Path"] for e in d["entries"] if not e["Attributes"].startswith("D")][0]
+    dest = ROOT + "/legacy_member"
+    shutil.rmtree(dest, ignore_errors=True)
+    r = server.do_extract(job(), {"path": L7Z, "dest": dest, "members": [key],
+                                  "codepage": d["codepage"]})
+    assert os.path.isfile(os.path.join(os.fsencode(dest), b"d", "中文文件.txt".encode("utf-8"))), \
+        list(os.walk(os.fsencode(dest)))
+    return r.get("renamed")
+check("member extract matches raw bytes and renames", _legacy_extract_member)
+
+def _legacy_tar_full():
+    dest = ROOT + "/legacy_tar"
+    shutil.rmtree(dest, ignore_errors=True)
+    r = server.do_extract(job(), {"path": LTAR, "dest": dest})
+    assert os.path.isfile(os.path.join(os.fsencode(dest), b"d", "中文文件.txt".encode("utf-8"))), \
+        list(os.walk(os.fsencode(dest)))
+    return r.get("renamed")
+check("full extract renames non-UTF-8 tar member", _legacy_tar_full)
+
+def _clean_utf8_untouched():
+    d = server.do_list(job(), {"path": ROOT + "/a.7z"})
+    assert not any(e["Garbled"] for e in d["entries"]), d["entries"]
+    assert not d["suggestCodepage"], d["guessedCodepage"]
+    return d["count"]
+check("clean UTF-8 archive needs no repair", _clean_utf8_untouched)
+
+def _wrong_codepage_extract():
+    # Even with a wrong code page selected, the member filter works by raw
+    # bytes, so extraction succeeds (the name just decodes as mojibake).
+    d = server.do_list(job(), {"path": L7Z, "codepage": "big5"})
+    key = [e["Path"] for e in d["entries"] if not e["Attributes"].startswith("D")][0]
+    dest = ROOT + "/legacy_wrongcp"
+    shutil.rmtree(dest, ignore_errors=True)
+    server.do_extract(job(), {"path": L7Z, "dest": dest, "members": [key], "codepage": "big5"})
+    files = [os.path.join(r, f) for r, _ds, fs in os.walk(os.fsencode(dest)) for f in fs]
+    assert len(files) == 1, files
+    return os.path.basename(files[0]).decode("utf-8", "replace")
+check("wrong code page still extracts selected member", _wrong_codepage_extract)
+
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 for n, e in fail: print(" -", n, e)

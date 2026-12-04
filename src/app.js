@@ -242,7 +242,10 @@ function renderListing() {
   }
   $('btn-extract').disabled = false;
   updateSelCount();
-  if (listing.suggestCodepage && !$('codepage').value) {
+  if (listing.guessedCodepage && !$('codepage').value) {
+    $('codepage').value = listing.guessedCodepage;
+    toast(`检测到非 UTF-8 文件名，已按 ${listing.guessedCodepage.toUpperCase()} 还原`);
+  } else if (listing.suggestCodepage && !$('codepage').value) {
     toast('检测到乱码文件名，可在「文件名编码」里选择 GBK 后重新打开');
   }
 }
