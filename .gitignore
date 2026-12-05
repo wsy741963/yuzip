@@ -2,7 +2,6 @@
 dist/
 stage-x86/
 stage-arm/
-yuzip.fpk
 
 # ---- third-party downloads (fetched by build.sh --deps-only) ----
 workdir/deps/
@@ -14,7 +13,6 @@ workdir/armextract/
 workdir/zxdump/
 workdir/sdk/
 workdir/t/
-workdir/yuzip/
 workdir/debs/
 workdir/trimjs-web-app.tgz
 

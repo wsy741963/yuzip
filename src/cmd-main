@@ -1,10 +1,10 @@
 #!/bin/bash
-# yuzip 服务控制脚本（fnOS cmd/main 规范：start / stop / status / restart）
+# YuZip 服务控制脚本（fnOS cmd/main 规范：start / stop / status / restart）
 set -u
 
 # fnOS 会注入这些变量；未注入时（本地调试）给出安全默认值，避免写到 / 根目录。
 TRIM_APPDEST="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)}"
-TRIM_PKGVAR="${TRIM_PKGVAR:-/tmp/yuzip-var}"
+TRIM_PKGVAR="${TRIM_PKGVAR:-/tmp/YuZip-var}"
 export TRIM_APPDEST TRIM_PKGVAR
 mkdir -p "$TRIM_PKGVAR" 2>/dev/null
 
@@ -22,16 +22,19 @@ running() {
 
 start() {
   if running; then
-    echo "yuzip is already running (pid $PID)"
+    echo "YuZip 已在运行（进程号 $PID）"
     return 0
   fi
-  export PATH="/var/apps/python312/target/bin:/usr/local/bin:$PATH"
+  # 使用包内自带的 Python 运行时：优先包内 bin/python3.12，
+  # 并让动态链接器能找到随包的 libpython。
+  export LD_LIBRARY_PATH="$TRIM_APPDEST/runtime/lib:${LD_LIBRARY_PATH:-}"
+  # 强制 UTF-8 模式，保证在 fnOS 的语言环境下正确处理中文文件名与编码。
+  export PYTHONUTF8=1
   export PYTHONDONTWRITEBYTECODE=1
   export PYTHONUNBUFFERED=1
-  local PY
-  PY=$(command -v python3 || true)
-  if [ -z "$PY" ]; then
-    echo "python3 not found (install_dep_apps=python312 required)"
+  local PY="$TRIM_APPDEST/runtime/bin/python3.12"
+  if [ ! -x "$PY" ]; then
+    echo "未找到内置 Python：$PY"
     return 1
   fi
   cd "$TRIM_APPDEST" || return 1
@@ -40,11 +43,11 @@ start() {
   echo "$PID" > "$PID_FILE"
   sleep 1
   if ! running; then
-    echo "yuzip failed to start, see $LOG_FILE"
+    echo "YuZip 启动失败，请查看日志：$LOG_FILE"
     rm -f "$PID_FILE"
     return 1
   fi
-  echo "yuzip started (pid $PID)"
+  echo "YuZip 已启动（进程号 $PID）"
   return 0
 }
 
@@ -58,9 +61,9 @@ stop() {
     if running; then
       kill -9 "$PID" 2>/dev/null
     fi
-    echo "yuzip stopped"
+    echo "YuZip 已停止"
   else
-    echo "yuzip is not running"
+    echo "YuZip 未在运行"
   fi
   rm -f "$PID_FILE"
   return 0
@@ -68,11 +71,11 @@ stop() {
 
 status() {
   if running; then
-    echo "yuzip is running (pid $PID)"
+    echo "YuZip 正在运行（进程号 $PID）"
     return 0
   fi
   rm -f "$PID_FILE"
-  echo "yuzip is not running"
+  echo "YuZip 未在运行"
   return 3
 }
 
@@ -81,5 +84,5 @@ case "${1:-}" in
   stop)    stop;    exit $? ;;
   status)  status;  exit $? ;;
   restart) stop; start; exit $? ;;
-  *)       echo "Usage: $0 {start|stop|status|restart}"; exit 1 ;;
+  *)       echo "用法：$0 {start|stop|status|restart}"; exit 1 ;;
 esac

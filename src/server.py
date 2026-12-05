@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""yuzip backend — runs as a Unix-socket HTTP service behind the fnOS unified gateway.
+"""YuZip 后端 —— 作为运行在 fnOS 统一网关之后的 Unix-socket HTTP 服务。
 
-Only Python 3 standard library is used.  Compression is delegated to the bundled
-static 7-Zip binary (7zzs); ZIP files with legacy (non-UTF-8) filenames are
-extracted/repaired with Python's zipfile so garbled names can be fixed by
-choosing a code page.
+只使用 Python 3 标准库。压缩交由内置的
+静态 7-Zip 二进制（7zzs）完成；对于文件名采用旧式（非 UTF-8）编码的 ZIP 文件，
+则使用 Python 的 zipfile 进行解压/修复，以便通过选择代码页来修正乱码文件名。
+通过选择代码页来修正。
 """
 
-import html
+import collections
 import json
 import os
 import re
 import shutil
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,11 +26,11 @@ import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler
 
-APP_NAME = "yuzip"
+APP_NAME = "com.yu.yuzip"
 APPDEST = os.environ.get("TRIM_APPDEST", os.path.dirname(os.path.abspath(__file__)))
 WWW_DIR = os.environ.get("YUZIP_WWW", os.path.join(APPDEST, "www"))
 SEVENZ = os.environ.get("YUZIP_7Z", os.path.join(APPDEST, "bin", "7zzs"))
-GATEWAY_PREFIX = os.environ.get("GATEWAY_PREFIX", "/app/yuzip").rstrip("/")
+GATEWAY_PREFIX = os.environ.get("GATEWAY_PREFIX", "/app/com-yu-yuzip").rstrip("/")
 SOCKET_PATH = os.environ.get("SOCKET_PATH", os.path.join(APPDEST, "app.sock"))
 API_SOCKET = "/var/run/trim_open_gateway_apiscope.socket"
 
@@ -42,28 +43,79 @@ MAX_BODY = 2 * 1024 * 1024
 JOB_KEEP_SECONDS = 3600
 JOB_MAX = 200
 
+# --- 解压/压缩任务的有限并行 ------------------------------------------------
+# 同一时刻最多运行 MAX_PARALLEL 个任务；其余任务在 FIFO 队列中等待。该
+# 上限可由用户配置（默认 3）并持久化，因此重启后依然有效。
+DEFAULT_PARALLEL = 3
+PARALLEL_MIN, PARALLEL_MAX = 1, 16
+# 持久化文件放在运行数据目录（TRIM_PKGVAR 为官方注入变量）。
+PARALLEL_FILE = os.environ.get("YUZIP_PARALLEL_FILE", os.path.join(
+    os.environ.get("TRIM_PKGVAR") or APPDEST,
+    "parallel.json"))
+PARALLEL_LOCK = threading.Lock()
+_JOB_QUEUE = collections.deque()   # 等待中的任务（任务号、函数、参数）
+_RUNNING = 0
+_ENGINE_VERSION = None   # 首次调用 /api/config 时缓存；7z 版本运行时不会变化
+
+
+def engine_version():
+    """返回内置的 7-Zip 版本，只在首次调用时启动一次二进制程序。"""
+    global _ENGINE_VERSION
+    if _ENGINE_VERSION is None:
+        try:
+            rc, ver = run7z(["i"], timeout=10)
+            m = re.search(r"Version\s*:\s*([\d.]+)", ver or "")
+            _ENGINE_VERSION = m.group(1) if m else "7-Zip"
+        except Exception:
+            return "7-Zip"
+    return _ENGINE_VERSION
+
+
+def get_parallel():
+    try:
+        with open(PARALLEL_FILE, "r", encoding="utf-8") as fh:
+            n = int(json.load(fh).get("max"))
+        return max(PARALLEL_MIN, min(PARALLEL_MAX, n))
+    except Exception:
+        return DEFAULT_PARALLEL
+
+
+def set_parallel(n):
+    try:
+        n = max(PARALLEL_MIN, min(PARALLEL_MAX, int(n)))
+    except (TypeError, ValueError):
+        raise ValueError("并行任务数必须是 %d-%d 的整数" % (PARALLEL_MIN, PARALLEL_MAX))
+    directory = os.path.dirname(PARALLEL_FILE)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = PARALLEL_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"max": n}, fh)
+    os.replace(tmp, PARALLEL_FILE)
+    return n
+
 # ---------------------------------------------------------------------------
-# helpers
+# 辅助函数
 # ---------------------------------------------------------------------------
 
 def log(msg):
-    # Command lines can carry raw filename bytes (surrogate escapes), which
-    # cannot be encoded to UTF-8. Park them in the private use area so logging
-    # a tricky filename never takes the request down with it.
+    # 命令行中可能带有原始文件名字节（代理转义），这些字节无法编码为 UTF-8。
+    # 将它们暂存到专用区，这样记录一个棘手的文件名时，
+    # 就不会连带把整个请求搞崩。
     try:
         msg = "%s" % msg
     except Exception:
         pass
-    print("[yuzip] %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), json_safe(msg)), flush=True)
+    print("[YuZip] %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), json_safe(msg)), flush=True)
 
 
 def json_safe(obj):
-    """Make a response encodable: lone surrogates cannot be written as UTF-8.
+    """让响应可被编码：孤立的代理码位无法写成 UTF-8。
 
-    Listing names may legitimately contain undecodable filename bytes, which
-    arrive as surrogate escapes; they are parked in the private use area (the
-    same convention 7-Zip uses) so the JSON stays valid and the front end can
-    still hand the exact name back to us.
+    目录列表中的名称可能合法地含有无法解码的文件名字节，它们以代理转义的形式传入；
+    这些字节会被暂存到专用区（7-Zip 采用同样的约定），从而保持 JSON 有效，
+    前端仍然可以把准确的名称回传给我们。
+    前端仍然可以把准确的名称回传给我们。
     """
     if isinstance(obj, str):
         return pua_escape(obj)
@@ -91,10 +143,10 @@ def error(handler, code, message, **extra):
 
 
 class PasswordRequired(Exception):
-    """Raised when an archive's contents are unreadable without a password.
+    """当压缩包内容在没有密码时无法读取时抛出。
 
-    Carries a flag so the front end can turn this into a password prompt
-    instead of a plain red error line.
+    携带一个标志，使前端可以将其转换为密码输入框，
+    而不是显示一条普通的红色错误。
     """
 
     def __init__(self, message, encrypted=True):
@@ -117,7 +169,7 @@ def read_json(handler):
 
 
 def safe_path(path, must_exist=False):
-    """Validate a /volN/... path supplied by the user (front end)."""
+    """校验用户（前端）提供的 /volN/... 路径。"""
     if not isinstance(path, str) or not path.strip():
         raise ValueError("路径不能为空")
     path = path.strip()
@@ -131,21 +183,49 @@ def safe_path(path, must_exist=False):
         raise ValueError("路径指向存储区域之外")
     if must_exist and not os.path.exists(real):
         raise ValueError("路径不存在: %s" % path)
-    # Return the resolved path: it is what we actually read/write, so the
-    # containment check and the following file operation apply to the same name.
+    # 返回解析后的路径：这才是我们实际读写的路径，因此路径校验与后续文件操作
+    # 针对的都是同一个名称。
     return real
 
 
-def browse_dirs(path, uid):
-    """List sub-directories under a /volN/... path for the in-app folder picker.
+def stat_sources(paths, uid):
+    """返回每个源文件的大小/类型信息，以便界面显示文件列表。"""
+    out = []
+    for raw in paths:
+        item = {"path": raw, "size": 0, "files": 0, "dir": False, "error": ""}
+        try:
+            p = safe_path(raw, must_exist=True)
+            item["path"] = p
+            if check_acl(p, uid, "read") is False:
+                raise ValueError("没有读取权限")
+            if os.path.isdir(p):
+                item["dir"] = True
+                for root, _dirs, files in os.walk(p):
+                    for name in files:
+                        try:
+                            item["size"] += os.path.getsize(os.path.join(root, name))
+                            item["files"] += 1
+                        except OSError:
+                            pass
+            else:
+                item["size"] = os.path.getsize(p)
+                item["files"] = 1
+        except Exception as exc:
+            item["error"] = str(exc)
+        out.append(item)
+    return out
 
-    Unlike safe_path this allows the volume root itself (/volN) and the user
-    home root (/volN/1000), which are valid *browse* starting points even though
-    they cannot be used as an archive source/output file. Only directories the
-    current gateway user may read are returned.
+
+def browse_dirs(path, uid):
+    """列出 /volN/... 路径下的子目录，供应用内的文件夹选择器使用。
+
+    与 safe_path 不同，这里允许卷根目录本身（/volN）和用户主目录根目录（/volN/1000）；
+    它们是合法的*浏览*起点，即使不能用作压缩源/输出文件。
+    只返回当前网关用户有权读取的目录。
+    只返回当前网关用户有权读取的目录。
     """
     if not path:
-        # Default starting point: the first volume that has a uid home folder.
+        # 默认起点：第一个拥有 uid 主文件夹的卷。
         for vol in range(1, 10):
             guess = "/vol%d/%d" % (vol, int(uid)) if str(uid).isdigit() else "/vol%d/1000" % vol
             if os.path.isdir(guess):
@@ -182,7 +262,7 @@ def browse_dirs(path, uid):
 
 
 def safe_join(base, member):
-    """Join an archive member into base, rejecting traversal / absolute paths."""
+    """将一个压缩包成员拼接到 base 下，拒绝目录穿越/绝对路径。"""
     member = member.replace("\\", "/").lstrip("/")
     parts = []
     for part in member.split("/"):
@@ -196,51 +276,51 @@ def safe_join(base, member):
     target_real = os.path.realpath(target)
     if target_real != base_real and not target_real.startswith(base_real + os.sep):
         raise ValueError("压缩包包含越界路径: %s" % member)
-    # Return the resolved target so the caller writes exactly the path that was
-    # checked (a symlinked directory cannot redirect the write afterwards).
+    # 返回解析后的目标路径，使调用方写入的正是被检查过的路径
+    # （符号链接目录之后无法再重定向写入操作）。
     return target_real
 
 
-# 7-Zip signals filename bytes it cannot decode in two different ways:
-#   * old builds (<= 24.x) mapped each byte to the private use area as U+EF00+byte
-#   * current builds (26.x) pass the raw bytes through, so Python's filesystem
-#     decoding turns them into surrogate escapes (U+DC80..U+DCFF)
-# Both markers are reversible, so a listing name can always be turned back into
-# the exact bytes the archive stores.
+# 7-Zip 用两种不同的方式表示它无法解码的文件名字节：
+#   * 旧版本（<= 24.x）把每个字节映射到专用区的 U+EF00+byte；
+#   * 当前版本（26.x）直接透传原始字节，于是 Python 的文件系统
+#     解码会把它们变成代理转义（U+DC80..U+DCFF）。
+# 这两种标记都是可逆的，因此列表中的名称总能还原成压缩包中存储的
+# 准确字节。
 PUA_BASE = 0xEF00
 SUR_BASE = 0xDC00
 
 
 def has_raw_bytes(name):
-    """True when the name carries undecodable filename bytes rather than text."""
+    """当名称携带的是无法解码的文件名字节而非文本时为 True。"""
     return any(0xEF00 <= ord(ch) <= 0xEFFF or 0xDC80 <= ord(ch) <= 0xDCFF
                for ch in name)
 
 
 def pua_escape(name):
-    """Park a raw-byte name in the private use area so it survives JSON.
+    """把带原始字节的名称暂存到专用区，使其能在 JSON 中存活。
 
-    Lone surrogates cannot be encoded as UTF-8, and every response is JSON, so
-    raw-byte names are normalised into U+EF00+byte on the way out.
+    孤立的代理码位无法编码成 UTF-8，而所有响应都是 JSON，因此在输出时把带原始字节的名称
+    统一规范化为 U+EF00+byte。
 
-    The whole name is converted, not just its surrogate characters. A byte pair
-    inside a legacy-encoded name can happen to be valid UTF-8 on its own (GBK
-    bytes C4 BC are also U+013C), in which case that character decodes normally
-    and would be lost by a byte-wise restore that only rewrites surrogates.
+    转换的是整个名称，而不只是其中的代理字符。在某个旧式编码的名称内部，一对字节有可能本身恰好
+    是合法的 UTF-8（例如 GBK 字节 C4 BC 同时也是 U+013C），此时该字符会被正常解码；如果只重写代理字符，
+    按字节还原时就会把它丢掉。
+    按字节还原时就会把它丢掉。
     """
     if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in name):
         return name
-    # ASCII stays readable (paths keep their separators), every other byte
-    # becomes U+EF00+byte. Both forms convert back 1:1.
+    # ASCII 保持可读（路径保留其分隔符），其余每个字节都转换为 U+EF00+byte。
+    # 两种形式都能 1:1 转回。
     return "".join(chr(b) if b < 0x80 else chr(PUA_BASE + b)
                    for b in name_to_bytes(name))
 
 
 def name_to_bytes(name):
-    """Turn a 7-Zip listing name back into the raw bytes stored in the archive."""
+    """把 7-Zip 列表中的名称还原为压缩包里存储的原始字节。"""
     if any(0xEF00 <= ord(ch) <= 0xEFFF for ch in name):
-        # Placeholder form: one character per byte. Anything outside the private
-        # use area is plain ASCII (see pua_escape), so it maps back directly.
+        # 占位符形式：每个字节对应一个字符。专用区之外的字符都是纯 ASCII（见 pua_escape），
+        # 因此可以直接映射回去。
         out = bytearray()
         for ch in name:
             code = ord(ch)
@@ -260,11 +340,11 @@ def name_to_bytes(name):
 
 
 def fix_name(name, codec, from_bytes=False):
-    """Re-decode an archive member name with the chosen legacy codec.
+    """用选定的旧式代码页重新解码压缩包成员名称。
 
-    `from_bytes` is used for anything listed by 7-Zip, where undecodable bytes
-    arrive as private-use characters or surrogate escapes rather than as CP437
-    text. Plain ZIP members still need the CP437 round trip.
+    `from_bytes` 用于 7-Zip 列出的任何内容：其中无法解码的字节以专用区字符或代理转义的形式传入，
+    而不是 CP437 文本。普通 ZIP 成员仍需要 CP437 往返转换。
+    文本。普通 ZIP 成员仍需要 CP437 往返转换。
     """
     if not codec or codec.lower() in ("utf-8", "utf8", "auto"):
         return pua_escape(name)
@@ -277,7 +357,7 @@ def fix_name(name, codec, from_bytes=False):
 
 
 def looks_garbled(name):
-    """True when a listed name is not plain text, i.e. the bytes were not UTF-8."""
+    """当列表中的名称不是纯文本（即字节并非 UTF-8）时为 True。"""
     return has_raw_bytes(name) or any(0x2500 <= ord(ch) <= 0x259F for ch in name) or bool(
         re.search(r"[ÃÂÐÑÒÓÔÕÖØÙÚÛÜÝÞß][\x80-\xff]", name)
     )
@@ -287,12 +367,12 @@ CODEPAGES = ("gbk", "big5", "cp932", "cp949", "cp850", "cp437")
 
 
 def score_decoded(text):
-    """How much a decoded name looks like real filename text.
+    """一个解码后的名称有多像真正的文件名文本。
 
-    Single-byte code pages can technically decode almost any byte sequence, so
-    "it decoded" is not evidence. Counting CJK ideographs and penalising the
-    fallout that wrong guesses produce (half-width katakana, C1 controls,
-    unknown CJK ranges) reliably separates GBK from CP932 on the same bytes.
+    单字节代码页在技术上几乎可以解码任意字节序列，因此“能解码”本身并不是证据。通过统计 CJK 汉字数量，
+    并对错误猜测产生的副产物（半角片假名、C1 控制字符、未知 CJK 区段）扣分，可以可靠地区分同一串字节
+    究竟是 GBK 还是 CP932。
+    未知 CJK 区段）扣分，可以可靠地区分同一串字节究竟是 GBK 还是 CP932。
     """
     score = 0
     for ch in text:
@@ -300,28 +380,28 @@ def score_decoded(text):
         if cp < 0x20 or 0x7F <= cp <= 0x9F:
             score -= 5
         elif 0xFF61 <= cp <= 0xFF9F:
-            # Half-width katakana: what CP932 produces when it swallows GBK
-            # bytes it has no business decoding.
+            # 半角片假名：CP932 强行吞下本不该由它解码的 GBK 字节时产生的结果。
+            # 的结果。
             score -= 3
         elif 0x3040 <= cp <= 0x30FF:
-            score += 1  # real kana
+            score += 1  # 真正的假名
         elif 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF:
             score += 3
         elif 0xAC00 <= cp <= 0xD7AF:
             score += 3
         elif cp >= 0xF900:
-            score -= 2  # private use / compatibility fallout
+            score -= 2  # 专用区/兼容性副产物
     return score
 
 
-# This app ships on fnOS Mainland, where nearly every legacy archive comes from
-# a Chinese Windows box. Ties therefore go to GBK/Big5 rather than to a code
-# page that merely decodes the same bytes into rarer characters.
+# 本应用发布于 fnOS 大陆版，几乎每个旧式压缩包都来自中文 Windows 机器。
+# 因此得分相同时优先选择 GBK/Big5，而不是那些仅仅把同样字节解码成更罕见字符的代码页。
+# 而是那些仅仅把同样字节解码成更罕见字符的代码页。
 CODEPAGE_PRIOR = {"gbk": 2, "big5": 1}
 
 
 def pick_codepage(names):
-    """Choose the legacy code page that best explains these raw-byte names."""
+    """选择最能解释这些带原始字节名称的旧式代码页。"""
     if not names:
         return ""
     best, best_score = "", 0
@@ -339,7 +419,7 @@ def pick_codepage(names):
 
 
 def guess_codepage(entries):
-    """Pick the legacy code page for a listing that has undecodable names."""
+    """为含有无法解码名称的列表挑选旧式代码页。"""
     return pick_codepage([e.get("Path", "") for e in entries if has_raw_bytes(e.get("Path", ""))])
 
 
@@ -356,18 +436,18 @@ def codepage_choices():
 
 
 def check_acl(path, uid, mode="read"):
-    """Call trim.file.checkUserACL for the current gateway user.
+    """为当前网关用户调用 trim.file.checkUserACL。
 
-    Returns True (allowed), False (denied) or None (check unavailable — local dev).
+    返回 True（允许）、False（拒绝）或 None（无法检查 —— 本地开发环境）。
     """
     token = os.environ.get("TRIM_API_TOKEN", "")
     if not token:
-        # No token at all means we are not running behind the fnOS gateway
-        # (local development). Nothing to check against, so allow.
+        # 完全没有 token 说明我们不在 fnOS 网关之后运行（本地开发）。
+        # 没有可校验的对象，因此直接放行。
         return None
     if not uid:
-        # Inside fnOS the gateway always injects the user id; a missing id means
-        # the request did not come through the gateway, so refuse.
+        # 在 fnOS 内部，网关总会注入用户 ID；缺失 ID 说明请求并非经由网关而来，
+        # 因此拒绝。
         log("ACL check: missing X-Trim-Userid, denying")
         return False
     payload = {
@@ -412,14 +492,14 @@ def check_acl(path, uid, mode="read"):
         key = {"read": "readable", "write": "writable", "delete": "deletable"}.get(mode, "readable")
         return bool(data.get(key, False))
     except Exception as exc:
-        # Fail closed when a token is present: an unreachable ACL service must
-        # never turn into "everyone may read/write every file".
+        # 存在 token 时必须“失败即关闭”：无法连通的 ACL 服务绝不能变成“所有人可读写所有文件”。
+        # 译成：绝不因 ACL 服务不可达而放行一切。
         log("ACL check failed (%s), denying" % exc)
         return False
 
 
 def mask_secrets(argv):
-    """Hide -p<password> values before a command line is logged."""
+    """在记录命令行之前隐藏 -p<password> 的值。"""
     out = []
     for arg in argv:
         if isinstance(arg, bytes):
@@ -433,14 +513,13 @@ def mask_secrets(argv):
 
 
 # ---------------------------------------------------------------------------
-# password vault
+# 密码库
 # ---------------------------------------------------------------------------
-# Saved extraction passwords, so a repeated archive does not have to be typed
-# again. Stored per gateway user, 0600, never echoed back to the browser in
-# clear text.
+# 保存解压密码，这样再次打开同一个压缩包时就不必重新输入。按网关用户分别存储，权限 0600，
+# 绝不以明文形式回传给浏览器。
 
 VAULT_FILE = os.environ.get("YUZIP_VAULT", os.path.join(
-    os.environ.get("TRIM_PKGVAR") or os.environ.get("TRIM_APPDATA") or APPDEST,
+    os.environ.get("TRIM_PKGVAR") or APPDEST,
     "passwords.json"))
 VAULT_LOCK = threading.Lock()
 VAULT_MAX = 200
@@ -460,7 +539,7 @@ def _vault_save(data):
     if directory:
         os.makedirs(directory, exist_ok=True)
     tmp = VAULT_FILE + ".tmp"
-    # Create with 0600 from the start: the file holds plain passwords.
+    # 从一开始就以 0600 创建：该文件保存的是明文密码。
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
@@ -476,14 +555,14 @@ def _vault_key(uid):
 
 
 def vault_list(uid):
-    """Saved password entries for one user (passwords included: the user owns them)."""
+    """某个用户已保存的密码条目（包含密码：用户自己拥有这些密码）。"""
     with VAULT_LOCK:
         items = _vault_load().get(_vault_key(uid)) or []
     return [it for it in items if isinstance(it, dict) and it.get("password")]
 
 
 def vault_remember(uid, password, label="", path=""):
-    """Store a password once; updating the label/path when it already exists."""
+    """保存一次密码；若已存在则更新其标签/路径。"""
     password = (password or "").strip()
     if not password:
         return False
@@ -523,17 +602,16 @@ def vault_forget(uid, entry_id):
 
 
 def vault_unlock(uid, path):
-    """Try every saved password against an archive until one lists it.
+    """逐个尝试已保存的密码，直到某个密码能列出该压缩包。
 
-    Returns the working password or "" — this is what makes "already configured
-    passwords can be picked directly" work without asking the user again.
+    返回可用的密码或 "" —— 这正是“已配置的密码可直接选用”而不再询问用户的原因。
     """
     if not path:
         return ""
     items = vault_list(uid)
     if not items:
         return ""
-    # Entries tied to this exact path first, then everything else.
+    # 与这个确切路径绑定的条目优先，其余次之。
     items.sort(key=lambda it: 0 if it.get("path") == path else 1)
     for it in items:
         pwd = it.get("password") or ""
@@ -546,7 +624,7 @@ def vault_unlock(uid, path):
 
 
 def _password_opens(path, password):
-    """Cheap probe: does this password let 7-Zip read the archive at all?"""
+    """快速探测：这个密码能否让 7-Zip 读取该压缩包？"""
     try:
         wrapper = tar_wrapper(path)
         if wrapper:
@@ -561,8 +639,8 @@ def _password_opens(path, password):
 
 
 def run7z(args, job=None, timeout=None):
-    # -y must come right after the command: a trailing -y would be parsed as a
-    # filename when the caller used `--` to stop switch parsing.
+    # -y 必须紧跟在命令之后：如果调用方使用 `--` 停止开关解析，末尾的 -y 会被当作文件名解析。
+    # 解析。
     cmd = [SEVENZ, args[0], "-y"] + args[1:]
     log("run: %s" % mask_secrets(cmd))
     if job is None:
@@ -577,8 +655,8 @@ def run7z(args, job=None, timeout=None):
     lines = []
     for line in proc.stdout:
         line = line.rstrip("\r\n")
-        # Keep blank lines in the captured output: `l -slt` uses them as the
-        # separator between member blocks, so dropping them merges every entry.
+        # 在捕获的输出中保留空行：`l -slt` 用空行作为成员块之间的分隔符，
+        # 丢掉它们会把所有条目合并在一起。
         lines.append(line)
         if line.strip():
             job["log"].append(line)
@@ -604,13 +682,13 @@ def _dos_datetime(ts):
 
 
 def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
-    """Create a ZIP whose member names are the raw bytes of a legacy code page.
+    """创建一个成员名称为旧式代码页原始字节的 ZIP。
 
-    Writes the local-file and central-directory headers directly so the name
-    bytes stay GBK/Big5/... and bit 11 (the UTF-8 flag) is clear, which is what
-    Windows Explorer and older tools expect. Data is streamed through zlib
-    deflate (no whole-file buffering) and the header sizes are patched in place
-    afterwards, so the result is an ordinary portable ZIP.
+    直接写入本地文件头和中央目录头，使名称字节保持 GBK/Big5/... 且第 11 位（UTF-8 标志）保持清零，
+    这正是 Windows 资源管理器与旧工具所期望的。数据通过 zlib deflate 流式处理（不整体缓冲文件），
+    随后原地修补头部中的大小字段，因此生成结果是一个普通的可移植 ZIP。
+    数据通过 zlib deflate 流式处理（不整体缓冲文件），
+    随后原地修补头部中的大小字段，因此生成结果是一个普通的可移植 ZIP。
     """
     import struct
     import zlib
@@ -631,8 +709,8 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
                 rel_root = os.path.relpath(root, src).replace(os.sep, "/")
                 if rel_root == ".":
                     rel_root = ""
-                # Directory records keep empty folders alive; a trailing slash
-                # is what ZIP consumers look for.
+                # 目录记录用于保留空文件夹；ZIP 的使用方通过结尾的斜杠来识别它们。
+                # 文件夹。
                 arc_dir = (base + ("/" + rel_root if rel_root else "") + "/") if base else (rel_root + "/" if rel_root else "")
                 if arc_dir:
                     entries.append((root, arc_dir, True))
@@ -644,9 +722,9 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
             entries.append((src, os.path.basename(src), False))
     if not entries:
         raise ValueError("没有可压缩的文件")
-    # The classic ZIP footer stores sizes/offsets in 32 bits and the entry
-    # count in 16 bits. ZIP64 records are not written here, so refuse the
-    # out-of-range cases instead of producing a corrupt archive.
+    # 传统 ZIP 尾部用 32 位保存大小/偏移，用 16 位保存条目数量。此处不写入 ZIP64 记录，
+    # 因此拒绝越界情况，而不是生成损坏的压缩包。
+    # 因此拒绝越界情况，而不是生成损坏的压缩包。
     if len(entries) > 65535:
         raise ValueError("文件数量超过 65535 个，GBK 编码的 ZIP 无法记录；请改用 UTF-8 编码或 7z 格式")
     total_bytes = 0
@@ -670,11 +748,13 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
         _write_zip(fh_path=out, entries=entries, codec=codec, level=level, job=job,
                    total=total)
     except Exception:
-        # Do not leave a truncated archive behind after a failure or cancel.
-        try:
-            os.unlink(out)
-        except OSError:
-            pass
+        # 失败或取消后不要留下被截断的压缩包；但绝不删除运行前就存在的用户文件。
+        preexisting = job.get("_preexisting") or set()
+        if os.path.basename(out) not in preexisting:
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
         raise
     return {"output": out, "format": "zip", "filenameEncoding": codec,
             "method": "raw-zip-headers(deflate)", "count": len(entries)}
@@ -704,7 +784,7 @@ def _write_zip(fh_path, entries, codec, level, job, total):
                 continue
             dtime, ddate = _dos_datetime(st.st_mtime)
             offset = fh.tell()
-            # local file header: deflate, no UTF-8 flag, placeholders patched below
+            # 本地文件头：deflate，不设置 UTF-8 标志，占位符稍后修补
             fh.write(struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0, 8, dtime, ddate,
                                  0, 0, 0, len(name), 0) + name)
             co = zlib.compressobj(level, zlib.DEFLATED, -15)
@@ -729,7 +809,7 @@ def _write_zip(fh_path, entries, codec, level, job, total):
             csize += len(tail)
             crc &= 0xFFFFFFFF
             end = fh.tell()
-            # patch crc/csize/usize into the local header (offsets 14/18/22)
+            # 将 crc/csize/usize 修补进本地文件头（偏移 14/18/22）
             fh.seek(offset + 14)
             fh.write(struct.pack("<3L", crc, csize, usize))
             fh.seek(end)
@@ -740,10 +820,10 @@ def _write_zip(fh_path, entries, codec, level, job, total):
 
         cd_start = fh.tell()
         for name, crc, csize, usize, offset, dtime, ddate, is_dir in central:
-            # Directories are stored (method 0); files were deflated above.
+            # 目录以存储方式保存（method 0）；文件在上面已用 deflate 压缩。
             method = 0 if is_dir else 8
-            # "Made by" = UNIX (3) so external_attr carries real mode bits: this
-            # is what lets Linux consumers see executable bits and folders.
+            # “创建者”设为 UNIX (3)，使 external_attr 携带真实的 mode 位：
+            # 这样 Linux 下的使用方才能看到可执行位和文件夹。
             made_by = (3 << 8) | 20
             ext_attr = ((0o40755 if is_dir else 0o100644) & 0xFFFF) << 16
             fh.write(struct.pack("<4s6H3L5H2L", b"PK\x01\x02", made_by, 20, 0, method,
@@ -754,10 +834,92 @@ def _write_zip(fh_path, entries, codec, level, job, total):
                              cd_size, cd_start, 0))
 
 
+def _head_bytes(path, n=512):
+    try:
+        with open(path, "rb") as f:
+            return f.read(n)
+    except Exception:
+        return b""
+
+
+def is_gzip_tar(path):
+    """当 gzip/bzip2/xz 流解压后是 tar 归档时为 True。
+
+    用于没有扩展名（裸）的文件 —— 这类文件的真实格式必须从字节而非名称嗅探。只解压前 512 字节。
+    """
+    # 必须读到 6 字节：bzip2 的魔数是 3 字节、xz 是 6 字节，
+    # 只读 2 字节会让这两个分支的判断永远不成立。
+    head = _head_bytes(path, 6)
+    if head[:2] == b"\x1f\x8b":
+        import gzip
+        opener = gzip.open
+    elif head[:3] == b"BZh":
+        import bz2
+        opener = bz2.open
+    elif head[:6] == b"\xfd7zXZ\x00":
+        import lzma
+        opener = lzma.open
+    else:
+        return ""
+    try:
+        with opener(path, "rb") as f:
+            inner = f.read(512)
+    except Exception:
+        return ""
+    return "tar" if inner[257:262] == b"ustar" else ""
+
+
+def detect_format(path):
+    """忽略扩展名，根据魔数检测真实的压缩包格式。
+
+    返回规范化标签（7z / zip / rar / rar5 / tar / tar.gz / tar.bz2 / tar.xz / gzip / bzip2 / xz / zstd / iso / cab / ...），
+    未知时返回 ""。这使我们能打开没有后缀的裸文件，并告诉用户名称错误的文件到底是什么。
+    返回规范化标签（7z / zip / rar / rar5 / tar / tar.gz / tar.bz2 / tar.xz / gzip / bzip2 / xz / zstd / iso / cab / ...），
+    未知时返回 ""。这使我们能打开没有后缀的裸文件，并告诉用户名称错误的文件到底是什么。
+    """
+    head = _head_bytes(path, 512)
+    if not head:
+        return ""
+    # ZIP 即使拼接在很长的前缀之后仍然是 ZIP（见 zip_prefix_offset）。
+    if zip_prefix_offset(path) >= 0:
+        return "zip"
+    if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "7z"
+    if head.startswith(b"Rar!\x1a\x07\x01\x00"):
+        return "rar5"
+    if head.startswith(b"Rar!\x1a\x07\x00"):
+        return "rar"
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "zip"
+    if head[257:262] == b"ustar":
+        return "tar"
+    if head[:2] == b"\x1f\x8b":
+        return "tar.gz" if is_gzip_tar(path) == "tar" else "gzip"
+    if head[:3] == b"BZh":
+        return "tar.bz2" if is_gzip_tar(path) == "tar" else "bzip2"
+    if head[:6] == b"\xfd7zXZ\x00":
+        return "tar.xz" if is_gzip_tar(path) == "tar" else "xz"
+    if head[:4] == b"\x28\xb5\x2f\xfd":
+        return "zstd"
+    if head.startswith(b"MSCF"):
+        return "cab"
+    try:
+        with open(path, "rb") as f:
+            f.seek(32769)
+            if f.read(5) == b"CD001":
+                return "iso"
+    except Exception:
+        pass
+    return ""
+
+
 def is_zip(path):
-    return os.path.splitext(path)[1].lower() in (
+    """当文件根据魔数或已知的容器后缀判定为 ZIP 时为 True。"""
+    if os.path.splitext(path)[1].lower() in (
         ".zip", ".jar", ".apk", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".whl"
-    )
+    ):
+        return True
+    return detect_format(path) == "zip"
 
 
 TAR_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz")
@@ -765,12 +927,23 @@ TAR_STREAMS = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "zst": "zstd", "zstd": 
 
 
 def tar_wrapper(path):
-    """Return the inner compressor name when path is a single-stream *.tar.* file.
+    """当 path 是单流 *.tar.* 文件时，返回其内部压缩器的名称。
 
-    7-Zip treats foo.tar.gz as a gzip archive holding ONE member named foo.tar,
-    so listing yields a single entry and `x -- member` filters nothing. Such
-    files must be expanded twice: gzip-in -> tar listing/extraction.
+    7-Zip 把 foo.tar.gz 当作一个包含名为 foo.tar 的成员的 gzip 归档处理，
+    因此列出时只有一个条目，而 `x -- member` 无法过滤任何内容。这类文件必须展开两次：
+    先 gzip 输入 -> 再进行 tar 的列出/解压。通过魔数检测，对裸（无扩展名）流同样有效。
+    先 gzip 输入 -> 再进行 tar 的列出/解压。通过魔数检测，对裸（无扩展名）流同样有效。
     """
+    # 魔数优先：没有后缀（或后缀有误导性）的文件仍然可能是 tar.gz。
+    magic = is_gzip_tar(path)
+    if magic == "tar":
+        head = _head_bytes(path, 2)
+        if head[:2] == b"\x1f\x8b":
+            return "gzip"
+        if head[:3] == b"BZh":
+            return "bzip2"
+        if head[:6] == b"\xfd7zXZ\x00":
+            return "xz"
     lower = path.lower()
     if not lower.endswith(TAR_SUFFIXES):
         return None
@@ -785,11 +958,11 @@ def tar_wrapper(path):
 
 
 def parse_7z_listing(out):
-    """Parse `7zz l -slt` output into member entries.
+    """将 `7zz l -slt` 的输出解析为成员条目。
 
-    The listing starts with a header block (archive path, Type, Physical Size)
-    followed by a "----------" separator; only blocks after that separator are
-    members, and blocks are separated by blank lines rather than dashes.
+    列表以头信息块（归档路径、Type、Physical Size）开头，后面跟着一个 "----------" 分隔行；
+    只有该分隔行之后的块才是成员，块之间用空行而非破折号分隔。
+    只有该分隔行之后的块才是成员，块之间用空行而非破折号分隔。
     """
     entries, cur, started = [], {}, False
     for line in out.splitlines():
@@ -810,15 +983,44 @@ def parse_7z_listing(out):
             cur[k.strip()] = v.strip()
     if cur.get("Path"):
         entries.append(cur)
+    # 根据 7-Zip 的属性字符串（"D" 标志）标记目录。压缩包中是否存在文件夹取决于归档本身；
+    # 如果存在，则把文件夹排在最前，并为其赋予其下所有内容的总大小。
+    # 如果存在，则把文件夹排在最前，并为其赋予其下所有内容的总大小。
+    for e in entries:
+        attrs = e.get("Attributes", "") or ""
+        e["Folder"] = bool(e.get("Folder") or attrs.lstrip().startswith("D") or
+                           " D " in (" " + attrs + " "))
+    folders = [e for e in entries if e["Folder"]]
+    if folders:
+        # 先为文件路径建立一次索引，再用二分查找回答每个文件夹的“前缀下总和”，
+        # 而不是重新扫描每个条目（当压缩包包含很多文件夹时那是 O(n²)）。
+        # 而不是重新扫描每个条目（当压缩包包含很多文件夹时那是 O(n²)）。
+        import bisect
+        pairs = sorted((x["Path"], int(float(x.get("Size", 0) or 0)))
+                       for x in entries if not x["Folder"])
+        paths = [p for p, _ in pairs]
+        cumulative = [0]
+        for _, size in pairs:
+            cumulative.append(cumulative[-1] + size)
+        for e in folders:
+            prefix = e["Path"].rstrip("/") + "/"
+            lo = bisect.bisect_left(paths, prefix)
+            # 上界：任何以 `prefix` 开头的字符串都排在 `prefix` + U+10FFFF（最高 Unicode 码位）之前。
+            # 之前。
+            hi = bisect.bisect_right(paths, prefix + "\U0010ffff")
+            under = cumulative[hi] - cumulative[lo]
+            own = int(float(e.get("Size", 0) or 0))
+            e["Size"] = max(own, under)
+        entries.sort(key=lambda x: (not x["Folder"], x["Path"].lower()))
     return entries
 
 
 # ---------------------------------------------------------------------------
-# job management
+# 任务管理
 # ---------------------------------------------------------------------------
 
 def sweep_jobs():
-    """Drop old finished jobs so a long-running service does not grow forever."""
+    """清理旧的已完成任务，使长时间运行的服务不会无限膨胀。"""
     now = time.time()
     with JOBS_LOCK:
         dead = [jid for jid, j in JOBS.items()
@@ -838,7 +1040,7 @@ def new_job(kind, title=""):
             "id": jid, "kind": kind, "title": title or kind, "done": False, "ok": False,
             "progress": 0, "log": [], "error": None, "result": None,
             "proc": None, "procs": [], "cancelled": False,
-            "started": time.time(), "finished": None,
+            "queued": True, "started": time.time(), "finished": None,  # queued→False，worker 启动时改为 False
         }
     sweep_jobs()
     return jid
@@ -854,16 +1056,17 @@ def job_view(jid):
             "done": job["done"], "ok": job["ok"], "progress": job["progress"],
             "log": job["log"][-60:], "error": job["error"], "result": job["result"],
             "cancelled": job.get("cancelled", False),
+            "queued": job.get("queued", False),
             "started": job.get("started", 0),
             "elapsed": round((job.get("finished") or time.time()) - job.get("started", 0), 1),
-            # Set when the archive needs a password: the UI then prompts
-            # instead of showing a bare error.
+            # 当压缩包需要密码时设置：界面随后弹出输入框，
+            # 而不是显示一条光秃秃的错误。
             "needPassword": job.get("needPassword", False),
         }
 
 
 def list_jobs():
-    """Snapshot of all retained jobs, newest first, for the monitor panel."""
+    """所有保留任务的快照，最新的在前，供监控面板使用。"""
     with JOBS_LOCK:
         ids = list(JOBS)
     views = [job_view(jid) for jid in ids]
@@ -874,6 +1077,16 @@ def list_jobs():
 
 def worker(jid, fn, params):
     job = JOBS[jid]
+    job["queued"] = False   # 空出了一个槽位；该任务现在真正开始运行
+    # 排队期间已被取消：不再启动任何子进程，直接标记完成。
+    # 这覆盖了“任务已从队列取出但尚未真正开始”的竞态窗口。
+    if job.get("cancelled"):
+        job["error"] = "任务已取消"
+        job["done"] = True
+        job["finished"] = time.time()
+        job["proc"] = None
+        job["procs"] = []
+        return
     try:
         result = fn(job, params)
         job["result"] = result
@@ -894,18 +1107,133 @@ def worker(jid, fn, params):
         job["finished"] = time.time()
         job["proc"] = None
         job["procs"] = []
+        # 清理为此任务创建的临时 ZIP 切片。
+        for tmp in job.pop("tempfiles", []):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def submit_job(jid, fn, params):
+    """将任务排队，并在并行槽位空闲时启动它。"""
+    with PARALLEL_LOCK:
+        _JOB_QUEUE.append((jid, fn, params))
+        pump_jobs_locked()
+
+
+def pump_jobs():
+    with PARALLEL_LOCK:
+        pump_jobs_locked()
+
+
+def pump_jobs_locked():
+    """启动队列中的任务，直到达到配置的并发上限。调用方持有 PARALLEL_LOCK。"""
+    global _RUNNING
+    limit = get_parallel()
+    while _RUNNING < limit and _JOB_QUEUE:
+        jid, fn, params = _JOB_QUEUE.popleft()
+        _RUNNING += 1
+        def run(_jid=jid, _fn=fn, _p=params):
+            try:
+                worker(_jid, _fn, _p)
+            finally:
+                global _RUNNING
+                with PARALLEL_LOCK:
+                    _RUNNING -= 1
+                    pump_jobs_locked()   # 启动下一个等待中的任务
+        threading.Thread(target=run, daemon=True).start()
+
+
+def job_queue_info():
+    with PARALLEL_LOCK:
+        return {"max": get_parallel(), "running": _RUNNING,
+                "queued": len(_JOB_QUEUE)}
 
 
 # ---------------------------------------------------------------------------
-# operations
+# 操作
 # ---------------------------------------------------------------------------
+
+def zip_prefix_offset(path):
+    """在可能带前缀的文件中，ZIP 归档开始的字节偏移。
+
+    普通 ZIP 返回 0；自解压/拼接式 ZIP（MP4 头、EXE 存根等）返回正的偏移量；
+    文件不是有效 ZIP 时返回 -1。Python 的 zipfile 能容忍这类前缀；7-Zip 只对较短的前缀容忍，
+    因此知道偏移量后，我们可以给它一个干净的切片。
+    因此知道偏移量后，我们可以给它一个干净的切片。
+    """
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            if size < 22:
+                return -1
+            tail = min(size, 65557)  # 64 KiB + EOCD 大小
+            f.seek(size - tail)
+            data = f.read()
+            idx = data.rfind(b"PK\x05\x06")
+            if idx < 0 or idx + 22 > len(data):
+                return -1
+            eocd_abs = size - tail + idx
+            cd_size, cd_off = struct.unpack_from("<II", data, idx + 12)
+            if cd_size == 0xFFFFFFFF or cd_off == 0xFFFFFFFF:  # ZIP64 —— 不处理
+                return -1
+            prefix = eocd_abs - cd_size - cd_off
+            if prefix < 0 or prefix >= size:
+                return -1
+            f.seek(prefix)
+            if f.read(4) not in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+                return -1
+            return prefix
+    except Exception:
+        return -1
+
+
+def sfx_zip_path(path, job):
+    """把带前缀归档中的 ZIP 部分提取到临时文件。
+
+    临时文件登记在任务上，任务结束时删除。否则，对于拼接在很大前缀（例如 44 MB MP4）之后的 ZIP，
+    即使 ZIP 本身完全有效，7-Zip 也会报告 "Is not archive"。
+    即使 ZIP 本身完全有效，7-Zip 也会报告 "Is not archive"。
+    """
+    prefix = zip_prefix_offset(path)
+    if prefix <= 0:
+        return path
+    fd, tmp = tempfile.mkstemp(prefix="YuZip-sfx-", suffix=".zip")
+    os.close(fd)
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as src, open(tmp, "wb") as dst:
+            src.seek(prefix)
+            remaining = size - prefix
+            while remaining > 0:
+                if job.get("cancelled"):
+                    raise RuntimeError("任务已取消")
+                chunk = src.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                dst.write(chunk)
+                remaining -= len(chunk)
+        job.setdefault("tempfiles", []).append(tmp)
+        log("prefixed ZIP: stripped %d bytes into %s" % (prefix, tmp))
+        return tmp
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 
 def detect_mislabeled(path):
-    """Return a helpful message when a file's extension lies about its format.
+    """当文件的扩展名与其真实格式不符时，返回一条有用的提示信息。
 
-    A very common support case is a video/media file renamed to .zip (or .7z).
-    7-Zip reports a generic "Is not archive"; sniffs the real magic bytes here
-    so the UI can tell the user what the file actually is.
+    一个很常见的支持场景是：把视频/媒体文件改名为 .zip（或 .7z）。7-Zip 只会报笼统的 "Is not archive"；
+    这里嗅探真实的魔数，让界面告诉用户这个文件到底是什么。带有非 ZIP 前缀的*有效* ZIP
+    （自解压/拼接式归档）不属于格式不符：它们确实可以打开，由 sfx_zip_path() 处理。
+    处理。
+    （自解压/拼接式归档）不属于格式不符：它们确实可以打开，由 sfx_zip_path() 处理。
     """
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     archive_exts = {
@@ -920,21 +1248,22 @@ def detect_mislabeled(path):
             head = f.read(16)
     except Exception:
         return ""
-    # ftyp at offset 4 = ISO BMFF (MP4/M4V/MOV/HEIC). Not a ZIP archive.
+    # 真正的 ZIP（无论是否带前缀）永远不算格式不符，无论其扩展名或开头字节如何。
+    # 如何。
+    if zip_prefix_offset(path) >= 0:
+        return ""
+    # 偏移 4 处的 ftyp = ISO BMFF（MP4/M4V/MOV/HEIC）。不是归档。
     if len(head) >= 12 and head[4:8] == b"ftyp":
         brand = head[8:12].decode("ascii", "replace").strip()
         label = {"isom": "MP4 视频", "mp41": "MP4 视频", "mp42": "MP4 视频",
                  "qt  ": "MOV 视频", "heic": "HEIC 图片"}.get(brand, "视频/媒体文件")
         return "这个文件其实是 %s（扩展名是 .%s，但内容是 %s 格式），不是压缩包，无法解压。" % (
             label, ext, brand or "MP4")
-    # Other obvious magic bytes that are definitely not archives.
+    # 其他明显、确定不是归档的魔数。
     magic_labels = [
         (b"\x89PNG\r\n\x1a\n", "PNG 图片"),
         (b"\xff\xd8\xff", "JPEG 图片"),
         (b"%PDF", "PDF 文档"),
-        (b"PK\x03\x04", ""),  # real ZIP — not a mismatch
-        (b"7z\xbc\xaf'\x1c", ""),  # real 7z
-        (b"Rar!\x1a\x07", ""),  # real RAR
     ]
     for sig, label in magic_labels:
         if head.startswith(sig) and label:
@@ -955,8 +1284,8 @@ def do_list(job, params):
     lpassword = params.get("password") or ""
     auto_unlocked = False
     if not lpassword and params.get("useVault", True):
-        # No password typed yet: reuse one the user already saved for this
-        # archive instead of prompting again.
+        # 尚未输入密码：复用用户已为这个压缩包保存的密码，而不是再次询问。
+        # 码。
         saved = vault_unlock(uid, path)
         if saved:
             lpassword, auto_unlocked = saved, True
@@ -968,19 +1297,23 @@ def do_list(job, params):
         out = list_tar_stream(job, path)
         rc = 0
     else:
-        largs += ["--", path]
+        zpath = sfx_zip_path(path, job)
+        if zpath != path:
+            largs.insert(1, "-tzip")  # 在剥离后的副本上强制指定 ZIP 类型
+        largs += ["--", zpath]
         rc, out = run7z(largs, job=job)
     lowered = (out or "").lower()
     if "enter password" in lowered or "wrong password" in lowered:
         if auto_unlocked:
-            # The saved password no longer fits: fall through to asking.
+            # 已保存的密码不再适用：转入询问用户。
             raise PasswordRequired("保存的密码打不开这个压缩包，请输入密码")
         raise PasswordRequired("该压缩包已加密（含文件名），需要密码才能列出内容")
-    if rc != 0 and not parse_7z_listing(out):
+    parsed = parse_7z_listing(out)
+    if rc != 0 and not parsed:
         raise RuntimeError("7-Zip 无法读取压缩包（可能需要密码或分卷不完整）")
-    entries = parse_7z_listing(out)
-    # Names that 7-Zip could not decode (7z/rar/tar hold raw non-UTF-8 bytes just
-    # like ZIP does) are offered back as text via the chosen code page.
+    entries = parsed
+    # 7-Zip 无法解码的名称（7z/rar/tar 和 ZIP 一样存放原始的非 UTF-8 字节）通过所选代码页以文本形式回传。
+    # 文本形式回传。
     guessed = ""
     if not codec and any(looks_garbled(e.get("Path", "")) for e in entries):
         guessed = guess_codepage(entries)
@@ -994,25 +1327,25 @@ def do_list(job, params):
         e["Garbled"] = looks_garbled(original)
     return {
         "path": path, "entries": entries, "count": len(entries),
-        "zip": is_zip(path), "codepage": effective,
+        "zip": is_zip(path), "format": detect_format(path), "codepage": effective,
         "guessedCodepage": guessed,
         "suggestCodepage": bool(guessed),
         "output": out[-4000:],
-        # Tell the front end a vault password was used so it can show a hint
-        # and offer the value in the dropdown.
+        # 告知前端使用了密码库中的密码，以便显示提示并在下拉框中提供该值。
+        # 该值。
         "autoUnlocked": auto_unlocked,
         "usedPassword": lpassword if auto_unlocked else "",
     }
 
 
 def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True):
-    """Extract a legacy-encoded ZIP with Python, repairing member names."""
+    """用 Python 解压旧式编码的 ZIP，并修复成员名称。"""
     os.makedirs(dest, exist_ok=True)
     wanted = None
     if members:
-        # The UI may send the raw 7-Zip name (private-use characters) or the
-        # repaired one; accept either so a selection made before switching the
-        # code page still matches.
+        # 界面可能发送原始 7-Zip 名称（专用区字符）或修复后的名称；两者都接受，
+        # 这样在切换代码页之前所做的选择仍然能够匹配。
+        # 匹配。
         wanted = set()
         for m in members:
             wanted.add(m)
@@ -1049,10 +1382,10 @@ def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True)
 
 
 def zip_needs_codepage(path, password=""):
-    """True when a ZIP's names cannot be decoded as UTF-8.
+    """当 ZIP 的名称无法按 UTF-8 解码时为 True。
 
-    7-Zip writes such names out as mojibake, so detecting it up front lets us
-    take the repairing path instead of leaving a folder of broken names.
+    7-Zip 会把这类名称输出成乱码，提前检测出来就能走修复路径，
+    而不是留下一个名称全坏的文件夹。
     """
     if password or not is_zip(path):
         return False
@@ -1071,7 +1404,7 @@ def zip_needs_codepage(path, password=""):
 
 
 def list_tar_stream(job, path):
-    """List members of foo.tar.gz by expanding the outer stream into a tar."""
+    """通过把外层流展开为 tar 来列出 foo.tar.gz 的成员。"""
     p1 = subprocess.Popen([SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     p2 = subprocess.Popen([SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
@@ -1095,19 +1428,19 @@ def list_tar_stream(job, path):
     return "\n".join(lines)
 
 
-def extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec=""):
-    """Extract foo.tar.gz/.tar.xz/... by piping the outer stream into tar.
+def extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec="", existing=None):
+    """通过将外层流管道输入 tar 来解压 foo.tar.gz/.tar.xz/...。
 
-    7-Zip cannot apply member filters to a stream read from stdin, so when
-    members are requested the tar is expanded to a temp dir first and the
-    selected paths are then moved into place.
+    7-Zip 无法对从 stdin 读取的流应用成员过滤，因此当指定了成员时，
+    先把 tar 展开到临时目录，再把选中的路径移动到目标位置。
+    先把 tar 展开到临时目录，再把选中的路径移动到目标位置。
     """
     if password:
         raise ValueError("%s 不支持按成员解压，请先解压外层流或改用 7z/zip" % os.path.basename(path))
     p1 = subprocess.Popen([SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if members:
-        staged = tempfile.mkdtemp(prefix="yuzip-tar-")
+        staged = tempfile.mkdtemp(prefix="YuZip-tar-")
         stage = subprocess.Popen([SEVENZ, "x", "-si", "-ttar", "-y", "-o%s" % staged],
                                  stdin=p1.stdout, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
@@ -1123,12 +1456,21 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
         if stage.returncode != 0:
             shutil.rmtree(staged, ignore_errors=True)
             raise RuntimeError("解压失败（退出码 %d）" % stage.returncode)
-        # Staged names on disk are raw bytes; normalise the selection the same
-        # way so a repaired "中文.txt" still matches the file we just wrote.
+        # 磁盘上暂存的名称是原始字节；用同样的方式规范化所选名称，
+        # 使修复后的“中文.txt”仍然能匹配刚写入的文件。
         wanted = set()
         for m in members:
-            wanted.add(m.replace("\\", "/").lstrip("./"))
-            wanted.add(pua_escape(m).replace("\\", "/").lstrip("./"))
+            normalized = m.replace("\\", "/")
+            # 只去掉开头的一个 "./"，而不是去掉所有开头的 . 或 / ——
+            # `.lstrip("./")` 会把名为 `.hidden` 的成员变成 `hidden`。
+            if normalized.startswith("./"):
+                normalized = normalized[2:]
+            normalized = normalized.lstrip("/")
+            wanted.add(normalized)
+            pua = pua_escape(m).replace("\\", "/")
+            if pua.startswith("./"):
+                pua = pua[2:]
+            wanted.add(pua.lstrip("/"))
         count = 0
         try:
             for root, _dirs, files in os.walk(staged):
@@ -1174,7 +1516,7 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
         if "wrong password" in lowered or "enter password" in lowered:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）" % p2.returncode)
-    renamed, used = repair_extracted_names(dest, codec)
+    renamed, used = repair_extracted_names(dest, codec, existing)
     result = {"dest": dest, "method": "7zzs-tar-stream", "output": out[-4000:]}
     if renamed:
         result["renamed"] = renamed
@@ -1183,41 +1525,52 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
     return result
 
 
-def _raw_name_entries(root):
-    """Yield (dirpath_bytes, disk_name_bytes, raw_name_bytes) for legacy names.
+def _snapshot_paths(root):
+    """记录目录树里所有已存在的绝对路径（字节形式），用于区分本次解压的新文件。"""
+    seen = set()
+    for dirpath, dirnames, filenames in os.walk(root.encode()):
+        for name in dirnames + filenames:
+            seen.add(os.path.join(dirpath, name))
+    return seen
 
-    7-Zip writes undecodable member names to disk in one of two ways, depending
-    on the build:
-      * 26.x passes the bytes through, so the name is not valid UTF-8 at all;
-      * older builds park each byte in U+EF00..U+EFFF, which *is* valid UTF-8.
-    We need both forms: `disk_name` is what actually exists on disk (for the
-    rename source) and `raw_name` is the recovered original bytes (for decoding).
+
+def _raw_name_entries(root, exclude=None):
+    """为旧式名称生成 (dirpath_bytes, disk_name_bytes, raw_name_bytes)。
+
+    根据版本不同，7-Zip 把无法解码的成员名称写入磁盘的方式有两种：
+    * 26.x 直接透传字节，因此名称根本不是合法的 UTF-8；
+    * 较旧的版本把每个字节暂存到 U+EF00..U+EFFF，这*是*合法的 UTF-8。
+    两种形式都需要：`disk_name` 是磁盘上实际存在的名称（用作重命名来源），
+    而 `raw_name` 是恢复出的原始字节（用于解码）。
+    `exclude` 是解压前就存在的路径集合，命中时跳过，避免误改目标目录里无关的旧文件。
     """
     for dirpath, dirnames, filenames in os.walk(root.encode(), topdown=False):
         for name in list(dirnames) + list(filenames):
+            if exclude and os.path.join(dirpath, name) in exclude:
+                continue
             try:
                 text = name.decode("utf-8")
             except UnicodeDecodeError:
-                yield dirpath, name, name          # raw bytes (26.x)
+                yield dirpath, name, name          # 原始字节（26.x）
                 continue
             if any(0xEF00 <= ord(ch) <= 0xEFFF for ch in text):
-                yield dirpath, name, name_to_bytes(text)  # PUA escapes (old builds)
+                yield dirpath, name, name_to_bytes(text)  # PUA 转义（旧版本）
 
 
-def repair_extracted_names(dest, codec=""):
-    """Rename files/dirs 7-Zip wrote with raw non-UTF-8 bytes to real text.
+def repair_extracted_names(dest, codec="", existing=None):
+    """把 7-Zip 以原始非 UTF-8 字节写入的文件/目录重命名为真实文本。
 
-    Extracting a legacy-encoded 7z/rar/tar leaves the archive's raw bytes on
-    disk, which every file manager renders as mojibake. The bytes are the
-    original name in some old code page, so decoding and renaming them makes
-    the result look like the archive was UTF-8 all along.
+    解压旧式编码的 7z/rar/tar 会把归档中的原始字节留在磁盘上，所有文件管理器都显示成乱码。
+    这些字节是某个旧式代码页中的原始名称，解码后重命名，就能让结果看起来
+    就像归档一直是 UTF-8 的一样。
+    `existing` 是解压前已存在的路径集合，只处理本次解压新产生的乱码文件。
     """
-    found = list(_raw_name_entries(dest))
+    found = list(_raw_name_entries(dest, existing))
     if not found:
         return 0, ""
 
     if not codec or codec.lower() in ("utf-8", "utf8", "auto"):
-        # Score the candidates on the names actually on disk.
+        # 根据磁盘上实际存在的名称对候选代码页评分。
         best, best_score = "", 0
         for cand in CODEPAGES:
             score = CODEPAGE_PRIOR.get(cand, 0)
@@ -1239,7 +1592,7 @@ def repair_extracted_names(dest, codec=""):
         except UnicodeDecodeError:
             continue
         src = os.path.join(dirpath, disk_name)
-        # Stay inside dest even if the archive stored slashes or "..".
+        # 即使归档中存储了斜杠或 ".."，也不要越出 dest。
         if "/" in text or text in (".", ".."):
             continue
         target = os.path.join(dirpath, text.encode("utf-8"))
@@ -1254,12 +1607,12 @@ def repair_extracted_names(dest, codec=""):
 
 
 def member_filters(members, codec=""):
-    """Turn selected member names into argv entries 7-Zip will actually match.
+    """把选中的成员名称转换为 7-Zip 真正能匹配的 argv 条目。
 
-    Names shown in the UI may be repaired text ("中文.txt") or private-use
-    placeholders, while the archive stores raw non-UTF-8 bytes. Matching works
-    by bytes only, so every candidate is resolved back to the bytes stored in
-    the archive and passed to 7-Zip as bytes.
+    界面显示的名称可能是修复后的文本（“中文.txt”）或专用区占位符，而归档中存储的是原始非 UTF-8 字节。
+    匹配只能按字节进行，因此把每个候选名称还原为归档中存储的字节，并作为字节传给 7-Zip。
+    字节。
+    匹配只能按字节进行，因此把每个候选名称还原为归档中存储的字节，并作为字节传给 7-Zip。
     """
     out = []
     for m in members:
@@ -1289,13 +1642,16 @@ def do_extract(job, params):
     mismatch = detect_mislabeled(path)
     if mismatch:
         raise ValueError(mismatch)
+    # 对于拼接在很长前缀之后的 ZIP，7-Zip 无法自动识别出归档。
+    # 改为对 ZIP 部分的干净副本进行操作。
+    zpath = sfx_zip_path(path, job)
 
     dest_arg = (params.get("dest") or "").strip()
     if dest_arg:
         dest = safe_path(dest_arg)
     else:
-        # Default: a folder named after the archive, next to it. Trim the whole
-        # compound suffix so foo.tar.gz becomes foo, not foo.tar.
+        # 默认：在压缩包所在目录内创建一个以压缩包命名的文件夹。
+        # 去掉整个复合后缀，使 foo.tar.gz 变成 foo 而不是 foo.tar。
         base = os.path.basename(path)
         for suffix in (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz"):
             if base.lower().endswith(suffix):
@@ -1324,16 +1680,19 @@ def do_extract(job, params):
     members = params.get("members") or None
     if members and not isinstance(members, list):
         raise ValueError("members 必须是数组")
+    # 先记录目标目录原有的文件，解压后的乱码修复只处理本次新增的文件，
+    # 避免把用户目录中本来就存在的非 UTF-8 名称一并改名。
+    existing_before = _snapshot_paths(dest) if os.path.isdir(dest) else set()
     os.makedirs(dest, exist_ok=True)
 
-    # Legacy code page repair path: ZIP only, no password (zipfile cannot decrypt).
+    # 旧式代码页修复路径：仅限 ZIP，且无密码（zipfile 无法解密）。
     auto_cp = False
-    if not codec and not password and zip_needs_codepage(path, password):
-        # No code page chosen, but 7-Zip would produce garbled names: guess GBK,
-        # the overwhelmingly common case for Chinese ZIPs, and say so.
+    if not codec and not password and zip_needs_codepage(zpath, password):
+        # 没有选择代码页，但 7-Zip 会产生乱码名称：猜测 GBK —— 这是中文 ZIP 中绝大多数情况，
+        # 并明确告知用户。
         codec, auto_cp = "gbk", True
     if codec and is_zip(path) and not password and codec.lower() not in ("utf-8", "utf8", "auto"):
-        count, skipped = extract_zip_with_codec(job, path, dest, codec, members, overwrite)
+        count, skipped = extract_zip_with_codec(job, zpath, dest, codec, members, overwrite)
         result = {"dest": dest, "files": count, "skipped": skipped, "method": "zipfile-codepage",
                   "filenameEncoding": codec}
         if auto_cp:
@@ -1342,16 +1701,19 @@ def do_extract(job, params):
 
     wrapper = tar_wrapper(path)
     if wrapper:
-        return extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec)
+        return extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec,
+                                  existing_before)
 
     args = ["x", "-mmt=%d" % threads if threads else "-mmt=on", "-o%s" % dest]
     if password:
         args.append("-p%s" % password)
     if not overwrite:
-        args.append("-aos")  # skip files that already exist on disk
-    # One "--" only: everything after it is a filename, and the first filename
-    # must be the archive, with member filters following it.
-    args += ["--", path]
+        args.append("-aos")  # 跳过磁盘上已存在的文件
+    if zpath != path:
+        args.insert(1, "-tzip")  # 在剥离后的副本上强制指定 ZIP 类型
+    # 只用一个 "--"：其后的所有内容都是文件名，且第一个文件名必须是归档本身，
+    # 成员过滤器跟在它后面。
+    args += ["--", zpath]
     if members:
         args += member_filters(members, codec)
     rc, out = run7z(args, job=job)
@@ -1360,17 +1722,16 @@ def do_extract(job, params):
         if "wrong password" in lowered or "enter password" in lowered or "data error" in lowered:
             raise PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试")
         raise RuntimeError("解压失败（退出码 %d）。若因文件名乱码，请在列表中切换编码后重试；若因加密请填写密码。" % rc)
-    # A selection 7-Zip silently ignores is almost always a name mismatch: the
-    # UI sent repaired text while the archive stores the original bytes. Only
-    # treat it as an error when the selection was non-ASCII (an encoding
-    # problem) and nothing pre-existed that -aos could have skipped.
+    # 被 7-Zip 静默忽略的选择几乎总是名称不匹配：界面发送的是修复后的文本，
+    # 而归档中存储的是原始字节。只有当选择是非 ASCII（编码问题）
+    # 且没有 -aos 可能跳过的预先存在文件时，才将其视为错误。
     if members and overwrite:
         zero = re.search(r"Files:\s*0\b", out or "") or "No files to process" in (out or "")
         suspect = any(has_raw_bytes(m) or any(ord(ch) > 127 for ch in str(m)) for m in members)
         if zero and suspect:
             raise RuntimeError(
                 "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
-    renamed, used = repair_extracted_names(dest, codec)
+    renamed, used = repair_extracted_names(dest, codec, existing_before)
     result = {"dest": dest, "method": "7zzs", "output": out[-4000:]}
     if renamed:
         result["renamed"] = renamed
@@ -1379,29 +1740,33 @@ def do_extract(job, params):
     return result
 
 
-def _drop_partial(out):
-    """Remove a half-written archive plus any split volumes it produced."""
+def _drop_partial(out, created=None):
+    """删除本任务创建的写了一半的归档以及所有分卷。
+
+    ``created`` 是运行前就已存在的匹配文件名集合；它们属于用户，绝不能删除。
+    省略该参数时，为了兼容直接调用方，视为“之前没有任何文件存在”；但 do_archive 始终传入快照。
+    """
     base = os.path.basename(out)
     directory = os.path.dirname(out) or "."
-    for name in (base,):
+    created = created or set()
+    targets = [base]
+    try:
+        for name in os.listdir(directory):
+            if name.startswith(base + ".") and name[len(base) + 1:].isdigit():
+                targets.append(name)
+    except OSError:
+        pass
+    for name in targets:
+        if name in created:
+            continue
         try:
             os.unlink(os.path.join(directory, name))
         except OSError:
             pass
-    try:
-        for name in os.listdir(directory):
-            rest = name[len(base) + 1:] if name.startswith(base + ".") else None
-            if rest and rest.isdigit():
-                try:
-                    os.unlink(os.path.join(directory, name))
-                except OSError:
-                    pass
-    except OSError:
-        pass
 
 
 def count_volumes(out):
-    """Number of split parts produced for `out` (0 when it was not split)."""
+    """为 `out` 生成的分卷数量（未分卷时为 0）。"""
     base = os.path.basename(out)
     directory = os.path.dirname(out) or "."
     count = 0
@@ -1426,6 +1791,16 @@ def do_archive(job, params):
     out = safe_path(params.get("output"))
     if check_acl(os.path.dirname(out) or out, uid, "write") is False:
         raise ValueError("当前用户没有写入输出目录的权限")
+    # 记录运行前已存在的输出/分卷，因此失败的压缩任务绝不会删除用户旧文件。
+    job["_preexisting"] = set()
+    try:
+        base0 = os.path.basename(out)
+        dir0 = os.path.dirname(out) or "."
+        for name in os.listdir(dir0):
+            if name == base0 or (name.startswith(base0 + ".") and name[len(base0) + 1:].isdigit()):
+                job["_preexisting"].add(name)
+    except OSError:
+        pass
     out_dir = os.path.dirname(out)
     for p in sources:
         if p == out:
@@ -1456,17 +1831,17 @@ def do_archive(job, params):
         common.append("-p%s" % password)
         if fmt == "7z":
             common.append("-mhe=on")
-    # 7-Zip's Linux CLI (7zz/7zzs) always stores archive names as UTF-8 and has
-    # no -mcu switch; passing it makes 7zz 25+/26+ fail with E_INVALIDARG
-    # ("One or more arguments are invalid"). The old `utf8: true` default from
-    # the UI therefore broke every archive. UTF-8 is the default, so do nothing.
-    # A legacy code page is handled separately below via the Python writer.
-    # The UI sends "0" for "no split"; -v0 is not a valid volume size.
+    # 7-Zip 的 Linux CLI（7zz/7zzs）总是把归档名称以 UTF-8 存储，并且没有 -mcu 开关；
+    # 传入该开关会让 7zz 25+/26+ 以 E_INVALIDARG 失败
+    # （"One or more arguments are invalid"）。因此界面原来的 `utf8: true` 默认值破坏了一切归档。
+    # UTF-8 已是默认行为，无需任何操作。
+    # 旧式代码页在下面通过 Python 写入器单独处理。
+    # 界面用 "0" 表示“不分卷”；-v0 不是合法的分卷大小。
     vol_args = ["-v%s" % volume] if volume and volume not in ("0", "0b", "0k", "0m", "0g") else []
 
-    # GBK/Big5/Shift-JIS filename support. 7-Zip's Linux CLI has no reliable
-    # legacy code-page switch for archive names, so for ZIP we use Python's
-    # zipfile and write the encoded raw bytes ourselves (no mcu flag).
+    # GBK/Big5/Shift-JIS 文件名支持。7-Zip 的 Linux CLI 没有可靠的旧式代码页开关来处理归档名称，
+    # 因此对 ZIP 我们使用 Python 的 zipfile 自行写入编码后的原始字节（不设置 mcu 标志）。
+    # 标志）。
     wanted_cp = (params.get("archiveCodepage") or params.get("codepage") or "").strip().lower()
     if wanted_cp in ("utf-8", "utf8", "auto"):
         wanted_cp = ""
@@ -1474,12 +1849,12 @@ def do_archive(job, params):
         "tar.gz": "gzip", "tgz": "gzip", "tar.bz2": "bzip2", "tbz2": "bzip2",
         "tar.xz": "xz", "txz": "xz",
     }
-    # Formats that 7-Zip can extract but not create (no free encoder available).
+    # 7-Zip 能解压但无法创建（没有可用的自由编码器）的格式。
     create_only = {
-        "rar", "rar5", "zst", "zstd", "tar.zst", "tzst", "lzh", "lha", "arj",
+        "rar", "rar5", "lzh", "lha", "arj",
     }
     base_fmt = fmt.lower()
-    if wanted_cp and wanted_cp not in ("auto", "gbk", "big5", "cp936", "cp950", "cp932", "cp949", "shift-jis", "shift_jis", "euc-kr"):
+    if wanted_cp and wanted_cp not in ("auto", "gbk", "big5", "cp936", "cp950", "cp932", "cp949", "cp437", "cp850", "shift-jis", "shift_jis", "euc-kr"):
         raise ValueError("不支持的文件名编码: %s" % wanted_cp)
     zip_like = ("zip", "jar", "whl", "apk", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp")
     if wanted_cp and base_fmt in zip_like:
@@ -1491,33 +1866,29 @@ def do_archive(job, params):
         raise ValueError("非 UTF-8 文件名编码目前仅支持 ZIP 格式，请选择 ZIP 或改用 UTF-8")
     if base_fmt in create_only:
         raise ValueError("7-Zip 可解压 %s，但没有开源压缩器可创建该格式；请用 7z/zip/tar.* 代替。" % fmt)
-    if base_fmt in tar_map:
-        # Stream tar through the selected compressor so standard .tar.gz etc. are produced.
-        # With -so the FIRST non-switch argument is the archive name, not a source.
-        # Without a placeholder 7-Zip would treat sources[0] as the archive name and
-        # silently archive the current directory instead. The placeholder is never
-        # written because everything goes to stdout.
+    # Zstandard：7-Zip 的 Linux CLI 能读取 .zst，但创建时报告 E_NOTIMPL，
+    # 因此改为把 tar 通过系统 zstd 编码器进行流式处理。
+    if base_fmt in ("zst", "zstd", "tar.zst", "tzst"):
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise ValueError("当前系统没有 zstd 编码器，无法创建 %s；请改用 7z/zip/tar.gz" % fmt)
         stream_dir = tempfile.gettempdir()
-        dummy = os.path.join(stream_dir, ".yuzip-stream-%s.tar" % job["id"])
+        dummy = os.path.join(stream_dir, ".YuZip-stream-%s.tar" % job["id"])
         try:
             os.unlink(dummy)
         except OSError:
             pass
         p1 = subprocess.Popen([SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + sources,
-                              cwd=stream_dir,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL)
-        # The level belongs to the compressor stage, not to the tar container,
-        # otherwise `-mx` would be silently ignored for .tar.gz/.bz2/.xz.
-        cmd2 = ([SEVENZ, "a", "-t%s" % tar_map[base_fmt], "-si", "-y",
-                 "-mx=%d" % level] + (["-mmt=%d" % threads] if threads else ["-mmt=on"])
-                + vol_args + ["--", out])
-        p2 = subprocess.Popen(cmd2, stdin=p1.stdout, stdout=subprocess.PIPE,
+                              cwd=stream_dir, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        zlevel = "-%d" % max(1, min(19, level))
+        # 加 -f 允许覆盖已存在的输出文件（其他格式分支都带 -y 可覆盖）。
+        p2 = subprocess.Popen([zstd_bin, "-q", "-f", zlevel, "-o", out],
+                              stdin=p1.stdout, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True,
                               errors="surrogateescape", bufsize=1)
         p1.stdout.close()
         job["proc"] = p2
-        # Keep both ends so cancelling also stops the tar producer.
         job["procs"] = [p1, p2]
         lines = []
         for line in p2.stdout:
@@ -1531,41 +1902,88 @@ def do_archive(job, params):
         job["proc"] = None
         job["procs"] = []
         if job.get("cancelled"):
-            _drop_partial(out)
+            _drop_partial(out, job.get("_preexisting"))
             raise RuntimeError("任务已取消")
         if p2.returncode != 0 or p1.returncode != 0:
-            _drop_partial(out)
+            _drop_partial(out, job.get("_preexisting"))
+            raise RuntimeError("压缩失败（tar.zst 管道退出码 %d/%d）" % (p1.returncode, p2.returncode))
+        return {"output": out, "format": fmt, "method": "tar-zstd-pipe",
+                "volumes": count_volumes(out), "outputLog": "\n".join(lines[-100:])}
+    if base_fmt in tar_map:
+        # 把 tar 流式送入选定的压缩器，以生成标准的 .tar.gz 等文件。
+        # 使用 -so 时，第一个非开关参数是归档名称，而不是源文件。
+        # 若没有占位符，7-Zip 会把 sources[0] 当作归档名称，并静默地把当前目录归档。
+        # 由于所有内容都输出到 stdout，这个占位符永远不会被写入。
+        # 写入。
+        stream_dir = tempfile.gettempdir()
+        dummy = os.path.join(stream_dir, ".YuZip-stream-%s.tar" % job["id"])
+        try:
+            os.unlink(dummy)
+        except OSError:
+            pass
+        p1 = subprocess.Popen([SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + sources,
+                              cwd=stream_dir,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL)
+        # 压缩级别属于压缩器阶段，而不是 tar 容器，
+        # 否则 `-mx` 对 .tar.gz/.bz2/.xz 会被静默忽略。
+        cmd2 = ([SEVENZ, "a", "-t%s" % tar_map[base_fmt], "-si", "-y",
+                 "-mx=%d" % level] + (["-mmt=%d" % threads] if threads else ["-mmt=on"])
+                + vol_args + ["--", out])
+        p2 = subprocess.Popen(cmd2, stdin=p1.stdout, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True,
+                              errors="surrogateescape", bufsize=1)
+        p1.stdout.close()
+        job["proc"] = p2
+        # 保留两端，这样取消操作也会停止 tar 生产者。
+        job["procs"] = [p1, p2]
+        lines = []
+        for line in p2.stdout:
+            line = line.rstrip("\r\n")
+            if line.strip():
+                lines.append(line)
+                job["log"].append(line)
+                del job["log"][:-300]
+        p2.wait()
+        p1.wait()
+        job["proc"] = None
+        job["procs"] = []
+        if job.get("cancelled"):
+            _drop_partial(out, job.get("_preexisting"))
+            raise RuntimeError("任务已取消")
+        if p2.returncode != 0 or p1.returncode != 0:
+            _drop_partial(out, job.get("_preexisting"))
             raise RuntimeError("压缩失败（tar 管道退出码 %d/%d）" % (p1.returncode, p2.returncode))
         return {"output": out, "format": fmt, "method": "7zzs-tar-pipe",
                 "volumes": count_volumes(out),
                 "outputLog": "\n".join(lines[-100:])}
 
-    # Plain formats handled directly by 7-Zip: 7z, zip, tar, gz, bz2, xz
+    # 7-Zip 直接处理的普通格式：7z、zip、tar、gz、bz2、xz
     type_map = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "7z": "7z", "zip": "zip", "tar": "tar"}
     ztype = type_map.get(base_fmt, base_fmt)
     args = ["a", "-t%s" % ztype] + common + vol_args + ["--", out] + sources
     try:
         rc, out_log = run7z(args, job=job)
     except Exception:
-        _drop_partial(out)
+        _drop_partial(out, job.get("_preexisting"))
         raise
     if rc != 0:
-        _drop_partial(out)
+        _drop_partial(out, job.get("_preexisting"))
         raise RuntimeError("压缩失败（退出码 %d）: %s" % (rc, out_log[-800:]))
     return {"output": out, "format": fmt, "method": "7zzs",
             "volumes": count_volumes(out), "outputLog": out_log[-4000:]}
 
 
 # ---------------------------------------------------------------------------
-# HTTP handler
+# HTTP 处理器
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        # UnixStreamServer uses a string as client_address, which
-        # BaseHTTPRequestHandler.address_string() cannot index.
+        # UnixStreamServer 用字符串作为 client_address，而
+        # BaseHTTPRequestHandler.address_string() 无法对字符串做索引。
         client = str(self.client_address) if self.client_address else "-"
         log("%s - %s" % (client, fmt % args))
 
@@ -1582,9 +2000,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self._path()
-        if path in ("/api/ping", "/api/config"):
-            rc, ver = run7z(["i"], timeout=10)
-            m = re.search(r"Version\s*:\s*([\d.]+)", ver or "")
+        if path == "/api/ping":
+            # 界面周期性状态检查用的轻量级存活探针 ——
+            # 不启动子进程，可以安全地每隔几秒调用一次。
+            json_response(self, 200, {"ok": True, "app": APP_NAME})
+            return
+        if path == "/api/config":
+            ver = engine_version()
             uid = self._uid()
             home = ""
             if str(uid).isdigit():
@@ -1594,15 +2016,17 @@ class Handler(BaseHTTPRequestHandler):
                         home = guess
                         break
             json_response(self, 200, {
-                "ok": True, "app": APP_NAME, "engine": m.group(1) if m else "7-Zip",
+                "ok": True, "app": APP_NAME, "engine": ver,
                 "codepages": codepage_choices(),
-                "formats": ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "gz", "bz2", "xz"],
-                "extractOnly": ["rar", "rar5", "zst", "zstd", "arj", "lzh", "iso", "cab", "wim"],
+                "formats": ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"],
+                "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
                 "home": home,
             })
             return
         if path == "/api/jobs":
-            json_response(self, 200, {"ok": True, "jobs": list_jobs()})
+            r = {"ok": True, "jobs": list_jobs()}
+            r.update(job_queue_info())
+            json_response(self, 200, r)
             return
         if path == "/api/job":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -1613,10 +2037,23 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 json_response(self, 200, {"ok": True, "job": view})
             return
+        if path == "/api/job/log":
+            # 按需拉取完整日志：列表轮询只回传末尾 60 行以保持轻量，
+            # 用户点“复制输出”时才从这里取得全部（最多 300 行）。
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            jid = q.get("id", [""])[0]
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                lines = list(job["log"]) if job else None
+            if lines is None:
+                error(self, 404, "任务不存在")
+            else:
+                json_response(self, 200, {"ok": True, "log": lines})
+            return
         if path.startswith("/api/"):
             error(self, 404, "未知接口")
             return
-        # static files
+        # 静态文件
         rel = path.lstrip("/") or "index.html"
         target = os.path.realpath(os.path.join(WWW_DIR, rel))
         if not target.startswith(os.path.realpath(WWW_DIR) + os.sep) and target != os.path.realpath(WWW_DIR):
@@ -1663,6 +2100,20 @@ class Handler(BaseHTTPRequestHandler):
             json_response(self, 200, {"ok": True})
             return
 
+        if path == "/api/parallel":
+            action = data.get("action") or "get"
+            if action == "set":
+                try:
+                    n = set_parallel(data.get("max"))
+                except ValueError as exc:
+                    error(self, 400, str(exc))
+                    return
+                pump_jobs()
+                json_response(self, 200, {"ok": True, "max": n, **job_queue_info()})
+                return
+            json_response(self, 200, {"ok": True, **job_queue_info()})
+            return
+
         if path == "/api/cancel":
             jid = data.get("id", "")
             with JOBS_LOCK:
@@ -1671,6 +2122,14 @@ class Handler(BaseHTTPRequestHandler):
                 proc = job.get("proc") if job else None
             if job:
                 job["cancelled"] = True
+            # 若任务还在排队，直接把它从队列中摘除，避免轮到它时才被跳过、
+            # 期间一直显示“排队中”。摘除后不再占用并发槽位。
+            with PARALLEL_LOCK:
+                for queued in [item for item in _JOB_QUEUE if item[0] == jid]:
+                    try:
+                        _JOB_QUEUE.remove(queued)
+                    except ValueError:
+                        pass
             if proc and proc not in procs:
                 procs.append(proc)
             alive = [p for p in procs if p and p.poll() is None]
@@ -1694,8 +2153,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/list":
-            # Listing is quick and the UI renders it inline, so answer directly
-            # instead of handing the caller a job id it would have to poll.
+            # 列目录很快，而且界面会就地渲染它，因此直接返回结果，
+            # 而不是给调用方一个还需要轮询的任务 ID。
             job = {"id": "-", "kind": "list", "progress": 0, "log": [],
                    "proc": None, "procs": [], "cancelled": False}
             try:
@@ -1706,6 +2165,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 error(self, 400, str(exc))
                 return
+            finally:
+                # /api/list 不经过 worker()，因此在这里清理所有临时 SFX ZIP 切片，
+                # 否则它们会泄漏到 /tmp。
+                for tmp in job.pop("tempfiles", []):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
             result["ok"] = True
             json_response(self, 200, result)
             return
@@ -1720,9 +2187,21 @@ class Handler(BaseHTTPRequestHandler):
             json_response(self, 200, result)
             return
 
+        if path == "/api/stat":
+            try:
+                items = stat_sources(data.get("paths") or [], uid)
+            except Exception as exc:
+                error(self, 400, str(exc))
+                return
+            json_response(self, 200, {"ok": True, "items": items})
+            return
+
         if path == "/api/vault":
             action = data.get("action") or "list"
-            uid = data.get("uid")
+            # 网关环境下只认网关注入的用户身份，绝不信任请求体里伪造的 uid；
+            # 本地开发没有网关头时才退回请求体（仅调试用）。
+            gateway_uid = self._uid()
+            uid = gateway_uid if gateway_uid else data.get("uid")
             try:
                 if action == "list":
                     items = vault_list(uid)
@@ -1739,7 +2218,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 error(self, 500, "密码库操作失败: %s" % exc)
                 return
-            # Passwords are only ever sent back to the owning gateway user.
+            # 密码只会回传给拥有该密码的网关用户。
             safe = [{"id": it.get("id"), "label": it.get("label"),
                      "path": it.get("path"), "password": it.get("password")}
                     for it in items]
@@ -1753,7 +2232,7 @@ class Handler(BaseHTTPRequestHandler):
             error(self, 404, "未知接口")
             return
         jid = new_job(path.rsplit("/", 1)[-1], data.get("title") or "")
-        threading.Thread(target=worker, args=(jid, fn, data), daemon=True).start()
+        submit_job(jid, fn, data)
         json_response(self, 202, {"ok": True, "id": jid})
 
 

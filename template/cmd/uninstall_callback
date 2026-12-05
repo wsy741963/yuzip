@@ -1,5 +1,81 @@
 #!/bin/bash
+# 卸载后脚本：按用户在向导中的选择处理配置与数据。
+# keep   = 保留密码库、并行设置等持久化数据，只清理运行态文件（socket、PID）。
+# delete = 连同配置目录、运行数据目录、用户数据目录一并清除。
+set -u
 
-### This script is called after the user uninstalls the application.
+# 优先读取本次回调直接注入的向导变量；若平台未注入，再回退到卸载前脚本
+# 落盘的选择标记。缺省按保留处理，确保任何异常情况下都不会误删用户数据。
+ACTION="keep"
+if [ -n "${wizard_uninstall_action:-}" ]; then
+  ACTION="${wizard_uninstall_action}"
+else
+  for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}"; do
+    [ -n "$d" ] || continue
+    MARK="$d/.YuZip-uninstall-action"
+    if [ -f "$MARK" ]; then
+      read -r ACTION < "$MARK" 2>/dev/null || ACTION="keep"
+      break
+    fi
+  done
+fi
+[ "$ACTION" = "delete" ] || ACTION="keep"
+
+# 无论保留还是删除，运行态文件都应清理，避免下次安装残留旧 socket/PID。
+for d in "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}" "${TRIM_APPDEST:-}"; do
+  [ -n "$d" ] || continue
+  rm -f "$d/app.sock" "$d/app.pid" 2>/dev/null || true
+done
+
+# 判断目录是否确属本应用专属，防止环境变量异常时误删用户自己的文件。
+# fnOS 的实际布局为 /var/apps/{应用名} 及 /volN/@app{conf,data,home,temp}/{应用名}。
+# 用解析后的真实路径做精确匹配：末级目录必须是应用名，且父目录是应用系统目录。
+is_app_dir() {
+  local d="$1" real base parent
+  [ -n "$d" ] || return 1
+  real=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d")
+  base=$(basename "$real")
+  parent=$(dirname "$real")
+  # 统一转小写比较，兼容旧版本留下的不同大小写目录名。
+  base_lower=$(printf '%s' "$base" | tr 'A-Z' 'a-z')
+  case "$base_lower" in
+    com.yu.yuzip|yuzip) ;;
+    *) return 1 ;;
+  esac
+  case "$parent" in
+    /var/apps|*/@appdata|*/@appconf|*/@apphome|*/@apptemp) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 清空目录内容但不删除目录本身；逐个判断避免通配符无匹配时的歧义。
+clear_dir() {
+  local d="$1" f
+  [ -d "$d" ] || return 0
+  for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    rm -rf -- "$f" 2>/dev/null || true
+  done
+}
+
+if [ "$ACTION" = "delete" ]; then
+  # 彻底删除：只清空确属本应用专属的目录，绝不触碰用户自己的文件。
+  for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGHOME:-}"; do
+    if is_app_dir "$d"; then
+      clear_dir "$d"
+    fi
+  done
+fi
+
+# 卸载前脚本落盘的选择标记已不再需要，无论哪种选择都清理掉。
+for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}"; do
+  [ -n "$d" ] || continue
+  rm -f "$d/.YuZip-uninstall-action" 2>/dev/null || true
+done
+
+# 记录卸载结果，便于排查。
+if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+  printf 'YuZip uninstall callback: action=%s\n' "$ACTION" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+fi
 
 exit 0

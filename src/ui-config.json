@@ -1,13 +1,13 @@
 {
     ".url": {
-        "yuzip.Application": {
+        "com.yu.yuzip.Application": {
             "title": "雨压缩",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "",
-            "gatewayPrefix": "/app/yuzip",
+            "gatewayPrefix": "/app/com-yu-yuzip",
             "gatewaySocket": "app.sock",
-            "url": "/app/yuzip/",
+            "url": "/app/com-yu-yuzip/",
             "allUsers": true,
             "control": {
                 "fullUrlPerm": "hidden",
@@ -15,14 +15,14 @@
                 "accessPerm": "readonly"
             }
         },
-        "yuzip.Open": {
+        "com.yu.yuzip.Open": {
             "title": "用雨压缩打开",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "",
-            "gatewayPrefix": "/app/yuzip",
+            "gatewayPrefix": "/app/com-yu-yuzip",
             "gatewaySocket": "app.sock",
-            "url": "/app/yuzip/",
+            "url": "/app/com-yu-yuzip/",
             "allUsers": true,
             "fileTypes": [
                 "zip", "7z", "rar", "rar5", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",

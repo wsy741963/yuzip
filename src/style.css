@@ -11,7 +11,7 @@ body{
 }
 .app{max-width:940px;margin:0 auto;padding:0 16px 56px}
 
-/* ---- top bar: tabs on the left, connection state on the right ---- */
+/* ---- 顶栏：左侧标签页，右侧连接状态 ---- */
 .topbar{
   display:flex;justify-content:space-between;align-items:center;gap:12px;
   padding:12px 0;border-bottom:1px solid var(--line);margin-bottom:16px;
@@ -28,7 +28,7 @@ body{
 .dot{width:7px;height:7px;border-radius:50%;background:var(--danger);flex:none}
 .dot.online{background:var(--ok)}
 
-/* ---- cards ---- */
+/* ---- 卡片 ---- */
 .card{
   background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
   padding:16px;margin-bottom:12px;box-shadow:0 1px 2px rgba(16,24,40,.04);
@@ -37,7 +37,7 @@ body{
 .card-head h2{margin:0;font-size:15px;font-weight:600}
 .card-head small{color:var(--muted);font-size:12px;text-align:right}
 
-/* ---- inputs ---- */
+/* ---- 输入框 ---- */
 input,select,button{font:inherit;color:var(--ink)}
 input[type=text],input[type=password],select{
   border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff;
@@ -69,10 +69,10 @@ button.icon{padding:7px 10px;line-height:1}
 .open-actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
 .muted{color:var(--muted);font-size:12px}
 
-/* ---- grid of settings ---- */
+/* ---- 设置项网格 ---- */
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:11px;margin-top:12px}
 
-/* ---- source chips ---- */
+/* ---- 源文件标签 ---- */
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
 .chips:empty{display:none}
 .chip{
@@ -83,24 +83,34 @@ button.icon{padding:7px 10px;line-height:1}
 .chip span{cursor:pointer;color:#93a5c8;flex:none}
 .chip span:hover{color:var(--danger)}
 
-/* ---- file list ---- */
+/* ---- 文件列表 ---- */
 .list-tools{display:flex;align-items:center;gap:12px;margin-bottom:8px}
 .filelist{border:1px solid var(--line);border-radius:9px;max-height:280px;overflow:auto;background:#fcfdff}
 .file-row{
-  /* `label` above sets a column direction; a file row is a single line, so
-     this must be restated here or every cell stacks vertically. */
+  /* 上面的 `label` 设成了纵向排列；文件行是单行的，
+     所以必须在这里重新声明，否则每个单元格都会纵向堆叠。 */
   display:flex;flex-direction:row;align-items:center;gap:9px;padding:7px 11px;
   border-bottom:1px solid #f1f5f9;font-size:13px;margin:0;cursor:pointer;
 }
 .file-row:last-child{border-bottom:0}
 .file-row:hover{background:#f7faff}
 .file-name{flex:1;word-break:break-all;color:var(--ink)}
-.file-name.folder{font-weight:500}
+.file-name.folder{font-weight:600;color:var(--accent)}
+.tree-toggle{flex:none;width:14px;cursor:pointer;color:var(--muted);user-select:none}
+.tree-row .file-name{cursor:pointer}
+.file-name.folder::before{content:"▸ ";color:var(--accent)}
+.tree-row .file-name.folder::before{content:""}
 .file-name.bad{color:#b45309}
 .file-size{flex:none}
 .empty{text-align:center;padding:18px;color:var(--muted)}
 
-/* ---- progress ---- */
+/* ---- 源文件标签 ---- */
+.chip{display:inline-flex;align-items:center;gap:7px}
+.chip-name{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip-meta{font-size:11px}
+.chip-x{cursor:pointer;font-weight:600;margin-left:2px}
+
+/* ---- 进度 ---- */
 .progress{height:6px;background:#e9edf5;border-radius:3px;overflow:hidden}
 #progress-bar{height:100%;width:0;background:var(--accent);transition:width .25s ease}
 pre{
@@ -109,7 +119,7 @@ pre{
   margin:10px 0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
 }
 
-/* ---- task monitor ---- */
+/* ---- 任务监测 ---- */
 .badge{
   display:inline-block;min-width:17px;padding:0 5px;margin-left:3px;
   border-radius:9px;background:var(--accent);color:#fff;font-size:11px;
@@ -124,21 +134,27 @@ pre{
 .task-name{font-weight:600;font-size:13.5px;word-break:break-all}
 .task-status{font-size:12px;flex:none;font-weight:500}
 .task-status.running{color:var(--accent)}
+.task-status.queued{color:#b45309}
+.parallel-row{display:flex;align-items:center;gap:12px;margin:10px 0;flex-wrap:wrap}
+.parallel-row select{min-width:60px}
 .task-status.done{color:var(--ok)}
 .task-status.cancelled{color:var(--muted)}
 .task-status.failed{color:var(--danger)}
 .task-bar{margin-top:8px;height:7px}
 .task-fill{height:100%;width:0;background:var(--accent);border-radius:3px;transition:width .25s ease}
 .task-fill.cancelled{background:var(--muted)}
+.task-row.queued .task-fill{background:#b45309}
 .task-row.done .task-fill{background:var(--ok)}
 .task-row.failed .task-fill{background:var(--danger)}
 .task-meta{margin-top:5px;font-size:11.5px}
 .task-detail{margin-top:5px;font-size:12.5px;color:var(--ink)}
 .task-actions{display:flex;align-items:center;gap:10px;margin-top:8px}
+.task-console{display:none;margin:9px 0 0}
+.task-row.expanded .task-console{display:block}
 button.danger{color:var(--danger);border-color:#fecaca}
 button.danger:hover{background:#fef2f2;border-color:var(--danger)}
 
-/* ---- vault list ---- */
+/* ---- 密码库列表 ---- */
 .vault-list{margin-top:12px;display:flex;flex-direction:column;gap:6px}
 .vault-row{
   display:flex;align-items:center;gap:9px;padding:9px 11px;
@@ -148,7 +164,7 @@ button.danger:hover{background:#fef2f2;border-color:var(--danger)}
 .vault-pw{font-family:ui-monospace,monospace;letter-spacing:1px;flex:none;min-width:60px}
 .vault-path{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}
 
-/* ---- modal ---- */
+/* ---- 弹窗 ---- */
 .modal{
   position:fixed;inset:0;background:rgba(15,20,35,.45);z-index:80;
   display:flex;align-items:center;justify-content:center;padding:20px;
@@ -168,7 +184,7 @@ button.danger:hover{background:#fef2f2;border-color:var(--danger)}
 .pwd-saved select{width:100%}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
 
-/* ---- toast ---- */
+/* ---- 提示气泡 ---- */
 .toast{
   position:fixed;left:50%;bottom:22px;transform:translateX(-50%);
   max-width:min(560px,90vw);padding:10px 15px;border-radius:9px;
@@ -177,7 +193,7 @@ button.danger:hover{background:#fef2f2;border-color:var(--danger)}
 }
 .toast[hidden]{display:none}
 
-/* ---- in-app path browser ---- */
+/* ---- 应用内路径浏览器 ---- */
 .browse-box{width:min(520px,100%);max-height:min(80vh,640px)}
 .browse-crumb{
   font-size:12px;color:var(--muted);background:var(--bg);border-radius:7px;
@@ -196,12 +212,12 @@ button.danger:hover{background:#fef2f2;border-color:var(--danger)}
 .browse-up{color:var(--accent);font-weight:500}
 .browse-current input{width:100%}
 
-/* ---- phone / narrow screens ---- */
+/* ---- 手机 / 窄屏 ---- */
 @media (max-width:640px){
   .app{padding:0 12px 40px}
   .topbar{
     flex-wrap:wrap;gap:8px;padding:10px 0;position:sticky;
-    /* Leave room for the phone's status bar / notch in the fnOS app. */
+    /* 给手机状态栏 / fnOS App 的刘海留出空间。 */
     padding-top:max(10px, env(safe-area-inset-top));
   }
   .tabs{width:100%;order:2}
@@ -210,8 +226,8 @@ button.danger:hover{background:#fef2f2;border-color:var(--danger)}
   .card{padding:13px;border-radius:12px;margin-bottom:10px}
   .card-head h2{font-size:15px}
   .card-head small{font-size:11px}
-  /* Path rows: let the input use a full line and buttons wrap underneath,
-     with comfortable touch targets (>=40px). */
+  /* 路径行：让输入框独占一行，按钮换行排在下方，
+     并保证触控区域足够大（≥40px）。 */
   .path-row,.src-row,.extract-row,.vault-add{gap:8px}
   .path-row input[type=text],.src-row input[type=text],.extract-row input[type=text]{flex:1 1 100%;min-width:0}
   button{padding:10px 14px}
@@ -219,7 +235,7 @@ button.danger:hover{background:#fef2f2;border-color:var(--danger)}
   .primary.wide{width:100%;padding:13px;font-size:15px}
   label{font-size:13px}
   input[type=text],input[type=password],select{
-    padding:10px 12px;font-size:16px; /* 16px stops iOS from zooming on focus */
+    padding:10px 12px;font-size:16px; /* 16px 可防止 iOS 聚焦时自动缩放 */
     min-height:42px;
   }
   .grid{grid-template-columns:1fr;gap:12px}

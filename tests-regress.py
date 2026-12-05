@@ -1,9 +1,9 @@
-"""Functional regression tests for app/server.py.
+"""app/server.py 的功能回归测试。
 
-Runs on the host (no fnOS needed) against a real 7-Zip binary:
-    YUZIP_7Z=/path/to/7zz YUZIP_TMP=/tmp/yuzip-test python3 tests-regress.py
-`7zz` for Linux is in app/bin/7zzs inside the package; on macOS use the
-official bad-7z release (7z*-mac.tar.xz). Expect "57 pass, 0 fail".
+在本机运行（无需 fnOS），针对真实的 7-Zip 二进制：
+    YUZIP_7Z=/path/to/7zz YUZIP_TMP=/tmp/YuZip-test python3 tests-regress.py
+Linux 版 `7zz` 在安装包内的 app/bin/7zzs；macOS 上用官方 7z 发行包
+（7z*-mac.tar.xz）。预期结果："91 pass, 0 fail"。
 """
 import os, re, sys, json, shutil, subprocess, traceback
 
@@ -17,7 +17,7 @@ if not os.path.exists(server.SEVENZ):
 
 ROOT = os.environ.get("YUZIP_TMP", "/tmp/e2e2")
 _real = os.path.realpath(ROOT)
-# accept the test root itself and its parent (tests also touch /tmp siblings)
+# 接受测试根目录本身及其父目录（测试也会访问 /tmp 下的同级目录）
 _names = {re.escape(os.path.basename(_real)), re.escape(os.path.basename(os.path.dirname(_real))) or "tmp"}
 _alt = "|".join(sorted(_names))
 server.VOL_RE = re.compile(r"^/(private/)?(" + _alt + r")(/|$)")
@@ -47,7 +47,7 @@ open(ROOT + '/src/sub/b.txt', 'w').write('x' * 5000)
 open(ROOT + '/src/sub/pic.bin', 'wb').write(os.urandom(120000))
 open(ROOT + '/src/中文 名称.txt', 'w', encoding='utf-8').write('中文内容\n')
 
-# --- create ---
+# --- 创建 ---
 check("7z", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/a.7z', "fmt": "7z", "level": 6, "threads": 4}))
 check("zip", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/a.zip', "fmt": "zip"}))
 check("tar.gz/9", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/a.tar.gz', "fmt": "tar.gz", "level": 9}))
@@ -65,9 +65,11 @@ check("password zip", lambda: server.do_archive(job(), {"sources": [ROOT+'/src']
 check("gbk zip", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/gbk.zip', "fmt": "zip", "archiveCodepage": "gbk"}))
 check("multi source", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt', ROOT+'/src/sub'], "output": ROOT+'/m.7z', "fmt": "7z"}))
 
-# --- errors ---
+# --- 错误处理 ---
 expect_error("rar rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.rar', "fmt": "rar"}), "没有开源压缩器")
-expect_error("zst rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zst', "fmt": "zst"}), "没有开源压缩器")
+check("tar.zst", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/a.tar.zst', "fmt": "tar.zst"}))
+check("zst single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.zst', "fmt": "zst"}))
+expect_error("rar rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.rar', "fmt": "rar"}), "没有开源压缩器")
 expect_error("gbk+7z rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.7z', "fmt": "7z", "archiveCodepage": "gbk"}), "仅支持 ZIP")
 expect_error("gbk+volume rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zip', "fmt": "zip", "archiveCodepage": "gbk", "volume": "50k"}), "不支持分卷")
 expect_error("gbk+password rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zip', "fmt": "zip", "archiveCodepage": "gbk", "password": "x"}), "不支持加密")
@@ -76,15 +78,24 @@ expect_error("traversal", lambda: server.do_archive(job(), {"sources": [ROOT+'/s
 expect_error("out == src dir", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/src', "fmt": "7z"}), "")
 expect_error("emoji in gbk", lambda: (open(ROOT+'/src2_🎉.txt','w').write('y'), server.do_archive(job(), {"sources": [ROOT+'/src2_🎉.txt'], "output": ROOT+'/e.zip', "fmt": "zip", "archiveCodepage": "gbk"})), "无法表示")
 
-# --- list ---
+# --- 列出 ---
 for name in ("a.7z","a.zip","a.tar.gz","a.tar.bz2","a.tar.xz","b.tgz","s.7z.001","s.zip.001","nov.7z","gbk.zip","m.7z"):
     check("list "+name, lambda n=name: server.do_list(job(), {"path": ROOT+'/'+n})["count"])
 check("list gbk auto", lambda: server.do_list(job(), {"path": ROOT+'/gbk.zip'}))
+def _folder_list():
+    r = server.do_list(job(), {"path": ROOT+'/a.7z'})
+    es = r["entries"]
+    # 文件夹排在前面，都标记 Folder；目录大小汇总其子项。
+    assert es[0]["Folder"] and not es[-1]["Folder"], [(e["Path"], e["Folder"]) for e in es]
+    folder = next(e for e in es if e["Folder"] and e["Path"].endswith("sub"))
+    assert int(folder["Size"]) >= 5000, folder["Size"]
+    return [(e["Path"], e["Folder"], e["Size"]) for e in es][:3]
+check("list folders first with sizes", _folder_list)
 check("list p.7z no pw", lambda: server.do_list(job(), {"path": ROOT+'/p.7z'})) if False else None
 expect_error("list encrypted", lambda: server.do_list(job(), {"path": ROOT+'/p.7z'}), "已加密")
 check("list encrypted+pw", lambda: server.do_list(job(), {"path": ROOT+'/p.7z', "password": "s3cret"})["count"])
 
-# --- extract ---
+# --- 解压 ---
 for name in ("a.7z","a.zip","a.tar.gz","a.tar.bz2","a.tar.xz","b.tgz","s.7z.001","s.zip.001","nov.7z","m.7z"):
     d = ROOT+'/out_'+name.replace('.','_')
     check("extract "+name, lambda n=name, dd=d: sorted(os.listdir(server.do_extract(job(), {"path": ROOT+'/'+n, "dest": dd})["dest"])))
@@ -100,14 +111,64 @@ check("extract member 7z", _mem7z)
 check("extract member targz", lambda: (server.do_extract(job(), {"path": ROOT+'/a.tar.gz', "dest": ROOT+'/out_mem2', "members": ["src/a.txt"]}), os.path.exists(ROOT+'/out_mem2/src/a.txt')))
 check("extract member gbk", lambda: (server.do_extract(job(), {"path": ROOT+'/gbk.zip', "dest": ROOT+'/out_mem3', "codepage":"gbk", "members": ["src/中文 名称.txt"]}), os.path.exists(ROOT+'/out_mem3/src/中文 名称.txt')))
 check("extract traversal member no escape", lambda: [server.do_extract(job(), {"path": ROOT+'/a.7z', "dest": ROOT+'/out_evil', "members": ["../../etc/passwd"]}), not os.path.exists('/tmp/etc/passwd')])
-check("dest defaults next to archive", lambda: server.do_extract(job(), {"path": ROOT+'/a.7z'})["dest"])
+check("dest defaults to new folder named after archive", lambda: server.do_extract(job(), {"path": ROOT+'/a.7z'})["dest"] == os.path.realpath(ROOT+'/a'))
 
 
-# --- password vault ---------------------------------------------------------
+# --- 真实格式检测 / 无后缀文件 -----------------------------------------------
+# 文件可能完全没有后缀；后端必须靠魔数嗅探真实格式，
+# 这样列出/解压仍然可用。
+import shutil as _sh
+_sh.copyfile(ROOT + '/a.7z', ROOT + '/BARE7Z')
+_sh.copyfile(ROOT + '/a.zip', ROOT + '/BAREZIP')
+_sh.copyfile(ROOT + '/a.tar.gz', ROOT + '/BARETARGZ')
+_sh.copyfile(ROOT + '/a.zip', ROOT + '/weird.bin')
+check("detect 7z by magic", lambda: server.detect_format(ROOT + '/BARE7Z') == "7z")
+check("detect zip by magic", lambda: server.detect_format(ROOT + '/BAREZIP') == "zip")
+check("detect tar.gz by magic", lambda: server.detect_format(ROOT + '/BARETARGZ') == "tar.gz")
+check("detect renamed zip", lambda: server.detect_format(ROOT + '/weird.bin') == "zip")
+check("bare 7z lists", lambda: server.do_list(job(), {"path": ROOT + '/BARE7Z'})["count"] > 0)
+def _bare_targz():
+    r = server.do_list(job(), {"path": ROOT + '/BARETARGZ'})
+    # 若没有魔数检测，这里只会得到一个 "a.tar" 条目。
+    return any(e["Path"].endswith("a.txt") for e in r["entries"]) and r["format"] == "tar.gz"
+check("bare tar.gz expands to members", _bare_targz)
+def _bare_extract():
+    d = ROOT + '/out_bare'
+    shutil.rmtree(d, ignore_errors=True)
+    r = server.do_extract(job(), {"path": ROOT + '/BAREZIP', "dest": d})
+    return os.path.exists(r["dest"] + '/src/a.txt')
+check("bare zip extracts", _bare_extract)
+
+
+# --- SFX / 带前缀的 ZIP ------------------------------------------------------
+# 拼在一个大前缀（如 MP4）后面的 ZIP：7-Zip 无法自动识别，
+# 但 zipfile 和我们的前缀扫描器可以。必须能正确列出和解压。
+def _make_sfx_zip():
+    with open(ROOT + "/a.zip", "rb") as f:
+        zdata = f.read()
+    prefix = b"\x00\x00\x00\x18ftypisom" + b"X" * (1024 * 1024)  # 1 MiB 伪 MP4 文件头
+    p = ROOT + "/sfx.zip"
+    with open(p, "wb") as f:
+        f.write(prefix + zdata)
+    return p, len(prefix)
+
+SFX_PATH, SFX_PREFIX = _make_sfx_zip()
+check("sfx zip prefix detected", lambda: server.zip_prefix_offset(SFX_PATH) == SFX_PREFIX)
+check("sfx zip not mislabeled", lambda: server.detect_mislabeled(SFX_PATH) == "")
+check("sfx zip lists", lambda: [e["Path"] for e in server.do_list(job(), {"path": SFX_PATH})["entries"]] == ["src", "src/a.txt", "src/sub", "src/sub/b.txt", "src/sub/pic.bin", "src/中文 名称.txt"])
+def _sfx_extract():
+    d = ROOT + "/out_sfx"
+    shutil.rmtree(d, ignore_errors=True)
+    r = server.do_extract(job(), {"path": SFX_PATH, "dest": d})
+    return sorted(os.listdir(r["dest"])) == ["src"]
+check("sfx zip extracts", _sfx_extract)
+
+
+# --- 密码库 -----------------------------------------------------------------
 import tempfile as _tf
-server.VAULT_FILE = os.path.join(_tf.mkdtemp(prefix="yuzip-vault-"), "passwords.json")
+server.VAULT_FILE = os.path.join(_tf.mkdtemp(prefix="YuZip-vault-"), "passwords.json")
 server.vault_remember(1000, "s3cret", "公司资料包", ROOT + "/p.7z")
-# A 7z with encrypted headers: listing it is impossible without the password.
+# 头信息加密的 7z：没有密码就无法列出内容。
 server.do_archive(job(), {"sources": [ROOT + "/src"], "output": ROOT + "/enc.7z",
                           "fmt": "7z", "password": "hdrpass"})
 srv7z = subprocess.run([server.SEVENZ, "a", "-t7z", "-p" + "hdrpass", "-mhe=on",
@@ -132,8 +193,8 @@ def _vault_wrong_path():
 check("vault wrong path tolerated", _vault_wrong_path)
 
 def _list_enc_no_pw():
-    # 7z encrypts contents but not the header list, so listing still works and
-    # the password is only demanded when extracting. That is the intended UX.
+    # 7z 加密内容但不加密头信息列表，所以列出仍然可用，
+    # 只在解压时才要求密码。这是预期的交互。
     n = server.do_list(job(), {"path": ROOT + "/p.7z", "uid": 1000})["count"]
     assert n > 0, n
     return "lists %d entries without password" % n
@@ -163,7 +224,7 @@ def _extract_enc_vault():
 check("extract uses vault password automatically", _extract_enc_vault)
 
 def _extract_nopw_still_prompts():
-    empty = _tf.mkdtemp(prefix="yuzip-novault-")
+    empty = _tf.mkdtemp(prefix="YuZip-novault-")
     old = server.VAULT_FILE
     server.VAULT_FILE = os.path.join(empty, "passwords.json")
     try:
@@ -189,11 +250,11 @@ def _vault_isolated():
 check("vault per-user isolation", _vault_isolated)
 
 
-# --- non-UTF-8 filename handling (7z / tar) --------------------------------
-# A Chinese Windows archive holds member names as GBK bytes, which 7-Zip passes
-# through as raw bytes / surrogate escapes. APFS refuses to create such names
-# on disk, so the fixtures are embedded: the 7z as base64, the tar built by
-# hand (a tar header is a fixed 512-byte block, so any byte name fits).
+# --- 非 UTF-8 文件名处理（7z / tar）-----------------------------------------
+# 中文 Windows 压缩包里的成员名是 GBK 字节，7-Zip 会以原始字节 /
+# 代理转义的形式传出来。APFS 不允许在磁盘上创建这样的名字，
+# 所以测试夹具内嵌：7z 用 base64，tar 手工构造
+# （tar 头是固定 512 字节块，任何字节名都能放进去）。
 import base64 as _b64
 
 LEGACY_7Z_B64 = (
@@ -213,8 +274,8 @@ def _tar_header(name_bytes, size, mode=0o644):
     h[116:124] = b"0000000\0"
     h[124:136] = ("%011o\0" % size).encode()
     h[136:148] = b"00000000000\0"
-    h[148:156] = b"        "          # checksum filled below
-    h[156:157] = b"0"                 # regular file
+    h[148:156] = b"        "          # 校验和稍后填入
+    h[156:157] = b"0"                 # 普通文件
     h[257:263] = b"ustar\0"
     h[263:265] = b"00"
     checksum = sum(h)
@@ -287,8 +348,8 @@ def _clean_utf8_untouched():
 check("clean UTF-8 archive needs no repair", _clean_utf8_untouched)
 
 def _wrong_codepage_extract():
-    # Even with a wrong code page selected, the member filter works by raw
-    # bytes, so extraction succeeds (the name just decodes as mojibake).
+    # 即使选错代码页，成员过滤仍按原始字节进行，
+    # 所以解压成功（只是名字解码成乱码）。
     d = server.do_list(job(), {"path": L7Z, "codepage": "big5"})
     key = [e["Path"] for e in d["entries"] if not e["Attributes"].startswith("D")][0]
     dest = ROOT + "/legacy_wrongcp"
@@ -298,6 +359,38 @@ def _wrong_codepage_extract():
     assert len(files) == 1, files
     return os.path.basename(files[0]).decode("utf-8", "replace")
 check("wrong code page still extracts selected member", _wrong_codepage_extract)
+
+# --- 审计修复的回归测试（文件夹大小、残留清理）-------------------------------
+def _folder_size_aggregation():
+    # 两个带文件的文件夹；每个文件夹的 Size 必须包含其所有后代，
+    # 且不能吞掉同级文件夹的文件（二分边界）。
+    listing = (
+        "Header\n----------\n\n"
+        "Path = a/\nSize = 0\nAttributes = D\n\n"
+        "Path = a/one.txt\nSize = 100\nAttributes = A\n\n"
+        "Path = b/\nSize = 0\nAttributes = D\n\n"
+        "Path = b/two.txt\nSize = 250\nAttributes = A\n\n"
+    )
+    es = server.parse_7z_listing(listing)
+    by_path = {e["Path"]: e for e in es}
+    assert by_path["a/"]["Size"] == 100, by_path["a/"]
+    assert by_path["b/"]["Size"] == 250, by_path["b/"]
+    return (by_path["a/"]["Size"], by_path["b/"]["Size"])
+check("folder sizes aggregate without cross-folder bleed", _folder_size_aggregation)
+
+def _drop_partial_preserves_existing():
+    # 压缩失败不能删除用户之前就存在的分卷。
+    out = ROOT + "/keep.7z"
+    for name in ("keep.7z", "keep.7z.1", "keep.7z.2"):
+        open(os.path.join(ROOT, name), "w").write("original")
+    created = {"keep.7z", "keep.7z.1"}   # 运行前的快照
+    open(os.path.join(ROOT, "keep.7z.3"), "w").write("new")  # 本次运行创建的
+    server._drop_partial(out, created)
+    assert os.path.isfile(ROOT + "/keep.7z"), "原有主文件被删除"
+    assert os.path.isfile(ROOT + "/keep.7z.1"), "原有分卷被删除"
+    assert not os.path.exists(ROOT + "/keep.7z.3"), "新分卷未被清理"
+    return "preserved"
+check("partial cleanup keeps pre-existing volumes", _drop_partial_preserves_existing)
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 for n, e in fail: print(" -", n, e)
