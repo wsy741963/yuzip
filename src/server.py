@@ -136,6 +136,51 @@ def safe_path(path, must_exist=False):
     return real
 
 
+def browse_dirs(path, uid):
+    """List sub-directories under a /volN/... path for the in-app folder picker.
+
+    Unlike safe_path this allows the volume root itself (/volN) and the user
+    home root (/volN/1000), which are valid *browse* starting points even though
+    they cannot be used as an archive source/output file. Only directories the
+    current gateway user may read are returned.
+    """
+    if not path:
+        # Default starting point: the first volume that has a uid home folder.
+        for vol in range(1, 10):
+            guess = "/vol%d/%d" % (vol, int(uid)) if str(uid).isdigit() else "/vol%d/1000" % vol
+            if os.path.isdir(guess):
+                path = guess
+                break
+        if not path:
+            raise ValueError("找不到可浏览的目录")
+    path = os.path.normpath(path.strip())
+    if not VOL_RE.match(path) and not VOL_ROOT_RE.match(path):
+        raise ValueError("只能浏览 /volN/ 下的目录")
+    real = os.path.realpath(path)
+    if not VOL_RE.match(real) and not VOL_ROOT_RE.match(real):
+        raise ValueError("路径指向存储区域之外")
+    if not os.path.isdir(real):
+        raise ValueError("不是目录: %s" % path)
+    entries = []
+    try:
+        names = sorted(os.listdir(real))
+    except OSError as exc:
+        raise ValueError("无法读取目录: %s" % exc)
+    for name in names:
+        if name.startswith("."):
+            continue
+        child = os.path.join(real, name)
+        try:
+            if not os.path.isdir(child):
+                continue
+        except OSError:
+            continue
+        if check_acl(child, uid, "read") is False:
+            continue
+        entries.append({"name": name, "path": child})
+    return {"path": real, "entries": entries}
+
+
 def safe_join(base, member):
     """Join an archive member into base, rejecting traversal / absolute paths."""
     member = member.replace("\\", "/").lstrip("/")
@@ -841,12 +886,57 @@ def worker(jid, fn, params):
 # operations
 # ---------------------------------------------------------------------------
 
+def detect_mislabeled(path):
+    """Return a helpful message when a file's extension lies about its format.
+
+    A very common support case is a video/media file renamed to .zip (or .7z).
+    7-Zip reports a generic "Is not archive"; sniffs the real magic bytes here
+    so the UI can tell the user what the file actually is.
+    """
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    archive_exts = {
+        "zip", "7z", "rar", "rar5", "tar", "gz", "tgz", "bz2", "tbz2", "tbz",
+        "xz", "txz", "zst", "tzst", "lzma", "lz", "arj", "cab", "iso", "wim",
+        "ar", "deb", "rpm", "cpio", "jar", "apk", "xpi", "whl", "epub",
+    }
+    if ext not in archive_exts:
+        return ""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+    except Exception:
+        return ""
+    # ftyp at offset 4 = ISO BMFF (MP4/M4V/MOV/HEIC). Not a ZIP archive.
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12].decode("ascii", "replace").strip()
+        label = {"isom": "MP4 视频", "mp41": "MP4 视频", "mp42": "MP4 视频",
+                 "qt  ": "MOV 视频", "heic": "HEIC 图片"}.get(brand, "视频/媒体文件")
+        return "这个文件其实是 %s（扩展名是 .%s，但内容是 %s 格式），不是压缩包，无法解压。" % (
+            label, ext, brand or "MP4")
+    # Other obvious magic bytes that are definitely not archives.
+    magic_labels = [
+        (b"\x89PNG\r\n\x1a\n", "PNG 图片"),
+        (b"\xff\xd8\xff", "JPEG 图片"),
+        (b"%PDF", "PDF 文档"),
+        (b"PK\x03\x04", ""),  # real ZIP — not a mismatch
+        (b"7z\xbc\xaf'\x1c", ""),  # real 7z
+        (b"Rar!\x1a\x07", ""),  # real RAR
+    ]
+    for sig, label in magic_labels:
+        if head.startswith(sig) and label:
+            return "这个文件其实是 %s（扩展名是 .%s），不是压缩包，无法解压。" % (label, ext)
+    return ""
+
+
 def do_list(job, params):
     path = safe_path(params.get("path"), must_exist=True)
     uid = params.get("uid")
     allowed = check_acl(path, uid)
     if allowed is False:
         raise ValueError("当前用户没有读取该文件的权限")
+    mismatch = detect_mislabeled(path)
+    if mismatch:
+        raise ValueError(mismatch)
     codec = params.get("codepage") or ""
     lpassword = params.get("password") or ""
     auto_unlocked = False
@@ -1182,6 +1272,9 @@ def do_extract(job, params):
     allowed = check_acl(path, uid)
     if allowed is False:
         raise ValueError("当前用户没有读取该压缩包的权限")
+    mismatch = detect_mislabeled(path)
+    if mismatch:
+        raise ValueError(mismatch)
 
     dest_arg = (params.get("dest") or "").strip()
     if dest_arg:
@@ -1349,8 +1442,11 @@ def do_archive(job, params):
         common.append("-p%s" % password)
         if fmt == "7z":
             common.append("-mhe=on")
-    if utf8:
-        common.append("-mcu=on")
+    # 7-Zip's Linux CLI (7zz/7zzs) always stores archive names as UTF-8 and has
+    # no -mcu switch; passing it makes 7zz 25+/26+ fail with E_INVALIDARG
+    # ("One or more arguments are invalid"). The old `utf8: true` default from
+    # the UI therefore broke every archive. UTF-8 is the default, so do nothing.
+    # A legacy code page is handled separately below via the Python writer.
     # The UI sends "0" for "no split"; -v0 is not a valid volume size.
     vol_args = ["-v%s" % volume] if volume and volume not in ("0", "0b", "0k", "0m", "0g") else []
 
@@ -1475,11 +1571,20 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/ping", "/api/config"):
             rc, ver = run7z(["i"], timeout=10)
             m = re.search(r"Version\s*:\s*([\d.]+)", ver or "")
+            uid = self._uid()
+            home = ""
+            if str(uid).isdigit():
+                for vol in range(1, 10):
+                    guess = "/vol%d/%d" % (vol, int(uid))
+                    if os.path.isdir(guess):
+                        home = guess
+                        break
             json_response(self, 200, {
                 "ok": True, "app": APP_NAME, "engine": m.group(1) if m else "7-Zip",
                 "codepages": codepage_choices(),
                 "formats": ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "gz", "bz2", "xz"],
                 "extractOnly": ["rar", "rar5", "zst", "zstd", "arj", "lzh", "iso", "cab", "wim"],
+                "home": home,
             })
             return
         if path == "/api/job":
@@ -1574,6 +1679,16 @@ class Handler(BaseHTTPRequestHandler):
             except PasswordRequired as exc:
                 error(self, 401, str(exc), needPassword=True)
                 return
+            except Exception as exc:
+                error(self, 400, str(exc))
+                return
+            result["ok"] = True
+            json_response(self, 200, result)
+            return
+
+        if path == "/api/browse":
+            try:
+                result = browse_dirs(data.get("path") or "", uid)
             except Exception as exc:
                 error(self, 400, str(exc))
                 return

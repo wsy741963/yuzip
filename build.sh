@@ -114,10 +114,22 @@ make_stage x86   x86   "$SEVENZ_X64"
 make_stage arm   arm   "$SEVENZ_ARM64"
 
 # ---------------------------------------------------------------------- build
+# fnpack signs automatically with the certificate imported via
+# `fnpack cert import`. If none is configured, fall back to --nosign (debug).
+# Set YUZIP_NOSIGN=1 to force an unsigned build regardless.
+CERT_STATUS=$("$FNPACK" cert status 2>&1 || true)
+if [ -n "${YUZIP_NOSIGN:-}" ] || printf '%s' "$CERT_STATUS" | grep -q "not configured"; then
+  SIGN_OPT="--nosign"
+  log "building UNSIGNED packages (no developer certificate / YUZIP_NOSIGN set)"
+else
+  SIGN_OPT=""
+  log "building SIGNED packages with the imported developer certificate"
+fi
+
 build_one() {
   local st=$1 arch=$2
   rm -f yuzip.fpk
-  "$FNPACK" build -d "$st" --nosign >/dev/null
+  "$FNPACK" build -d "$st" $SIGN_OPT >/dev/null
   [ -s yuzip.fpk ] || die "fnpack produced no package for $arch"
   mv yuzip.fpk "dist/yuzip-${VERSION}-${arch}.fpk"
   log "built dist/yuzip-${VERSION}-${arch}.fpk"

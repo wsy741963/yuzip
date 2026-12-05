@@ -54,10 +54,16 @@ export YUZIP_PY=/path/to/python3   # 需要能 import PIL
 
 ### 签名
 
+一次性导入飞牛签发的开发者证书（私钥 + 证书）：
+
 ```bash
-fnpack cert import -key ./developer.key -crt ./developer.crt
-fnpack build -d stage-x86          # 去掉 --nosign 即签名
+fnpack cert import -key ../fn_dev/developer.key -crt ../fn_dev/developer.crt
+fnpack cert status                 # 确认 Key/Cert 都在
 ```
+
+之后直接 `./build.sh` 即可：`build.sh` 会检测 fnpack 是否已配置证书，
+配了就签名、没配才回退到 `--nosign`（调试包）。想强制出未签名包用
+`YUZIP_NOSIGN=1 ./build.sh`。
 
 ## 测试
 

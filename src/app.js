@@ -273,13 +273,22 @@ function renderSources() {
     chip.appendChild(x); c.appendChild(chip);
   });
   $('btn-archive').disabled = sources.length === 0;
+  $('archive-out').placeholder = defaultOut();
+}
+
+function currentDir() {
+  // Where a new archive should go by default: the first source's folder, or
+  // (when picking a destination before adding sources) the user's home folder
+  // reported by the backend, falling back to the first volume.
+  const first = sources[0] || '';
+  if (first && first.includes('/')) return first.substring(0, first.lastIndexOf('/'));
+  return (cfg && cfg.home) || '/vol1/1000';
 }
 
 function defaultOut() {
   const first = sources[0] || '';
   const base = first.split('/').pop().replace(/\.[^.]+$/, '') || 'archive';
-  const dir = first.substring(0, first.lastIndexOf('/')) || '/vol1/1000';
-  return dir + '/' + base + '.' + $('archive-fmt').value;
+  return currentDir() + '/' + base + '.' + $('archive-fmt').value;
 }
 
 /* ---------- jobs ---------- */
@@ -372,6 +381,9 @@ $('btn-add-src').onclick = () => {
   $('src-path').value = ''; renderSources();
 };
 $('archive-fmt').onchange = () => { if (!$('archive-out').value) $('archive-out').placeholder = defaultOut(); };
+// Prefill the output placeholder with the default (source) directory so the
+// "where will it be saved" answer is always visible.
+$('archive-out').placeholder = defaultOut();
 $('btn-archive').onclick = async () => {
   const pwd = $('archive-password').value || null;
   if (pwd && $('save-archive-pwd').checked) await savePassword(pwd, '压缩包密码', $('archive-out').value.trim() || defaultOut());
@@ -415,6 +427,77 @@ if (typeof app.pickFile === 'function') {
   $('btn-pick-src').onclick = () => pickInto($('src-path'), true, true);
   $('btn-pick-dest').onclick = () => pickInto($('extract-dest'), true, false);
 }
+
+/* ---------- in-app path browser ----------
+   A built-in fallback that works everywhere (phone app included), for both
+   files and directories: type a path, tap a folder to descend, tap 选择 to use
+   the current path. The native fnOS picker is used above when available. */
+let browseTarget = null;
+let browsePath = '';
+async function openBrowser(target, startPath) {
+  browseTarget = target;
+  browsePath = (startPath || target.value.trim().split('/').slice(0, -1).join('/') || (cfg && cfg.home) || '');
+  $('browse-modal').hidden = false;
+  await renderBrowser(browsePath);
+}
+async function renderBrowser(path) {
+  $('browse-list').textContent = '加载中…';
+  try {
+    const r = await api('/api/browse', 'POST', { path: path || '' });
+    browsePath = r.path;
+    $('browse-path').value = r.path;
+    $('browse-crumb').textContent = r.path;
+    const list = $('browse-list'); list.innerHTML = '';
+    if (r.path !== '/') {
+      const up = document.createElement('button');
+      up.className = 'browse-item browse-up'; up.type = 'button';
+      up.textContent = '↑ 上级目录';
+      up.onclick = () => renderBrowser(r.path.split('/').slice(0, -1).join('/') || '/');
+      list.appendChild(up);
+    }
+    if (!r.entries.length) {
+      const empty = document.createElement('p'); empty.className = 'muted empty';
+      empty.textContent = '此目录下没有可访问的子文件夹'; list.appendChild(empty);
+    }
+    for (const e of r.entries) {
+      const b = document.createElement('button');
+      b.className = 'browse-item'; b.type = 'button';
+      b.textContent = '📁 ' + e.name;
+      b.onclick = () => renderBrowser(e.path);
+      list.appendChild(b);
+    }
+  } catch (err) {
+    $('browse-list').innerHTML = '';
+    const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
+    $('browse-list').appendChild(p);
+  }
+}
+$('browse-cancel').onclick = () => { $('browse-modal').hidden = true; browseTarget = null; };
+$('browse-ok').onclick = () => {
+  const value = $('browse-path').value.trim() || browsePath;
+  if (browseTarget) browseTarget.value = value;
+  if (browseTarget === $('src-path')) renderSources();
+  $('browse-modal').hidden = true; browseTarget = null;
+};
+// Folder pickers: prefer the native fnOS picker when present, but ALWAYS show
+// the in-app browser button so phone users have a working path selector too.
+for (const [btnId, target, isDir] of [
+  ['btn-pick', $('open-path'), false],
+  ['btn-pick-src', $('src-path'), true],
+  ['btn-pick-dest', $('extract-dest'), true],
+  ['btn-pick-out', $('archive-out'), true],
+]) {
+  const btn = $(btnId);
+  if (!btn) continue;
+  if (typeof app.pickFile === 'function' && btnId !== 'btn-pick-out') {
+    btn.onclick = () => pickInto(target, isDir, btnId === 'btn-pick-src').then(p => {
+      if (!p) openBrowser(target, target.value);
+    });
+  } else {
+    btn.onclick = () => openBrowser(target, target.value);
+  }
+}
+$('archive-out').oninput = () => { if (!$('archive-out').value) $('archive-out').placeholder = defaultOut(); };
 
 loadConfig();
 initFromUrl();

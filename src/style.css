@@ -148,3 +148,67 @@ pre{
   box-shadow:0 8px 24px rgba(0,0,0,.26);z-index:90;white-space:pre-wrap;
 }
 .toast[hidden]{display:none}
+
+/* ---- in-app path browser ---- */
+.browse-box{width:min(520px,100%);max-height:min(80vh,640px)}
+.browse-crumb{
+  font-size:12px;color:var(--muted);background:var(--bg);border-radius:7px;
+  padding:7px 10px;word-break:break-all;line-height:1.4;
+}
+.browse-list{
+  border:1px solid var(--line);border-radius:9px;background:#fcfdff;
+  max-height:320px;overflow:auto;min-height:60px;
+}
+.browse-item{
+  display:block;width:100%;text-align:left;border:0;border-radius:0;
+  background:transparent;padding:10px 12px;font-size:13px;border-bottom:1px solid #f1f5f9;
+}
+.browse-item:last-child{border-bottom:0}
+.browse-item:hover,.browse-item:active{background:var(--accent-weak);color:var(--accent)}
+.browse-up{color:var(--accent);font-weight:500}
+.browse-current input{width:100%}
+
+/* ---- phone / narrow screens ---- */
+@media (max-width:640px){
+  .app{padding:0 12px 40px}
+  .topbar{
+    flex-wrap:wrap;gap:8px;padding:10px 0;position:sticky;
+    /* Leave room for the phone's status bar / notch in the fnOS app. */
+    padding-top:max(10px, env(safe-area-inset-top));
+  }
+  .tabs{width:100%;order:2}
+  .tab{flex:1;text-align:center;padding:10px 6px;font-size:14px}
+  .top-actions{width:100%;order:1;justify-content:flex-end}
+  .card{padding:13px;border-radius:12px;margin-bottom:10px}
+  .card-head h2{font-size:15px}
+  .card-head small{font-size:11px}
+  /* Path rows: let the input use a full line and buttons wrap underneath,
+     with comfortable touch targets (>=40px). */
+  .path-row,.src-row,.extract-row,.vault-add{gap:8px}
+  .path-row input[type=text],.src-row input[type=text],.extract-row input[type=text]{flex:1 1 100%;min-width:0}
+  button{padding:10px 14px}
+  .tab,.ghost,.primary,.chip span{min-height:40px}
+  .primary.wide{width:100%;padding:13px;font-size:15px}
+  label{font-size:13px}
+  input[type=text],input[type=password],select{
+    padding:10px 12px;font-size:16px; /* 16px stops iOS from zooming on focus */
+    min-height:42px;
+  }
+  .grid{grid-template-columns:1fr;gap:12px}
+  .grid .grow{width:100%}
+  .grid .path-row input[type=text]{flex:1 1 auto}
+  .filelist{max-height:none}
+  .file-row{padding:11px 10px;font-size:14px}
+  .file-row input[type=checkbox]{width:18px;height:18px;flex:none}
+  .vault-row{flex-wrap:wrap}
+  .vault-name{min-width:0;flex:1 1 auto}
+  .browse-list{max-height:44vh}
+  .browse-item{padding:13px 12px;font-size:14px}
+  .modal{padding:12px}
+  .modal-box{padding:16px;max-height:88vh;overflow:auto}
+  .toast{bottom:max(18px,env(safe-area-inset-bottom));font-size:14px}
+}
+@media (max-width:380px){
+  .card-head{flex-wrap:wrap}
+  .card-head small{text-align:left}
+}
