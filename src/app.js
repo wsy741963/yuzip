@@ -40,6 +40,7 @@ function showTab(name) {
   for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.tab === name);
   for (const p of document.querySelectorAll('.panel')) p.hidden = (p.id !== 'panel-' + name);
   if (name === 'vault') loadVault();
+  if (name === 'tasks') startMonitor();
 }
 for (const t of document.querySelectorAll('.tab')) t.onclick = () => showTab(t.dataset.tab);
 
@@ -292,26 +293,13 @@ function defaultOut() {
 }
 
 /* ---------- jobs ---------- */
-async function startJob(endpoint, payload, title) {
-  try {
-    const r = await api(endpoint, 'POST', payload);
-    jobId = r.id;
-    $('task-card').hidden = false;
-    $('task-title').textContent = title;
-    $('task-result').textContent = '进行中…';
-    $('progress-bar').style.width = '0%';
-    clearInterval(pollTimer); pollTimer = setInterval(pollJob, 300);
-  } catch (e) {
-    if (e.needPassword) {
-      askPassword(e.message, (pwd) => startJob(endpoint, Object.assign({}, payload, { password: pwd }), title));
-      return;
-    }
-    toast('启动失败: ' + e.message);
-  }
-}
+const seenJobs = new Set();   // jobs already reported as finished (for toast/badge)
+let monitorTimer = null;      // polls the task list while the panel is open
 
 function describe(j) {
   const r = j.result || {};
+  if (j.cancelled) return '已停止';
+  if (j.done && !j.ok) return '失败: ' + (j.error || '未知错误');
   if (r.dest) {
     const enc = r.filenameEncoding ? `，文件名按 ${r.filenameEncoding.toUpperCase()} 还原` : '';
     return `已解压 ${r.files != null ? r.files + ' 个文件' : '内容'}到 ${r.dest}${enc}`;
@@ -324,28 +312,138 @@ function describe(j) {
   return '完成';
 }
 
-async function pollJob() {
-  if (!jobId) return;
+function jobStatus(j) {
+  if (!j.done) return { text: '进行中', cls: 'running' };
+  if (j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
+  if (j.ok) return { text: '完成', cls: 'done' };
+  if (j.needPassword) return { text: '需要密码', cls: 'failed' };
+  return { text: '失败', cls: 'failed' };
+}
+
+function fmtElapsed(sec) {
+  if (!sec && sec !== 0) return '';
+  if (sec < 60) return sec + ' 秒';
+  return Math.floor(sec / 60) + ' 分 ' + Math.round(sec % 60) + ' 秒';
+}
+
+function taskRow(j) {
+  const st = jobStatus(j);
+  const row = document.createElement('div');
+  row.className = 'task-row ' + st.cls;
+  row.dataset.id = j.id;
+
+  const head = document.createElement('div');
+  head.className = 'task-row-head';
+  const title = document.createElement('span');
+  title.className = 'task-name';
+  title.textContent = j.title || j.kind;
+  const status = document.createElement('span');
+  status.className = 'task-status ' + st.cls;
+  status.textContent = st.text;
+  head.append(title, status);
+
+  const bar = document.createElement('div');
+  bar.className = 'progress task-bar';
+  const fill = document.createElement('div');
+  fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
+  fill.style.width = (j.progress || 0) + '%';
+  bar.appendChild(fill);
+
+  const meta = document.createElement('div');
+  meta.className = 'task-meta muted';
+  const pct = Math.round(j.progress || 0);
+  meta.textContent = pct + '%' + (j.started ? ' · 用时 ' + fmtElapsed(j.elapsed) : '') +
+    (j.done ? '' : ' · 正在处理，可随时停止');
+
+  const detail = document.createElement('div');
+  detail.className = 'task-detail';
+  detail.textContent = describe(j);
+
+  const actions = document.createElement('div');
+  actions.className = 'task-actions';
+  if (!j.done) {
+    const stop = document.createElement('button');
+    stop.className = 'ghost danger'; stop.type = 'button';
+    stop.textContent = '停止任务';
+    stop.onclick = async () => {
+      try { await api('/api/cancel', 'POST', { id: j.id }); toast('已请求停止'); refreshTasks(); }
+      catch (e) { toast('停止失败: ' + e.message); }
+    };
+    actions.appendChild(stop);
+  }
+
+  row.append(head, bar, meta, detail, actions);
+  return row;
+}
+
+async function refreshTasks() {
   try {
-    const r = await api('/api/job?id=' + encodeURIComponent(jobId));
-    const j = r.job;
-    $('progress-bar').style.width = (j.progress || 0) + '%';
-    $('task-log').textContent = (j.log || []).join('\n');
-    if (j.done) {
-      clearInterval(pollTimer); pollTimer = null;
-      if (!j.ok && j.needPassword) {
-        $('task-result').textContent = '需要密码';
-        const payload = lastPayload;
-        askPassword(j.error, (pwd) => {
-          if (payload) startJob(lastEndpoint, Object.assign({}, payload, { password: pwd }), lastTitle);
-        });
-        return;
-      }
-      const msg = j.ok ? describe(j) : ('失败: ' + (j.error || ''));
-      toast(j.ok ? '任务完成' : '任务失败');
-      $('task-result').textContent = msg;
+    const r = await api('/api/jobs');
+    const jobs = r.jobs || [];
+    const running = jobs.filter(j => !j.done).length;
+    const badge = $('task-badge');
+    badge.hidden = running === 0;
+    badge.textContent = running;
+    $('tasks-empty').hidden = jobs.length > 0;
+    const list = $('task-list');
+    list.innerHTML = '';
+    for (const j of jobs) list.appendChild(taskRow(j));
+
+    // Compact inline card: always visible on every tab, shows the newest task.
+    // Lets the user watch/stop the current job without leaving their work tab.
+    const latest = jobs[0];
+    const inline = $('task-card');
+    if (latest) {
+      inline.hidden = false;
+      $('task-title').textContent = latest.title || latest.kind;
+      $('task-result').textContent = describe(latest);
+      $('progress-bar').style.width = (latest.progress || 0) + '%';
+      const st = jobStatus(latest);
+      $('task-log').textContent = st.text + ' · ' + Math.round(latest.progress || 0) + '%' +
+        (latest.started ? ' · 用时 ' + fmtElapsed(latest.elapsed) : '');
+      const cancelBtn = $('btn-cancel');
+      cancelBtn.hidden = latest.done;
+      cancelBtn.dataset.id = latest.id;
+    } else {
+      inline.hidden = true;
     }
-  } catch (e) { clearInterval(pollTimer); toast('查询失败: ' + e.message); }
+
+    // Notify once for jobs that finished since we last looked.
+    for (const j of jobs) {
+      if (j.done && !seenJobs.has(j.id)) {
+        seenJobs.add(j.id);
+        if (j.needPassword && !j.ok) {
+          const payload = lastPayload;
+          askPassword(j.error, (pwd) => {
+            if (payload) startJob(lastEndpoint, Object.assign({}, payload, { password: pwd }), lastTitle);
+          });
+        } else {
+          toast(j.ok ? '任务完成: ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
+        }
+      }
+    }
+  } catch (e) { /* monitor is non-critical */ }
+}
+
+function startMonitor() {
+  if (monitorTimer) return;
+  refreshTasks();
+  monitorTimer = setInterval(refreshTasks, 1000);
+}
+
+async function startJob(endpoint, payload, title) {
+  try {
+    const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
+    jobId = r.id;
+    startMonitor();
+    refreshTasks();
+  } catch (e) {
+    if (e.needPassword) {
+      askPassword(e.message, (pwd) => startJob(endpoint, Object.assign({}, payload, { password: pwd }), title));
+      return;
+    }
+    toast('启动失败: ' + e.message);
+  }
 }
 
 let lastPayload = null, lastEndpoint = null, lastTitle = '';
@@ -396,10 +494,16 @@ $('btn-archive').onclick = async () => {
   }, '压缩 ' + sources.length + ' 项');
 };
 $('btn-cancel').onclick = async () => {
-  if (!jobId) return;
-  try { await api('/api/cancel', 'POST', { id: jobId }); toast('已请求取消'); }
-  catch (e) { toast('取消失败: ' + e.message); }
+  const id = $('btn-cancel').dataset.id || jobId;
+  if (!id) return;
+  try { await api('/api/cancel', 'POST', { id }); toast('已请求停止'); refreshTasks(); }
+  catch (e) { toast('停止失败: ' + e.message); }
 };
+$('btn-clear-tasks').onclick = async () => {
+  try { await api('/api/jobs/clear', 'POST', {}); renderTaskList(); toast('已清除'); }
+  catch (e) { toast('清除失败: ' + e.message); }
+};
+function renderTaskList() { jobId = null; refreshTasks(); }
 
 /* ---------- fnOS file picker ---------- */
 async function pickInto(target, directory, append) {

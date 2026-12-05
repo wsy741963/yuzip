@@ -108,7 +108,35 @@ pre{
   max-height:200px;overflow:auto;font-size:11.5px;white-space:pre-wrap;
   margin:10px 0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
 }
-.task-actions{display:flex;align-items:center;gap:10px}
+
+/* ---- task monitor ---- */
+.badge{
+  display:inline-block;min-width:17px;padding:0 5px;margin-left:3px;
+  border-radius:9px;background:var(--accent);color:#fff;font-size:11px;
+  line-height:17px;text-align:center;font-weight:600;vertical-align:1px;
+}
+.badge[hidden]{display:none}
+.task-list{display:flex;flex-direction:column;gap:9px;margin-top:10px}
+.task-row{
+  border:1px solid var(--line);border-radius:10px;padding:11px 13px;background:#fcfdff;
+}
+.task-row-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.task-name{font-weight:600;font-size:13.5px;word-break:break-all}
+.task-status{font-size:12px;flex:none;font-weight:500}
+.task-status.running{color:var(--accent)}
+.task-status.done{color:var(--ok)}
+.task-status.cancelled{color:var(--muted)}
+.task-status.failed{color:var(--danger)}
+.task-bar{margin-top:8px;height:7px}
+.task-fill{height:100%;width:0;background:var(--accent);border-radius:3px;transition:width .25s ease}
+.task-fill.cancelled{background:var(--muted)}
+.task-row.done .task-fill{background:var(--ok)}
+.task-row.failed .task-fill{background:var(--danger)}
+.task-meta{margin-top:5px;font-size:11.5px}
+.task-detail{margin-top:5px;font-size:12.5px;color:var(--ink)}
+.task-actions{display:flex;align-items:center;gap:10px;margin-top:8px}
+button.danger{color:var(--danger);border-color:#fecaca}
+button.danger:hover{background:#fef2f2;border-color:var(--danger)}
 
 /* ---- vault list ---- */
 .vault-list{margin-top:12px;display:flex;flex-direction:column;gap:6px}

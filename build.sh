@@ -85,8 +85,12 @@ make_stage() {
   log "staging $st (platform=$platform)"
 
   rm -rf "$st"
-  mkdir -p "$st"/{app/bin,app/ui/images,app/www/vendor,config,wizard}
+  mkdir -p "$st"/{app/bin,app/ui/images,app/www/vendor,config,wizard,i18n}
   cp -R template/cmd "$st/cmd"
+  # Localisation strings (display_name/desc/changelog placeholders in manifest).
+  # fnpack requires i18n/ to contain at least an en or en-US file.
+  install -m 644 src/i18n/en-US   "$st/i18n/en-US"
+  install -m 644 src/i18n/zh-CN   "$st/i18n/zh-CN"
   find "$st/cmd" -type f -exec chmod 755 {} +
   cp src/../template/wizard/.keep "$st/wizard/.keep" 2>/dev/null || true
 

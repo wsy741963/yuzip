@@ -831,13 +831,14 @@ def sweep_jobs():
                 JOBS.pop(jid, None)
 
 
-def new_job(kind):
+def new_job(kind, title=""):
     jid = uuid.uuid4().hex[:12]
     with JOBS_LOCK:
         JOBS[jid] = {
-            "id": jid, "kind": kind, "done": False, "ok": False,
+            "id": jid, "kind": kind, "title": title or kind, "done": False, "ok": False,
             "progress": 0, "log": [], "error": None, "result": None,
             "proc": None, "procs": [], "cancelled": False,
+            "started": time.time(), "finished": None,
         }
     sweep_jobs()
     return jid
@@ -849,13 +850,26 @@ def job_view(jid):
         if not job:
             return None
         return {
-            "id": job["id"], "kind": job["kind"], "done": job["done"],
-            "ok": job["ok"], "progress": job["progress"],
+            "id": job["id"], "kind": job["kind"], "title": job.get("title", job["kind"]),
+            "done": job["done"], "ok": job["ok"], "progress": job["progress"],
             "log": job["log"][-60:], "error": job["error"], "result": job["result"],
+            "cancelled": job.get("cancelled", False),
+            "started": job.get("started", 0),
+            "elapsed": round((job.get("finished") or time.time()) - job.get("started", 0), 1),
             # Set when the archive needs a password: the UI then prompts
             # instead of showing a bare error.
             "needPassword": job.get("needPassword", False),
         }
+
+
+def list_jobs():
+    """Snapshot of all retained jobs, newest first, for the monitor panel."""
+    with JOBS_LOCK:
+        ids = list(JOBS)
+    views = [job_view(jid) for jid in ids]
+    views = [v for v in views if v]
+    views.sort(key=lambda v: v.get("started", 0), reverse=True)
+    return views
 
 
 def worker(jid, fn, params):
@@ -1587,6 +1601,9 @@ class Handler(BaseHTTPRequestHandler):
                 "home": home,
             })
             return
+        if path == "/api/jobs":
+            json_response(self, 200, {"ok": True, "jobs": list_jobs()})
+            return
         if path == "/api/job":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             jid = q.get("id", [""])[0]
@@ -1638,6 +1655,13 @@ class Handler(BaseHTTPRequestHandler):
         uid = self._uid()
         if uid and str(uid).isdigit():
             data["uid"] = int(uid)
+
+        if path == "/api/jobs/clear":
+            with JOBS_LOCK:
+                for jid in [j for j, v in JOBS.items() if v.get("done")]:
+                    JOBS.pop(jid, None)
+            json_response(self, 200, {"ok": True})
+            return
 
         if path == "/api/cancel":
             jid = data.get("id", "")
@@ -1728,7 +1752,7 @@ class Handler(BaseHTTPRequestHandler):
         if not fn:
             error(self, 404, "未知接口")
             return
-        jid = new_job(path.rsplit("/", 1)[-1])
+        jid = new_job(path.rsplit("/", 1)[-1], data.get("title") or "")
         threading.Thread(target=worker, args=(jid, fn, data), daemon=True).start()
         json_response(self, 202, {"ok": True, "id": jid})
 

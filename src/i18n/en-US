@@ -1,0 +1,4 @@
+[common]
+displayName="YuZip"
+desc="A compression & extraction tool for fnOS. Supports ZIP / 7z / RAR / TAR and more, with automatic detection of legacy Chinese filename encodings.<br />Open source: <a href='https://github.com/wsy741963/yuzip'>https://github.com/wsy741963/yuzip</a>"
+changelog="1.0.7: English name changed to YuZip; open-source URL added to the app description; new task-monitor panel with live progress and the ability to stop a running job. 1.0.6: Fixed the greyed-out Archive button (7zz does not support -mcu); archive/extract paths now default to the current directory and can be picked visually; improved the phone UI; added a clear hint for videos renamed to .zip. 1.0.5: Non-UTF-8 filename recovery for 7z/RAR/TAR. 1.0.4: Icon on desktop, three tabs, password vault. 1.0.3: Renamed, new icon, fixed the startup script path. 1.0.2/1.0.1: list/extract/encoding/permission fixes. 1.0.0: first release."

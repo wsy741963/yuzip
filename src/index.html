@@ -13,6 +13,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="extract" role="tab">解压</button>
       <button class="tab" data-tab="create" role="tab">压缩</button>
+      <button class="tab" data-tab="tasks" role="tab">任务 <span id="task-badge" class="badge" hidden>0</span></button>
       <button class="tab" data-tab="vault" role="tab">密码库</button>
     </nav>
     <div class="top-actions">
@@ -109,6 +110,18 @@
           <label class="check inline"><input type="checkbox" id="save-archive-pwd"> 同时存入密码库</label>
         </div>
         <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
+      </section>
+    </section>
+
+    <!-- ================= 任务监测 ================= -->
+    <section class="panel" id="panel-tasks" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>任务监测</h2>
+          <small><button id="btn-clear-tasks" class="ghost icon" type="button" title="清除已结束任务">清除已完成</button></small>
+        </div>
+        <p class="muted" id="tasks-empty">还没有任务。解压或压缩开始后，进度会显示在这里，可以随时停止。</p>
+        <div id="task-list" class="task-list"></div>
       </section>
     </section>
 
