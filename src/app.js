@@ -51,17 +51,20 @@ function showTab(name) {
 }
 for (const t of document.querySelectorAll('.tab')) t.onclick = () => showTab(t.dataset.tab);
 
-/* ---------- 状态 / 提示 ---------- */
+/* ---------- 状态 / 提示 ----------
+   顶栏不再有「运行中」标志；连接状态只在任务监测页（#conn-status）显示。 */
 function setStatus(ok, text) {
-  $('status-dot').className = 'dot ' + (ok ? 'online' : 'offline');
-  $('status-text').textContent = text;
+  const el = $('conn-status');
+  if (!el) return;
+  el.hidden = ok;                       // 正常运行时不占地方
+  el.textContent = ok ? '' : (text || '连接失败');
 }
-// 每 3 秒轻量探活，只更新圆点与文字。
+// 每 3 秒轻量探活，仅在连接异常时把状态写进任务监测页。
 async function checkStatus() {
   if (document.hidden) return;   // 页面处于后台时无需显示任何内容
   try {
     await api('/api/ping');
-    if ($('status-dot').classList.contains('offline')) setStatus(true, '运行中');
+    setStatus(true);
   } catch (e) {
     setStatus(false, '连接失败: ' + e.message);
   }
@@ -216,7 +219,7 @@ $('btn-vault-add').onclick = async () => {
 async function loadConfig() {
   try {
     cfg = await api('/api/config');
-    setStatus(true, '运行中');
+    setStatus(true);
     // 解压与压缩共用后端同一份代码页列表。
     const buildCodepages = (sel) => {
       sel.innerHTML = '';

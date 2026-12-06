@@ -107,20 +107,9 @@ body{
 }
 .tab.active .tab-ico{stroke-width:2}
 
-.top-actions{
-  display:flex;align-items:center;gap:7px;
-  color:var(--muted);font-size:12.5px;white-space:nowrap;
-  /* 状态文字比标签按钮的视觉重心略高一点，看起来才不会「掉」在顶栏中间。 */
-  position:relative;top:-4px;
-}
-.dot{
-  width:7px;height:7px;border-radius:50%;flex:none;
-  background:var(--danger);
-  box-shadow:0 0 0 3px color-mix(in srgb,var(--danger) 18%,transparent);
-}
-.dot.online{
-  background:var(--ok);
-  box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 18%,transparent);
+/* ---------- 任务监测页的连接状态（只在异常时显示） ---------- */
+.conn-status{
+  margin:2px 0 0;color:var(--danger);font-size:12.5px;
 }
 
 /* ---------- 卡片 ---------- */
@@ -479,7 +468,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   }
   .tab.active{background:transparent;box-shadow:none;color:var(--accent)}
   .tab-ico{width:21px;height:21px}
-  .top-actions{width:100%;justify-content:flex-end;top:0}
+  
   /* .tab 需建立定位上下文，否则角标会挂到 .tabs 上。 */
   .tab{position:relative}
   .badge{
