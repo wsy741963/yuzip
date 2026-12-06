@@ -5,7 +5,7 @@
 #   ./build.sh --clean     先清理 dist/ 里的旧产物
 #   ./build.sh --deps-only 只下载/解压第三方二进制依赖
 #
-# 依赖：bash、curl、tar、xz、带 Pillow 的 python3，以及 fnOS 的
+# 依赖：bash、curl、tar、xz、python3，以及 fnOS 的
 # `fnpack` 工具（获取方式见 README）。
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -27,7 +27,6 @@ log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ -n "$PY" ] || die "python3 not found; set YUZIP_PY"
-"$PY" -c 'import PIL' 2>/dev/null || die "Pillow missing for $PY (pip install pillow, or set YUZIP_PY)"
 [ -x "$FNPACK" ] || die "fnpack not found at $FNPACK (set FNPACK=/path/to/fnpack)"
 
 if [ "${1:-}" = "--clean" ]; then
@@ -111,6 +110,7 @@ fi
 # ICON*.PNG）。它在这里生成，不纳入 git 管理。
 make_stage() {
   local st=$ROOT/stage-$1 platform=$2 sevenz=$3 pyruntime=$4
+  local icondir=$ROOT/src/icons
   log "staging $st (platform=$platform)"
 
   rm -rf "$st"
@@ -146,7 +146,16 @@ make_stage() {
   sed "s/^platform *=.*/platform              = $platform/" src/manifest > "$st/manifest"
   chmod 644 "$st/manifest"
 
-  "$PY" src/gen_icon.py "$st" >/dev/null
+  # 图标不再由脚本生成：直接取 src/icons/ 下自备的静态图标（ICON.PNG=64px、
+  # ICON_256.PNG=256px 两个文件），拷到打包工具与运行时引用的 6 个固定位置
+  # （icon_64/icon_256 与 ICON 同尺寸，直接复制同源文件，不用准备 4 份）。
+  install -m 644 "$icondir/ICON.PNG"        "$st/ICON.PNG"
+  install -m 644 "$icondir/ICON_256.PNG"    "$st/ICON_256.PNG"
+  install -d "$st/app/ui/images" "$st/app/www/images"
+  install -m 644 "$icondir/ICON.PNG"        "$st/app/ui/images/icon_64.png"
+  install -m 644 "$icondir/ICON_256.PNG"    "$st/app/ui/images/icon_256.png"
+  install -m 644 "$icondir/ICON.PNG"        "$st/app/www/images/icon_64.png"
+  install -m 644 "$icondir/ICON_256.PNG"    "$st/app/www/images/icon_256.png"
   find "$st" -name '.DS_Store' -print0 | xargs -0 rm -f
 }
 

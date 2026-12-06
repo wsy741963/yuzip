@@ -4,22 +4,15 @@ const app = new TrimApp();
 const $ = (id) => document.getElementById(id);
 let cfg = null;
 let listing = null;
-let jobId = null;
-let pollTimer = null;
 let sources = [];
 let vault = [];
-// 刚刚打开当前压缩包所用的密码，解压时复用该密码，
-// 避免就同一个压缩包向用户重复询问。
+// 本次会话刚打开的压缩包密码，解压时复用。
 let sessionPassword = '';
-// 排队的密码输入框。多个操作可能同时要求输入密码
-// （例如一次列表请求加上一个已完成的任务）；若只用一个全局槽位，
-// 就会让其中一个悄悄覆盖另一个，从而执行错误的回调。
-// 每个条目还携带需要记住密码的路径，
-// 这样「记住密码」保存的才是真正需要密码的那个压缩包。
+let sessionPasswordEncoding = '';
+// 密码框排队：避免多个操作同时要密码时回调串台。
 let pendingQueue = [];
 let pending = null;
-// 每个任务按自身 ID 保存启动参数，密码重试时取回对应任务的参数，
-// 而不是共享「最后启动的任务」——后者在并行任务下会导致密码串台。
+// 按任务 ID 保存启动参数，避免并行任务密码串台。
 const jobParams = new Map();
 
 const BASE = (() => {
@@ -35,7 +28,6 @@ async function api(path, method = 'GET', payload = null) {
   try { data = await r.json(); } catch (e) { data = null; }
   if (!r.ok || (data && data.ok === false)) {
     const err = new Error((data && data.error) || ('HTTP ' + r.status));
-    // /api/list 返回 401 表示「需要密码」，并非硬性失败。
     err.needPassword = !!(data && data.needPassword);
     throw err;
   }
@@ -45,9 +37,15 @@ async function api(path, method = 'GET', payload = null) {
 /* ---------- 标签页 ---------- */
 let activeTab = '';
 function showTab(name) {
+  const changed = activeTab !== name;
   activeTab = name;
-  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.tab === name);
+  for (const t of document.querySelectorAll('.tab')) {
+    const on = t.dataset.tab === name;
+    t.classList.toggle('active', on);
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
+  }
   for (const p of document.querySelectorAll('.panel')) p.hidden = (p.id !== 'panel-' + name);
+  if (changed) window.scrollTo({ top: 0, behavior: 'smooth' });
   if (name === 'vault') loadVault();
   if (name === 'tasks') startMonitor();
 }
@@ -58,8 +56,7 @@ function setStatus(ok, text) {
   $('status-dot').className = 'dot ' + (ok ? 'online' : 'offline');
   $('status-text').textContent = text;
 }
-// 每 3 秒做一次轻量级服务检查。只更新圆点/文字，不碰
-// 配置/密码库界面，因此无论当前在哪个标签页都可安全运行。
+// 每 3 秒轻量探活，只更新圆点与文字。
 async function checkStatus() {
   if (document.hidden) return;   // 页面处于后台时无需显示任何内容
   try {
@@ -69,7 +66,6 @@ async function checkStatus() {
     setStatus(false, '连接失败: ' + e.message);
   }
 }
-// iframe 销毁时释放定时器，让已分离的视图停止轮询。
 window.addEventListener('pagehide', () => {
   clearInterval(checkStatusTimer);
   stopMonitor();
@@ -83,8 +79,7 @@ function toast(msg) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
 }
 
-// 将文本复制到剪贴板。应用运行在 iframe 中，异步
-// Clipboard API 常被禁用；此时回退到临时的 textarea + execCommand。
+// 复制到剪贴板：iframe 里 Clipboard API 常被禁用，回退到 textarea。
 function copyText(text) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     return navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
@@ -106,13 +101,15 @@ function legacyCopy(text) {
 }
 
 /* ---------- 密码输入框 ---------- */
+// 主动打开密码框；确认后只记录到会话，不写入密码库。
 function askPassword(desc, onOk, path) {
-  // 若已有输入框打开，就排队等待，而不是替换它。
+  // 已有输入框打开时排队等待，而不是替换它。
   if (pending) { pendingQueue.push({ desc, onOk, path }); return; }
   pending = onOk;
   pending._path = path || '';
   $('pwd-desc').textContent = desc || '该压缩包已加密，请输入解压密码。';
   $('pwd-input').value = '';
+  if ($('pwd-encoding')) $('pwd-encoding').value = '';
   const wrap = $('pwd-saved-wrap'), sel = $('pwd-saved');
   sel.innerHTML = '';
   if (vault.length) {
@@ -143,17 +140,14 @@ $('pwd-saved').onchange = () => {
   const v = $('pwd-saved').value;
   if (v) $('pwd-input').value = v;
 };
-$('pwd-ok').onclick = async () => {
+$('pwd-ok').onclick = () => {
   const pwd = $('pwd-input').value;
   if (!pwd) { toast('请输入密码'); return; }
-  const remember = $('pwd-remember').checked;
+  const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
   const fn = pending;
-  const savePath = (fn && fn._path) || $('open-path').value.trim();
   $('pwd-modal').hidden = true; pending = null;
-  if (remember) await savePassword(pwd, '', savePath);
-  if (fn) fn(pwd);
-  // fn 可能已同步打开一个新的输入框（例如密码被拒绝）；
-  // 不要用队列里的下一个把它覆盖掉。
+  if (fn) fn(pwd, encoding);
+  // fn 可能已同步打开新输入框（密码被拒），别用队列里的下一个覆盖它。
   const next = pendingQueue.shift();
   if (next && !pending) askPassword(next.desc, next.onOk, next.path);
 };
@@ -170,7 +164,7 @@ function renderVault() {
   const box = $('vault-list');
   box.innerHTML = '';
   if (!vault.length) {
-    box.innerHTML = '<p class="muted empty">还没有保存的密码。解压加密包时勾选「记住密码」即可自动保存。</p>';
+    box.innerHTML = '<p class="muted empty">还没有保存的密码。请在上方添加常用密码；加密包需要密码时也可在弹窗中直接选用。</p>';
     return;
   }
   for (const v of vault) {
@@ -184,8 +178,7 @@ function renderVault() {
     pw.textContent = '••••••';
     const path = document.createElement('span');
     path.className = 'vault-path muted';
-    // 只显示压缩包名称；完整路径放在提示信息里，这样长路径
-    // 仍然可读，不会把开头的 "/" 挤到末尾。
+    // 只显示包名，完整路径放进提示，长路径不会把开头的 / 挤到末尾。
     const full = v.path || '';
     path.textContent = full ? full.split('/').filter(Boolean).pop() : '';
     path.title = full;
@@ -221,8 +214,7 @@ async function loadConfig() {
   try {
     cfg = await api('/api/config');
     setStatus(true, '运行中');
-    // 解压和压缩的代码页菜单都来自同一份后端列表，
-    // 因此两个面板中的选项及其标签保持一致。
+    // 解压与压缩共用后端同一份代码页列表。
     const buildCodepages = (sel) => {
       sel.innerHTML = '';
       for (const c of cfg.codepages) {
@@ -231,6 +223,20 @@ async function loadConfig() {
     };
     buildCodepages($('codepage'));
     buildCodepages($('archive-codepage'));
+    // 密码编码复用同一份列表（含 GB18030），首项换成更贴合密码场景的标签。
+    const buildPwdEncodings = (sel) => {
+      if (!sel) return;
+      sel.innerHTML = '';
+      for (const c of cfg.codepages) {
+        const o = document.createElement('option');
+        o.value = c.value;
+        o.textContent = c.value === '' ? 'UTF-8（默认）' : c.label;
+        sel.appendChild(o);
+      }
+    };
+    buildPwdEncodings($('pwd-encoding'));
+    // 压缩页的「密码编码」：非 UTF-8 时走自研 AES 写入器按所选编码派生密钥。
+    buildPwdEncodings($('archive-pwd-encoding'));
     const fmt = $('archive-fmt'); fmt.innerHTML = '';
     for (const f of cfg.formats) {
       const o = document.createElement('option'); o.value = f; o.textContent = f; fmt.appendChild(o);
@@ -250,29 +256,73 @@ function initFromUrl() {
   }
 }
 
+// 主动设置密码：只记录到会话，供随后的打开/解压使用。
+$('btn-set-password').onclick = () => {
+  askPassword('可输入密码，或选择密码库中的密码；不需要密码的压缩包会忽略。',
+    (pwd, encoding) => {
+      sessionPassword = pwd;
+      sessionPasswordEncoding = encoding || '';
+      updatePasswordHint();
+      toast('密码已设置，打开或解压时将使用');
+    }, $('open-path').value.trim());
+};
+function updatePasswordHint() {
+  const hint = $('password-hint');
+  if (!hint) return;
+  hint.textContent = sessionPassword ? '已设置解压密码' : '未设置：加密包会在需要时提示';
+}
+
+/* ---------- 通用提示弹窗 ---------- */
+let alertOnClose = null;
+function showAlert(title, message, onClose) {
+  $('alert-title').textContent = title || '提示';
+  $('alert-message').textContent = message || '';
+  alertOnClose = onClose || null;
+  $('alert-modal').hidden = false;
+}
+$('alert-ok').onclick = () => {
+  $('alert-modal').hidden = true;
+  const cb = alertOnClose; alertOnClose = null;
+  if (cb) cb();
+};
+
+// 列表中确实有加密条目时才使用主动设置的密码。
+function listingHasEncryption() {
+  return !!(listing && (listing.entries || []).some(
+    e => String(e.Encrypted || '').trim().toUpperCase() === '+'));
+}
+// 文件名未加密时看不到 Encrypted 标志，保留主动设置的密码即可。
+
 /* ---------- 文件列表 ---------- */
 async function doList(password) {
   const path = $('open-path').value.trim();
   if (!path) { toast('请先填写压缩包路径'); return; }
-  // 在确实使用过密码之前，隐藏「记住密码」选项。
-  $('save-pwd-row').hidden = true;
-  $('save-pwd').checked = false;
+  // 用新密码重试；若结果不需要密码说明是误设。
+  const useSession = !password && !!sessionPassword;
   try {
     listing = await api('/api/list', 'POST', {
-      path, codepage: $('codepage').value, password: password || ''
+      path, codepage: $('codepage').value, password: password || sessionPassword || ''
     });
-    // 保留有效的密码（手动输入或来自密码库），
-    // 供随后的解压步骤使用。
-    sessionPassword = password || listing.usedPassword || '';
-    // 「记住密码」只在确实使用密码打开过压缩包后才出现——
-    // 在弹出过密码输入框之前完全隐藏它。
-    $('save-pwd-row').hidden = !sessionPassword;
-    if (!sessionPassword) $('save-pwd').checked = false;
+    if (useSession && !listingHasEncryption()) {
+      // 主动设置的密码对非加密包无意义，清除以免干扰后续解压。
+      sessionPassword = ''; sessionPasswordEncoding = '';
+      updatePasswordHint();
+    }
     renderListing();
     if (listing.autoUnlocked) toast('已用密码库中的密码打开');
   } catch (e) {
     if (e.needPassword) {
-      askPassword(e.message, (pwd) => doList(pwd), path);
+      askPassword(e.message, (pwd, encoding) => {
+        sessionPasswordEncoding = encoding || '';
+        doList(pwd);
+      }, path);
+      return;
+    }
+    // 非压缩包等不合法文件：弹窗明确提示，并中止后续操作。
+    if (e.message && e.message.indexOf('无法识别该文件为压缩包') >= 0) {
+      showAlert('无法打开', e.message + '。请选择压缩包文件。');
+      listing = null;
+      renderListing();
       return;
     }
     toast('打开失败: ' + e.message);
@@ -290,8 +340,7 @@ function humanSize(n) {
 
 let treeRoot = null;
 
-// 根据扁平的成员列表构建文件夹树。压缩包条目可能省略
-// 显式的文件夹行，因此中间文件夹需从路径各部分推断出来。
+// 根据扁平成员列表建树；省略的中间文件夹从路径各部分推断。
 function buildEntryTree(entries) {
   const root = { name: '', path: '', folder: true, entry: null, children: new Map(), _expanded: true };
   for (const e of entries) {
@@ -324,11 +373,16 @@ function allTreePaths() {
   for (const c of treeRoot.children.values()) treePaths(c, out);
   return out;
 }
-function treeCheckedState(node) {
-  if (!node.children.size) return listing.selected.includes(node.path) ? 'checked' : 'unchecked';
-  const paths = treePaths(node, []);
-  const n = paths.filter(p => listing.selected.includes(p)).length;
-  return n === 0 ? 'unchecked' : (n === paths.length ? 'checked' : 'partial');
+function treeCheckedState(node, selectedSet) {
+  const set = selectedSet || new Set(listing.selected);
+  if (!node.children.size) return set.has(node.path) ? 'checked' : 'unchecked';
+  let total = 0, hits = 0;
+  (function walk(n) {
+    total++;
+    if (set.has(n.path)) hits++;
+    for (const c of n.children.values()) walk(c);
+  })(node);
+  return hits === 0 ? 'unchecked' : (hits === total ? 'checked' : 'partial');
 }
 function displayName(node) {
   const e = node.entry;
@@ -350,12 +404,12 @@ function setNodeChecked(node, checked) {
   listing.selected = [...set];
   renderTree();
 }
-function renderTreeNode(node, container, depth) {
+function renderTreeNode(node, container, depth, selectedSet) {
   const row = document.createElement('div');
   row.className = 'file-row tree-row';
   row.style.paddingLeft = (6 + depth * 16) + 'px';
   const sel = document.createElement('input'); sel.type = 'checkbox';
-  const st = treeCheckedState(node);
+  const st = treeCheckedState(node, selectedSet);
   sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
   sel.onchange = () => setNodeChecked(node, sel.checked);
   row.appendChild(sel);
@@ -368,6 +422,8 @@ function renderTreeNode(node, container, depth) {
   const name = document.createElement('span');
   name.className = 'file-name' + (node.folder ? ' folder' : '') + (node.entry && node.entry.Garbled ? ' bad' : '');
   name.textContent = displayName(node);
+  // 超长名字折行，悬停时用原生提示显示完整路径。
+  name.title = node.path || displayName(node);
   name.onclick = () => { sel.checked = !sel.checked; sel.onchange(); };
   row.appendChild(name);
   const sz = document.createElement('span'); sz.className = 'file-size muted';
@@ -377,23 +433,41 @@ function renderTreeNode(node, container, depth) {
   if (node.children.size && node._expanded) {
     const kids = [...node.children.values()];
     kids.sort((a, b) => (b.folder - a.folder) || a.name.localeCompare(b.name));
-    for (const c of kids) renderTreeNode(c, container, depth + 1);
+    for (const c of kids) renderTreeNode(c, container, depth + 1, selectedSet);
   }
 }
 function renderTree() {
   const fl = $('filelist'); const top = fl.scrollTop;
   fl.innerHTML = '';
+  const selectedSet = new Set(listing && listing.selected || []);
   const kids = [...treeRoot.children.values()];
   kids.sort((a, b) => (b.folder - a.folder) || a.name.localeCompare(b.name));
-  for (const c of kids) renderTreeNode(c, fl, 0);
+  for (const c of kids) renderTreeNode(c, fl, 0, selectedSet);
   fl.scrollTop = top;
   $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
   updateSelCount();
 }
 
 function renderListing() {
+  if (!listing) {
+    $('list-card').hidden = true;
+    treeRoot = null;
+    $('filelist').innerHTML = '';
+    $('list-summary').textContent = '';
+    $('btn-extract').disabled = true;
+    $('sel-count').textContent = '未选择时解压全部内容';
+    return;
+  }
   listing.selected = listing.selected || [];
+  // 只在列表原本隐藏时滚动，重新渲染不打断当前滚动位置。
+  const justOpened = $('list-card').hidden;
   $('list-card').hidden = false;
+  if (justOpened) {
+    requestAnimationFrame(() => {
+      const card = $('list-card');
+      if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
   const fmt = listing.format ? (' · ' + listing.format.toUpperCase()) : (listing.zip ? ' · ZIP' : '');
   $('list-summary').textContent = `${listing.count} 项${fmt}`;
   treeRoot = buildEntryTree(listing.entries);
@@ -448,17 +522,14 @@ function renderSources() {
   syncArchiveButton();
 }
 
-// 只要有可压缩的内容就启用「开始压缩」：添加了来源标签，
-// 或在来源输入框中键入了路径（点击时添加）。
+// 有来源标签或已键入路径时启用「开始压缩」。
 function syncArchiveButton() {
   const ready = sources.length > 0 || !!($('src-path').value || '').trim();
   $('btn-archive').disabled = !ready;
 }
 
 function currentDir() {
-  // 新压缩包默认存放位置：第一个来源所在的文件夹，或
-  // （在添加来源之前选择目标时）后端报告的用户主目录，
-  // 若都没有则回退到第一个存储卷。
+  // 默认存放位置：第一个来源所在目录 → 用户主目录 → 第一个存储卷。
   const first = sources[0] || '';
   if (first && first.includes('/')) return first.substring(0, first.lastIndexOf('/'));
   return (cfg && cfg.home) || '/vol1/1000';
@@ -473,6 +544,8 @@ function defaultOut() {
 /* ---------- 任务 ---------- */
 const seenJobs = new Set();   // 已报告为完成的任务（用于提示/角标）
 let monitorTimer = null;      // 面板打开时轮询任务列表
+// 首次同步只对齐状态：此时后端还留着上次会话完成的任务，不能再弹一遍提示。
+let firstTaskSync = true;
 
 function describe(j) {
   const r = j.result || {};
@@ -480,12 +553,16 @@ function describe(j) {
   if (j.done && !j.ok) return '失败: ' + (j.error || '未知错误');
   if (r.dest) {
     const enc = r.filenameEncoding ? `，文件名按 ${r.filenameEncoding.toUpperCase()} 还原` : '';
-    return `已解压 ${r.files != null ? r.files + ' 个文件' : '内容'}到 ${r.dest}${enc}`;
+    const main = `已解压 ${r.files != null ? r.files + ' 个文件' : '内容'}到 ${r.dest}${enc}`;
+    // note 里是「全部跳过 / 只有空文件夹」这类补充说明，跟在主句后面。
+    return r.note ? `${main}；${r.note}` : main;
   }
   if (r.output) {
     const parts = [`已生成 ${r.output}`];
     if (r.volumes) parts.push(`共 ${r.volumes} 个分卷`);
-    return parts.join('，');
+    // 压缩包因同名被改名时会带上这个说明。
+    const main = parts.join('，');
+    return r.note ? `${main}；${r.note}` : main;
   }
   return '完成';
 }
@@ -549,14 +626,11 @@ function taskRow(j, expanded) {
     if (expanded) { const pre = row.querySelector('.task-console'); if (pre) pre.scrollTop = pre.scrollHeight; }
   };
   actions.appendChild(logToggle);
-  // 复制该任务的完整输出，便于反馈问题。点击时按需从服务端取全量日志，
-  // 因此控制台折叠或轮询只回传末尾片段时也能拿到完整内容。
+  // 点复制时按需从服务端取完整日志（列表轮询只回传末尾片段）。
   const copy = document.createElement('button');
   copy.className = 'ghost'; copy.type = 'button';
   copy.textContent = '复制输出';
   copy.onclick = async () => {
-    // 列表里的 j.log 只有末尾 60 行；点复制时从服务端取完整日志，
-    // 与按钮“复制完整输出”的语义一致。
     let lines = j.log || [];
     try {
       const r = await api('/api/job/log?id=' + encodeURIComponent(j.id));
@@ -578,8 +652,7 @@ function taskRow(j, expanded) {
     actions.appendChild(stop);
   }
 
-  // 每个任务独立的控制台：各任务保留自己的实时日志，因此多个任务
-  // 可同时运行，你可展开任意一个想查看的任务。
+  // 每个任务一个独立控制台。
   const console_ = document.createElement('pre');
   console_.className = 'task-console';
   console_.textContent = (j.log && j.log.length) ? j.log.join('\n') : (j.error || '暂无输出');
@@ -597,18 +670,16 @@ async function refreshTasks() {
     badge.hidden = running === 0;
     badge.textContent = running;
     $('tasks-empty').hidden = jobs.length > 0;
-    // 显示排队状态 + 并行上限。
     const qi = $('queue-info');
     if (qi) qi.textContent = r.max ? `· 并行上限 ${r.max}${r.queued ? ' · 排队 ' + r.queued : ''}` : '';
     const pl = $('parallel-limit');
     if (pl && r.max && Number(pl.value) !== r.max) pl.value = r.max;
     const list = $('task-list');
-    // 列表每秒重建一次。重新创建 <pre> 会把 scrollTop 重置为 0，
-    // 使正在阅读长日志的用户被拽回顶部，
-    // 从而无法向下滚动。记住每个控制台的展开状态与滚动位置，
-    // 随后在下方恢复。同时记录用户是否在跟随日志末尾：
-    // 运行中的任务继续自动滚动，
-    // 而回看历史的用户则保持原来的精确位置。
+    // 后端只保留 JOB_MAX 个任务，同步清理前端参数。
+    const liveIds = new Set(jobs.map(j => j.id));
+    for (const key of jobParams.keys()) if (!liveIds.has(key)) jobParams.delete(key);
+
+    // 列表每秒重建，记住各控制台的展开状态与滚动位置。
     const logState = {};
     for (const row of list.querySelectorAll('.task-row.expanded')) {
       const pre = row.querySelector('.task-console');
@@ -625,24 +696,28 @@ async function refreshTasks() {
       list.appendChild(row);
       if (s) {
         const pre = row.querySelector('.task-console');
-        // 必须在插入后设置，这样布局（scrollHeight）才可用。
+        // 插入后才能取到 scrollHeight。
         pre.scrollTop = s.follow ? pre.scrollHeight : s.top;
       }
     }
 
-    // 对自上次检查以来已完成的任务，只通知一次。
     for (const j of jobs) {
       if (j.done && !seenJobs.has(j.id)) {
         seenJobs.add(j.id);
+        // 打开应用时把历史任务静默登记为已提示，避免每次重开都重放「任务完成」。
+        if (firstTaskSync) continue;
         if (j.needPassword && !j.ok) {
-          // 按任务自己的 ID 取回启动参数，避免并行任务之间密码串台——
-          // 全局「最后启动的任务」参数会被其它等待密码的任务误用。
+          // 按任务自己的 ID 取回参数，避免并行任务密码串台。
           const params = jobParams.get(j.id) || {};
           const payload = params.payload;
           const taskPath = (payload && (payload.path || (payload.sources || [])[0])) || '';
-          askPassword(j.error, (pwd) => {
+          askPassword(j.error, (pwd, encoding) => {
+            sessionPassword = pwd;
+            sessionPasswordEncoding = encoding || '';
             if (params.endpoint && payload) {
-              startJob(params.endpoint, Object.assign({}, payload, { password: pwd }), params.title);
+              startJob(params.endpoint, Object.assign({}, payload, {
+                password: pwd, passwordEncoding: encoding || ''
+              }), params.title);
             }
           }, taskPath);
         } else {
@@ -650,7 +725,10 @@ async function refreshTasks() {
         }
       }
     }
+    firstTaskSync = false;   // 之后完成的任务才需要提示
+    return jobs;
   } catch (e) { /* 监控并非关键功能 */ }
+  return [];
 }
 
 function anyActiveJobs(jobs) {
@@ -659,15 +737,12 @@ function anyActiveJobs(jobs) {
 function stopMonitor() {
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
 }
-// 在任务面板打开或仍有任务运行时轮询（这样在其他标签页也能
-// 收到完成提示）。当一切空闲且用户已离开任务面板后停止——
-// 不保留永不停止的 1 秒定时器。
+// 有任务运行时轮询，全空闲且已离开则停止。
 async function monitorTick() {
   if (document.hidden) return;              // 标签页在后台：跳过本次轮询
   try {
-    const r = await api('/api/jobs');
-    await refreshTasks();
-    if (activeTab !== 'tasks' && !anyActiveJobs(r.jobs)) stopMonitor();
+    const jobs = await refreshTasks();
+    if (activeTab !== 'tasks' && !anyActiveJobs(jobs)) stopMonitor();
   } catch (e) { /* 非关键错误 */ }
 }
 function startMonitor() {
@@ -685,8 +760,13 @@ async function startJob(endpoint, payload, title) {
     return r.id;
   } catch (e) {
     if (e.needPassword) {
-      askPassword(e.message, (pwd) => startJob(endpoint, Object.assign({}, payload, { password: pwd }), title),
-        payload.path || (payload.sources || [])[0] || '');
+      askPassword(e.message, (pwd, encoding) => {
+        sessionPassword = pwd;
+        sessionPasswordEncoding = encoding || '';
+        startJob(endpoint, Object.assign({}, payload, {
+          password: pwd, passwordEncoding: encoding || ''
+        }), title);
+      }, payload.path || (payload.sources || [])[0] || '');
       return null;
     }
     toast('启动失败: ' + e.message);
@@ -699,22 +779,44 @@ function runJob(endpoint, payload, title) {
 }
 
 /* ---------- 事件绑定 ---------- */
-$('btn-list').onclick = () => { sessionPassword = ''; doList(); };
+// 覆盖与自动重命名互斥：同一个同名文件不可能既被覆盖又被改名。
+$('overwrite').addEventListener('change', (e) => {
+  if (e.target.checked) $('auto-rename').checked = false;
+});
+$('auto-rename').addEventListener('change', (e) => {
+  if (e.target.checked) $('overwrite').checked = false;
+});
+// 压缩页同理：输出文件已存在时，要么覆盖、要么改名，两者只能选一个。
+$('ar-overwrite').addEventListener('change', (e) => {
+  if (e.target.checked) $('ar-auto-rename').checked = false;
+});
+$('ar-auto-rename').addEventListener('change', (e) => {
+  if (e.target.checked) $('ar-overwrite').checked = false;
+});
+
+$('btn-list').onclick = () => doList();
 $('codepage').onchange = () => { if ($('open-path').value.trim()) doList(sessionPassword); };
 
 $('btn-extract').onclick = async () => {
   const path = $('open-path').value.trim();
   if (!path) { toast('请先打开一个压缩包'); return; }
+  // 解压前先探测格式，非压缩包直接提示并中止。
+  try {
+    await api('/api/probe', 'POST', { path });
+  } catch (e) {
+    showAlert('无法解压', e.message + '。已中止操作。');
+    return;
+  }
+  // 主动设置的密码随列表一起提交，后端确认需要时才用。
   const members = (listing && listing.selected && listing.selected.length) ? listing.selected : null;
   const payload = {
     path, dest: $('extract-dest').value.trim() || null,
     codepage: $('codepage').value, overwrite: $('overwrite').checked,
+    autoRename: $('auto-rename').checked,
     threads: Number($('ex-threads').value), members,
-    password: sessionPassword || ''
+    password: sessionPassword || '',
+    passwordEncoding: sessionPasswordEncoding || ''
   };
-  if ($('save-pwd').checked && sessionPassword) {
-    await savePassword(sessionPassword, path.split('/').pop(), path);
-  }
   runJob('/api/extract', payload, '解压 ' + path.split('/').pop());
 };
 
@@ -734,7 +836,6 @@ $('archive-fmt').onchange = syncArchiveButton;
 $('btn-archive').onclick = async () => {
   const pwd = $('archive-password').value || null;
   const out = $('archive-out').value.trim();
-  // 已键入但未显式添加的来源也算在内。
   const typed = $('src-path').value.split(',').map(s => s.trim()).filter(Boolean);
   const allSources = [...new Set([...sources, ...typed])];
   if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
@@ -743,8 +844,11 @@ $('btn-archive').onclick = async () => {
     sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
     level: Number($('level').value), threads: Number($('ar-threads').value),
     volume: $('volume').value, password: pwd,
+    passwordEncoding: $('archive-pwd-encoding') ? $('archive-pwd-encoding').value : '',
     utf8: $('archive-codepage').value === 'utf-8',
-    archiveCodepage: $('archive-codepage').value
+    archiveCodepage: $('archive-codepage').value,
+    overwrite: $('ar-overwrite').checked,
+    autoRename: $('ar-auto-rename').checked
   }, '压缩 ' + allSources.length + ' 项');
 };
 $('btn-clear-tasks').onclick = async () => {
@@ -759,7 +863,7 @@ $('parallel-limit').onchange = async () => {
     refreshTasks();
   } catch (e) { toast('设置失败: ' + e.message); }
 };
-function renderTaskList() { jobId = null; refreshTasks(); }
+function renderTaskList() { refreshTasks(); }
 
 /* ---------- fnOS 文件选择器 ---------- */
 async function pickInto(target, directory, append) {
@@ -830,8 +934,7 @@ $('browse-ok').onclick = () => {
   if (browseTarget === $('src-path')) renderSources();
   $('browse-modal').hidden = true; browseTarget = null;
 };
-// 文件夹选择器：有原生 fnOS 选择器时优先使用，但始终显示
-// 应用内浏览器按钮，让手机用户也有可用的路径选择方式。
+// 有原生选择器时优先使用，但始终显示应用内浏览器按钮，手机上也能选。
 for (const [btnId, target, isDir] of [
   ['btn-pick', $('open-path'), false],
   ['btn-pick-src', $('src-path'), true],
@@ -847,6 +950,27 @@ for (const [btnId, target, isDir] of [
   } else {
     btn.onclick = () => openBrowser(target, target.value);
   }
+}
+
+/* ---------- 键盘与遮罩关闭 ---------- */
+// Esc 关闭最上层弹窗，密码框沿用 closePrompt（会接着处理排队请求）。
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!$('browse-modal').hidden) { $('browse-cancel').click(); return; }
+  if (!$('alert-modal').hidden) { $('alert-ok').click(); return; }
+  if (!$('pwd-modal').hidden) { closePrompt(); }
+});
+// 路径框回车直接打开。
+$('open-path').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); doList(); }
+});
+// 点遮罩关闭；密码框不参与，取消要连带处理排队请求。
+for (const id of ['alert-modal', 'browse-modal']) {
+  $(id).addEventListener('mousedown', (e) => {
+    if (e.target !== $(id)) return;
+    if (id === 'alert-modal') $('alert-ok').click();
+    else $('browse-cancel').click();
+  });
 }
 
 loadConfig();

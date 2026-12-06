@@ -4,7 +4,7 @@
 > 擅长处理「因编码而解不开」的乱码包和被伪装成视频的 ZIP，能按文件头识别真实格式，
 > 无后缀裸文件也能解开。支持 x86 与 arm 架构，包内自带运行时，安装无需额外依赖。
 
-![YuZip 图标](docs/icon.png)
+![YuZip 图标](src/icons/ICON_256.PNG)
 
 ## 特性
 
@@ -13,6 +13,8 @@
 | **原生文件关联** | `app/ui/config` 注册两个入口：桌面可见的 `com.yu.yuzip.Application`，以及 `noDisplay` 的 `com.yu.yuzip.Open`（`fileTypes` 覆盖 47 种扩展名）专做右键关联。文件管理器右键 →「打开方式」→「雨压缩」，fnOS 自动追加 `?path=/vol1/...`，页面直接列出包内内容 |
 | **全格式解压** | 7z、ZIP/GZ/BZ2/XZ/ZST、RAR/RAR5、TAR 全家、ISO、CAB、ARJ、LZH、RPM、DEB、CPIO、WIM、MSI、CHM、NSIS、SquashFS、DMG 等 7-Zip 支持的全部格式 |
 | **分卷** | 读取 `.001/.002`、`.z01`、`.part1.rar`；创建时可选 10 MB – 4 GB 分卷，结束时报告分卷数量 |
+| **覆盖 / 自动重命名** | 解压与压缩共用一套冲突策略：目标已存在时默认不动原文件——可勾「覆盖已有文件」替换，或勾「自动重命名」另存「名字_1」（两者互斥）。压缩覆盖时先写到临时名、成功后再整体替换，中途取消或失败原包完好 |
+| **压缩密码编码** | 压缩 ZIP 加密时可选择密码编码（UTF-8 / GBK / BIG5 等），与老工具压出的包互操作；加密 ZIP 一律采用自研 WinZip AES-256 写入器（按所选编码派生密钥），7-Zip 与常见解压工具都能打开（暂不支持分卷） |
 | **非 UTF-8 编码** | 自动探测并还原 7z / RAR / ZIP / TAR 中的非 UTF-8 文件名（GBK / BIG5 / SHIFT-JIS / CP949 / CP437 / CP850 等），按原始字节匹配成员，勾选解压不静默失败，并把磁盘乱码名改成可读中文；压缩时也可从下拉菜单选择输出编码，两端选项完全一致 |
 | **伪装包** | 能解开「前面拼了一段视频数据、后面才是真 ZIP」的压缩包（大前缀 7-Zip 直接打开会报「不是压缩包」）：自动扫描定位真正的 ZIP 起点再解压，任务结束清理临时文件 |
 | **真实格式检测** | 读取文件头特征字节识别 7z / ZIP / RAR / TAR / tar.gz 等，不依赖扩展名。**没有后缀的裸文件、后缀写错的文件也能正确列出与解压**，列表页显示识别出的真实格式 |
@@ -22,20 +24,18 @@
 | **四页分离** | 顶部「解压 / 压缩 / 任务 / 密码库」四个标签页；任务页可同时监测多个任务的实时进度与输出，随时停止 |
 | **树状预览** | 包内文件按树状目录展示，可展开/折叠，勾选文件夹自动包含其下所有文件，半选状态直观；每项显示大小 |
 | **密码库** | 常用解压密码可保存、查看、删除；打开或解压加密包时自动套用。按网关用户（`X-Trim-Userid`）隔离，落盘 `TRIM_PKGVAR/passwords.json`，权限 `0600` |
-| **按需要密码** | 只有 7-Zip 真的报密码错误时才弹框，未加密的包全程不出现密码输入 |
+| **按需要密码** | 只有真的报密码错误时才弹框，未加密的包全程不出现密码输入 |
 | **卸载可选** | 卸载时可选择「保留配置和数据」（重装后继续用）或「删除所有配置和数据」 |
 | **安全** | 只接受 `/volN/...`，realpath 双侧校验，成员路径逐段过滤，按网关用户 uid 走 `trim.file.checkUserACL`，且失败一律拒绝 |
 
-各版本的详细改动见 [CHANGELOG.md](CHANGELOG.md)；`manifest` 的 `change_log` 只保留应用中心展示用的精简版。
+各版本的详细改动见 [CHANGELOG.md](CHANGELOG.md)；`manifest` 的 `change_log`（应用中心的更新信息）只写最近一个版本的更新内容，历史版本不再罗列。
 
 ## 安装
-
-从 [Releases](../../releases) 下载对应架构的包：
 
 - `com.yu.yuzip-<版本>-x86.fpk` — Intel / AMD NAS
 - `com.yu.yuzip-<版本>-arm.fpk` — ARM64 NAS
 
-在 fnOS 应用中心选择「安装本地包」安装。包内自带静态 7-Zip（`7zzs`）和裁剪后的 Python 运行时，
+在 fnOS 应用中心安装。
 不依赖系统 Python，也无需在应用中心确认额外依赖。两个架构的二进制不能混用，请务必下载与设备匹配的架构包。
 
 > 发布包已用飞牛开发者证书签名（`build.sh` 检测到证书会自动签名）。若本机未导入证书，
@@ -43,7 +43,7 @@
 
 ## 构建
 
-需要：`bash`、`curl`、`tar`+`xz`、带 Pillow 的 `python3`，以及飞牛的 [`fnpack`](https://developer.fnnas.com/docs/cli/fnpack) 打包工具。
+需要：`bash`、`curl`、`tar`+`xz`、`python3`（用于裁剪内置 Python 运行时），以及飞牛的 [`fnpack`](https://developer.fnnas.com/docs/cli/fnpack) 打包工具。
 
 ```bash
 git clone https://github.com/wsy741963/yuzip && cd yuzip
@@ -58,7 +58,7 @@ export YUZIP_PY=/path/to/python3     # 需要能 import PIL
 
 `build.sh` 会：下载并解压两个架构的 7-Zip 静态二进制、fnOS Web SDK 与 Python 运行时（由
 `tools/trim_python.py` 裁剪）→ 按 `src/` 生成 `stage-<arch>/`（`manifest` 的 `platform` 按架构替换，
-内置对应架构的 Python 到 `app/runtime/`）→ 用 `src/gen_icon.py` 生成各处动态图标 → 调 `fnpack build`
+内置对应架构的 Python 到 `app/runtime/`）→ 把 `src/icons/` 下自备图标拷到 6 个引用位置 → 调 `fnpack build`
 （有证书则签名，否则 `--nosign`）。`stage-*`、`dist/`、`workdir/deps/` 都是生成物，不进版本库。
 
 ### 签名
@@ -75,13 +75,13 @@ fnpack cert status                  # 确认 Key/Cert 都在
 
 ## 测试
 
-`tests-regress.py` 有 91 项功能回归（各格式压缩/解压、分卷、密码、GBK 与非 UTF-8 文件名还原、
+`tests-regress.py` 有 130 项功能回归（各格式压缩/解压、分卷、密码、GBK 与非 UTF-8 文件名还原、
 伪装 ZIP、真实格式检测、文件夹排序与大小、按成员解压、路径穿越与越界拒绝、密码库与按需弹框、
-SFX ZIP、分卷清理）。它不依赖 fnOS，任何平台的 7-Zip CLI 都能跑：
+SFX ZIP、分卷清理、覆盖与自动重命名）。它不依赖 fnOS，任何平台的 7-Zip CLI 都能跑：
 
 ```bash
 YUZIP_7Z=/path/to/7zz python3 tests-regress.py
-# 可用 YUZIP_TMP 换测试目录；期望输出：91 pass, 0 fail
+# 可用 YUZIP_TMP 换测试目录；期望输出：130 pass, 0 fail
 ```
 
 ## 项目结构
@@ -92,13 +92,12 @@ src/                 唯一源码（改动只改这里）
   app.js index.html style.css   前端界面
   cmd-main           生命周期脚本模板（start/stop/status）
   manifest ui-config.json privilege.json resource.json
-  gen_icon.py        用 Pillow 生成各处动态图标（动画 WebP）
+  icons/             自备静态图标（ICON.PNG 64px、ICON_256.PNG 256px），替换后重新构建即生效；运行时引用的 icon_64/icon_256 由构建脚本从这两份复制
 template/cmd/        fnpack 项目骨架的各生命周期脚本（含卸载保留/删除数据）
 template/wizard/     卸载向导（选择保留/删除配置与数据）
 tools/trim_python.py 裁剪内置 Python 运行时
 build.sh             下载依赖 → 裁剪 Python → 生成 stage → 打包
 tests-regress.py     功能回归
-docs/                README 用图
 ```
 
 生成的 `stage-<arch>/` 就是 fnpack 认识的项目目录：
@@ -122,8 +121,8 @@ wizard/uninstall      卸载数据处理选择
   7-Zip 只读格式（无开源编码器）；界面标注「仅解压」，选错会明确报错，不会静默降级。
   ZST / tar.zst 例外：7-Zip 本身不支持创建，但会调用系统 `zstd` 命令完成压缩（设备上没有该命令时明确提示）。
 - **压缩端编码仅 ZIP 实际生效**：7z / RAR 等由 7-Zip 自身逻辑处理（Linux 版 `7zz` 不支持 `-mcp`）；
-  下拉选非 UTF-8 编码时会自动改用自写的 ZIP 头写入器，该写入器不支持加密与分卷，超过 4 GB /
-  65535 项或文件名含 GBK 无法表示的字符时会明确报错。默认 UTF-8 走 7-Zip，支持加密与分卷。
+  ZIP 选非 UTF-8 密码编码时走自研 WinZip AES-256 写入器，不支持分卷，超过 4 GB / 65535 项
+  或密码含所选编码无法表示的字符时会明确报错；非加密 ZIP 的文件名编码不受此限。
 - 加密 RAR5、极老 ARJ 依赖 7-Zip 自身兼容性；分卷包需要所有分卷在同一目录。
 - 取消任务会删除写了一半的压缩包（含已生成分卷），**已解压出的文件不回滚**。
 
