@@ -105,14 +105,27 @@ function legacyCopy(text) {
 
 /* ---------- 密码输入框 ---------- */
 // 主动打开密码框；确认后只记录到会话，不写入密码库。
-async function askPassword(desc, onOk, path) {
+async function askPassword(desc, onOk, path, mode) {
   // 已有输入框打开时排队等待，而不是替换它。
-  if (pending) { pendingQueue.push({ desc, onOk, path }); return; }
+  if (pending) { pendingQueue.push({ desc, onOk, path, mode }); return; }
   pending = onOk;
   pending._path = path || '';
-  $('pwd-desc').textContent = desc || '该压缩包已加密，请输入解压密码。';
-  $('pwd-input').value = '';
-  if ($('pwd-encoding')) $('pwd-encoding').value = '';
+  pending._mode = mode || 'extract';
+  const archiveMode = pending._mode === 'archive';
+  $('pwd-title').textContent = archiveMode ? '设置压缩密码' : '密码设置';
+  $('pwd-input').placeholder = archiveMode ? '压缩密码' : '解压密码';
+  $('pwd-desc').textContent = desc || (archiveMode ? '设置压缩密码；留空则不加密。' : '该压缩包已加密，请输入解压密码。');
+  $('pwd-ok').textContent = archiveMode ? '应用' : '确定';
+  // 压缩场景回填已配置的密码与编码，重开弹窗时能直接看到当前设置；解压场景每次留空。
+  $('pwd-input').value = archiveMode ? (archivePwd || '') : '';
+  if ($('pwd-encoding')) $('pwd-encoding').value = archiveMode ? (archivePwdEnc || '') : '';
+  // 「同时存入密码库」在解压与压缩弹窗里都显示：只要勾选，点确定就按当前时间存一条，
+  // 密码取本次弹窗里输入（或从密码库选择）的那一个，不再区分场景。
+  const saveWrap = $('pwd-save-wrap');
+  if (saveWrap) {
+    saveWrap.hidden = false;
+    $('pwd-save').checked = false;
+  }
   // 密码库平时只在「密码库」页打开时才加载；从文件管理器右键「用雨压缩打开」直接进解压页，
   // 这里必须现拉一次，否则弹出的密码框看不到「从密码库选择」。
   await loadVault();
@@ -138,7 +151,7 @@ async function askPassword(desc, onOk, path) {
 function closePrompt() {
   $('pwd-modal').hidden = true; pending = null;
   const next = pendingQueue.shift();
-  if (next) askPassword(next.desc, next.onOk, next.path);
+  if (next) askPassword(next.desc, next.onOk, next.path, next.mode);
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => { if (e.key === 'Enter') $('pwd-ok').click(); };
@@ -148,14 +161,23 @@ $('pwd-saved').onchange = () => {
 };
 $('pwd-ok').onclick = () => {
   const pwd = $('pwd-input').value;
-  if (!pwd) { toast('请输入密码'); return; }
+  // 压缩场景允许留空（表示不加密）；解压场景必须输入密码。
+  if (!pwd && !(pending && pending._mode === 'archive')) { toast('请输入密码'); return; }
   const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
+  const saveToVault = $('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked;
   const fn = pending;
   $('pwd-modal').hidden = true; pending = null;
-  if (fn) fn(pwd, encoding);
+  if (fn) fn(pwd, encoding, saveToVault);
+  // 勾选「同时存入密码库」时在这里统一落库：备注用当前时间戳，
+  // 密码就是本次弹窗里输入或选择的那一个，点完确定立刻能在密码库里看到。
+  if (saveToVault && pwd) {
+    savePassword(pwd, vaultTimeLabel(), '').then((ok) => {
+      if (ok) toast('已存入密码库: ' + pwd);
+    });
+  }
   // fn 可能已同步打开新输入框（密码被拒），别用队列里的下一个覆盖它。
   const next = pendingQueue.shift();
-  if (next && !pending) askPassword(next.desc, next.onOk, next.path);
+  if (next && !pending) askPassword(next.desc, next.onOk, next.path, next.mode);
 };
 
 /* ---------- 密码库 ---------- */
@@ -191,28 +213,62 @@ function renderVault() {
     const eye = document.createElement('button');
     eye.className = 'ghost icon'; eye.textContent = '👁'; eye.title = '显示/隐藏';
     eye.onclick = () => { pw.textContent = pw.textContent === '••••••' ? v.password : '••••••'; };
+    const edit = document.createElement('button');
+    edit.className = 'ghost icon'; edit.textContent = '✎'; edit.title = '修改';
+    edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
     del.className = 'ghost icon'; del.textContent = '✕'; del.title = '删除';
     del.onclick = async () => {
       try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await loadVault(); toast('已删除'); }
       catch (e) { toast('删除失败: ' + e.message); }
     };
-    row.append(name, pw, path, eye, del);
+    row.append(name, pw, path, eye, edit, del);
     box.appendChild(row);
   }
+}
+// 用当前时间生成密码库备注，像 2026-12-06 21:15:32，方便按保存时间分辨多条密码。
+function vaultTimeLabel() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
 async function savePassword(password, label, path) {
   try {
     await api('/api/vault', 'POST', { action: 'save', password, label, path });
     await loadVault();
-  } catch (e) { /* 非致命错误：操作本身已成功 */ }
+    return true;
+  } catch (e) { return false; }
 }
+// 修改密码库条目：弹出编辑框，保存成功后刷新列表。
+let editingVaultId = null;
+function openVaultEdit(v) {
+  editingVaultId = v.id;
+  $('vault-edit-pass').value = v.password || '';
+  $('vault-edit-label').value = v.label || '';
+  $('vault-edit-modal').hidden = false;
+  $('vault-edit-pass').focus();
+}
+function closeVaultEdit() { $('vault-edit-modal').hidden = true; editingVaultId = null; }
+$('vault-edit-cancel').onclick = closeVaultEdit;
+$('vault-edit-save').onclick = async () => {
+  const password = $('vault-edit-pass').value;
+  if (!password) { toast('请输入密码'); return; }
+  try {
+    await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
+      password, label: $('vault-edit-label').value.trim() });
+    closeVaultEdit();
+    await loadVault();
+    toast('已修改');
+  } catch (e) { toast('修改失败: ' + e.message); }
+};
+$('vault-edit-pass').onkeydown = (e) => { if (e.key === 'Enter') $('vault-edit-save').click(); };
+
 $('btn-vault-add').onclick = async () => {
   const pw = $('vault-pass').value;
   if (!pw) { toast('请输入密码'); return; }
-  await savePassword(pw, $('vault-label').value.trim(), '');
+  if (await savePassword(pw, $('vault-label').value.trim(), '')) toast('已保存到密码库');
   $('vault-pass').value = ''; $('vault-label').value = '';
-  toast('已保存到密码库');
 };
 
 /* ---------- 配置 ---------- */
@@ -220,8 +276,9 @@ async function loadConfig() {
   try {
     cfg = await api('/api/config');
     setStatus(true);
-    // 解压与压缩共用后端同一份代码页列表。
+    // 文件名编码与密码编码共用后端同一份代码页列表，选项与显示文字完全一致。
     const buildCodepages = (sel) => {
+      if (!sel) return;
       sel.innerHTML = '';
       for (const c of cfg.codepages) {
         const o = document.createElement('option'); o.value = c.value; o.textContent = c.label; sel.appendChild(o);
@@ -229,20 +286,7 @@ async function loadConfig() {
     };
     buildCodepages($('codepage'));
     buildCodepages($('archive-codepage'));
-    // 密码编码复用同一份列表（含 GB18030），首项换成更贴合密码场景的标签。
-    const buildPwdEncodings = (sel) => {
-      if (!sel) return;
-      sel.innerHTML = '';
-      for (const c of cfg.codepages) {
-        const o = document.createElement('option');
-        o.value = c.value;
-        o.textContent = c.value === '' ? 'UTF-8（默认）' : c.label;
-        sel.appendChild(o);
-      }
-    };
-    buildPwdEncodings($('pwd-encoding'));
-    // 压缩页的「密码编码」：非 UTF-8 时走自研 AES 写入器按所选编码派生密钥。
-    buildPwdEncodings($('archive-pwd-encoding'));
+    buildCodepages($('pwd-encoding'));
     const fmt = $('archive-fmt'); fmt.innerHTML = '';
     for (const f of cfg.formats) {
       const o = document.createElement('option'); o.value = f; o.textContent = f; fmt.appendChild(o);
@@ -262,7 +306,7 @@ function initFromUrl() {
   }
 }
 
-// 主动设置密码：只记录到会话，供随后的打开/解压使用。
+// 主动设置密码：记录到会话供随后的打开/解压使用，勾选时同时存入密码库。
 $('btn-set-password').onclick = () => {
   askPassword('可输入密码，或选择密码库中的密码；不需要密码的压缩包会忽略。',
     (pwd, encoding) => {
@@ -839,19 +883,76 @@ $('src-path').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); addSourcesFromInput(); }
 });
 $('src-path').addEventListener('input', syncArchiveButton);
-$('archive-fmt').onchange = syncArchiveButton;
+$('archive-fmt').onchange = () => { syncArchiveFormatOptions(); syncArchiveButton(); };
+let archivePwd = '';
+let archivePwdEnc = '';
+// 格式能力（与后端一致）：非 zip 只能用 UTF-8 文件名编码，tar/gz/bz2/xz 不能分卷，
+// 只有 zip 的 AES 写入器支持自定义密码编码；按当前格式把不适用的选项置灰。
+const ZIP_LIKE = ['zip','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
+const VOLUME_OK_FORMATS = ['7z','zip','tar.gz','tgz','tar.bz2','tbz2','tar.xz','txz','tar.zst','tzst','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
+function formatCapabilities(fmt) {
+  return {
+    volume: VOLUME_OK_FORMATS.includes(fmt),
+    codepage: ZIP_LIKE.includes(fmt),
+    passwordEncoding: fmt === 'zip'
+  };
+}
+function syncArchiveFormatOptions() {
+  const fmt = $('archive-fmt') ? $('archive-fmt').value : '7z';
+  const caps = formatCapabilities(fmt);
+  const volume = $('volume'), cp = $('archive-codepage'), pwdBtn = $('btn-archive-pwd');
+  const volumeWrap = $('volume-wrap'), cpWrap = $('archive-codepage-wrap');
+  const pwdHint = $('archive-pwd-hint');
+  volume.disabled = !caps.volume;
+  volumeWrap.classList.toggle('is-muted', !caps.volume);
+  volume.title = caps.volume ? '' : '该格式不支持分卷，请改用 7z 或 zip';
+  cp.disabled = !caps.codepage;
+  cpWrap.classList.toggle('is-muted', !caps.codepage);
+  cp.title = caps.codepage ? '' : '非 UTF-8 文件名编码仅支持 ZIP';
+  if (!caps.codepage) cp.value = 'utf-8';
+  pwdBtn.disabled = !caps.passwordEncoding;
+  pwdBtn.classList.toggle('is-muted', !caps.passwordEncoding);
+  if (pwdHint) pwdHint.classList.toggle('is-muted', !caps.passwordEncoding);
+  pwdBtn.title = caps.passwordEncoding ? '设置压缩密码或选择密码库中的密码' : '密码编码仅支持 ZIP；如需设置密码请改用 ZIP 格式';
+  const tip = $('file-fmt-tip');
+  if (tip) {
+    tip.textContent = caps.volume ? '' : (fmt === 'tar' ? 'tar 格式本身无法分卷' : '该格式不支持分卷');
+    tip.hidden = caps.volume;
+  }
+  const wrap = $('src-chips');
+  if (wrap) for (const chip of wrap.querySelectorAll('.chip')) {
+    chip.classList.toggle('cant-volume', !caps.volume);
+    chip.title = caps.volume ? (chip.dataset.path || '') : '该格式不支持分卷';
+  }
+  // 已经选好的密码编码在非 zip 格式下会被忽略，直接清空，避免暗地里改了密钥。
+  if (!caps.passwordEncoding && archivePwdEnc) {
+    archivePwdEnc = '';
+    toast('已清除仅适用于 ZIP 的密码编码设置');
+  }
+}
+function syncArchivePwdButton() {
+  const btn = $('btn-archive-pwd');
+  btn.textContent = archivePwd ? '已设置（点此修改）' : '设置密码…';
+  btn.classList.toggle('is-set', !!archivePwd);
+}
+$('btn-archive-pwd').onclick = () => {
+  // 压缩密码也走解压那一套弹窗：密码库选择、编码、存入密码库都在同一处。
+  askPassword('设置压缩密码；留空则不加密。', (pwd, encoding) => {
+    archivePwd = pwd || '';
+    archivePwdEnc = encoding || '';
+    syncArchivePwdButton();
+  }, $('archive-out').value.trim() || defaultOut(), 'archive');
+};
 $('btn-archive').onclick = async () => {
-  const pwd = $('archive-password').value || null;
   const out = $('archive-out').value.trim();
   const typed = $('src-path').value.split(',').map(s => s.trim()).filter(Boolean);
   const allSources = [...new Set([...sources, ...typed])];
   if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
-  if (pwd && $('save-archive-pwd').checked) await savePassword(pwd, '压缩包密码', out || defaultOut());
   runJob('/api/archive', {
     sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
     level: Number($('level').value), threads: Number($('ar-threads').value),
-    volume: $('volume').value, password: pwd,
-    passwordEncoding: $('archive-pwd-encoding') ? $('archive-pwd-encoding').value : '',
+    volume: $('volume').value, password: archivePwd || null,
+    passwordEncoding: archivePwdEnc,
     utf8: $('archive-codepage').value === 'utf-8',
     archiveCodepage: $('archive-codepage').value,
     overwrite: $('ar-overwrite').checked,
@@ -873,22 +974,19 @@ $('parallel-limit').onchange = async () => {
 function renderTaskList() { refreshTasks(); }
 
 /* ---------- fnOS 文件选择器 ---------- */
-async function pickInto(target, directory, append) {
+async function pickInto(target, directory, append, multiple) {
   let picked;
   try {
-    picked = await app.pickFile({ multiple: false, directory: !!directory });
+    // 压缩源一次挑多个路径；其余场景仍是单选。
+    picked = await app.pickFile({ multiple: !!multiple, directory: !!directory });
   } catch (e) {
     // 选择器本身没打开（而非用户取消）：调用方会退回内置路径浏览器。
     toast('打开选择器失败，请手动输入路径');
     return null;
   }
   if (picked && picked.length) {
-    if (append) {
-      const vals = target.value.split(',').map(s => s.trim()).filter(Boolean);
-      target.value = [...new Set([...vals, picked[0]])].join(', ');
-    } else {
-      target.value = picked[0];
-    }
+    const vals = append ? target.value.split(',').map(s => s.trim()).filter(Boolean) : [];
+    target.value = [...new Set([...vals, ...picked])].join(', ');
   }
   // 用户手动关闭选择器：返回 undefined，不再补弹另一个选择框。
   return picked && picked[0];
@@ -899,9 +997,54 @@ async function pickInto(target, directory, append) {
    当前路径。上面在可用时会优先使用原生 fnOS 选择器。 */
 let browseTarget = null;
 let browsePath = '';
-async function openBrowser(target, startPath) {
+let browseMulti = false;
+let browseSelection = new Set();
+function refreshBrowseRows() {
+  // 只更新每行方框的勾选状态，避免重新拉取目录导致滚动位置丢失。
+  for (const b of document.querySelectorAll('#browse-list .browse-item')) {
+    const path = b.dataset.browsePath;
+    if (!path) continue;
+    const on = browseSelection.has(path);
+    if (on === b.classList.contains('selected')) continue;
+    b.classList.toggle('selected', on);
+    const mark = b.querySelector('.browse-check');
+    if (mark) mark.textContent = on ? '☑' : '☐';
+    else if (b.classList.contains('browse-file')) {
+      b.textContent = (on ? '☑ ' : '☐ ') + b.dataset.browseName;
+    }
+  }
+}
+function renderBrowseRoots() {
+  const box = $('browse-quick');
+  const list = $('browse-quick-list');
+  if (!box || !list) return;
+  const roots = (cfg && cfg.browseRoots) || [];
+  list.innerHTML = '';
+  if (!roots.length) { box.hidden = true; return; }
+  box.hidden = false;
+  for (const root of roots) {
+    const b = document.createElement('button');
+    b.className = 'browse-root'; b.type = 'button';
+    b.textContent = root.label || root.path;
+    b.title = root.path;
+    // 点快捷位置直接进入该目录；不改变已勾选的文件。
+    b.onclick = () => renderBrowser(root.path);
+    list.appendChild(b);
+  }
+}
+async function openBrowser(target, startPath, multi) {
   browseTarget = target;
-  browsePath = (startPath || target.value.trim().split('/').slice(0, -1).join('/') || (cfg && cfg.home) || '');
+  browseMulti = !!multi;
+  browseSelection = new Set(
+    browseMulti ? target.value.split(',').map(s => s.trim()).filter(Boolean) : []
+  );
+  $('browse-hint').hidden = !browseMulti;
+  $('browse-current-folder').hidden = !browseMulti;
+  $('browse-ok').textContent = browseMulti ? '确定' : '选择此路径';
+  // 起点取第一段路径的父目录；多段路径不要整串按 / 切开，否则只剩最后一段。
+  const first = target.value.split(',')[0].trim();
+  browsePath = (startPath || first.split('/').slice(0, -1).join('/') || (cfg && cfg.home) || '');
+  renderBrowseRoots();
   $('browse-modal').hidden = false;
   await renderBrowser(browsePath);
 }
@@ -911,6 +1054,8 @@ async function renderBrowser(path) {
     const r = await api('/api/browse', 'POST', { path: path || '' });
     browsePath = r.path;
     $('browse-path').value = r.path;
+    $('btn-browse-current-folder').textContent =
+      '选择当前文件夹：' + (r.path.split('/').pop() || r.path);
     $('browse-crumb').textContent = r.path;
     const list = $('browse-list'); list.innerHTML = '';
     if (r.path !== '/') {
@@ -922,13 +1067,48 @@ async function renderBrowser(path) {
     }
     if (!r.entries.length) {
       const empty = document.createElement('p'); empty.className = 'muted empty';
-      empty.textContent = '此目录下没有可访问的子文件夹'; list.appendChild(empty);
+      empty.textContent = '此目录下没有可访问的文件或文件夹'; list.appendChild(empty);
     }
     for (const e of r.entries) {
       const b = document.createElement('button');
       b.className = 'browse-item'; b.type = 'button';
-      b.textContent = '📁 ' + e.name;
-      b.onclick = () => renderBrowser(e.path);
+      b.dataset.browsePath = e.path;
+      b.dataset.browseName = e.name;
+      if (e.dir) {
+        // 多选时文件夹既能进入继续挑文件，也能把自己整包选上。
+        const chosen = browseMulti && browseSelection.has(e.path);
+        b.classList.add('browse-folder');
+        if (chosen) b.classList.add('selected');
+        b.innerHTML = '';
+        if (browseMulti) {
+          // 左侧方框专门负责勾选，点名称才进入；手机上也能直接点方框。
+          const mark = document.createElement('span');
+          mark.className = 'browse-check';
+          mark.textContent = chosen ? '☑' : '☐';
+          mark.onclick = (ev) => {
+            ev.stopPropagation();
+            if (browseSelection.has(e.path)) browseSelection.delete(e.path);
+            else browseSelection.add(e.path);
+            // 勾选后不立刻写回地址框，等点「确定」再统一提交。
+            refreshBrowseRows();
+          };
+          b.appendChild(mark);
+          b.appendChild(document.createTextNode(' 📁 ' + e.name));
+        } else {
+          b.textContent = '📁 ' + e.name;
+        }
+        b.onclick = () => renderBrowser(e.path);
+      } else {
+        const chosen = browseSelection.has(e.path);
+        b.classList.add('browse-file');
+        if (chosen) b.classList.add('selected');
+        b.textContent = (chosen ? '☑ ' : '☐ ') + e.name;
+        b.onclick = () => {
+          if (browseSelection.has(e.path)) browseSelection.delete(e.path);
+          else browseSelection.add(e.path);
+          refreshBrowseRows();
+        };
+      }
       list.appendChild(b);
     }
   } catch (err) {
@@ -937,29 +1117,46 @@ async function renderBrowser(path) {
     $('browse-list').appendChild(p);
   }
 }
-$('browse-cancel').onclick = () => { $('browse-modal').hidden = true; browseTarget = null; };
-$('browse-ok').onclick = () => {
-  const value = $('browse-path').value.trim() || browsePath;
-  if (browseTarget) browseTarget.value = value;
-  if (browseTarget === $('src-path')) renderSources();
-  $('browse-modal').hidden = true; browseTarget = null;
+$('btn-browse-current-folder').onclick = () => {
+  // 多选压缩源时，一键把当前目录整体加入/移出选择。
+  if (!browseTarget || !browseMulti || !browsePath) return;
+  if (browseSelection.has(browsePath)) browseSelection.delete(browsePath);
+  else browseSelection.add(browsePath);
+  refreshBrowseRows();
 };
-// 有原生选择器时优先使用，但始终显示应用内浏览器按钮，手机上也能选。
-for (const [btnId, target, isDir] of [
-  ['btn-pick', $('open-path'), false],
-  ['btn-pick-src', $('src-path'), true],
-  ['btn-pick-dest', $('extract-dest'), true],
-  ['btn-pick-out', $('archive-out'), true],
+$('browse-cancel').onclick = () => { $('browse-modal').hidden = true; browseTarget = null; browseSelection.clear(); };
+$('browse-ok').onclick = () => {
+  const typed = $('browse-path').value.trim();
+  if (browseMulti) {
+    // 输入框默认显示当前目录，只有用户改动过才把手输路径一并带上。
+    if (typed && typed !== browsePath) {
+      for (const p of typed.split(',').map(s => s.trim()).filter(Boolean)) {
+        browseSelection.add(p);
+      }
+    }
+    if (browseTarget) browseTarget.value = [...browseSelection].join(', ');
+  } else if (browseTarget) {
+    browseTarget.value = typed || browsePath;
+  }
+  if (browseTarget === $('src-path')) renderSources();
+  $('browse-modal').hidden = true; browseTarget = null; browseSelection.clear();
+};
+// 有原生选择器时优先使用；仅在选择器打不开时回退内置浏览器，手机上也能选。
+for (const [btnId, target, isDir, multi] of [
+  ['btn-pick', $('open-path'), false, false],
+  ['btn-pick-src', $('src-path'), false, true],
+  ['btn-pick-dest', $('extract-dest'), true, false],
+  ['btn-pick-out', $('archive-out'), true, false],
 ]) {
   const btn = $(btnId);
   if (!btn) continue;
   if (typeof app.pickFile === 'function' && btnId !== 'btn-pick-out') {
-    btn.onclick = () => pickInto(target, isDir, btnId === 'btn-pick-src').then(p => {
+    btn.onclick = () => pickInto(target, isDir, false, multi).then(p => {
       // 只有原生选择器没打开时才退回内置浏览器；用户手动关闭就不再弹框。
-      if (p === null) openBrowser(target, target.value);
+      if (p === null) openBrowser(target, target.value, multi);
     });
   } else {
-    btn.onclick = () => openBrowser(target, target.value);
+    btn.onclick = () => openBrowser(target, target.value, multi);
   }
 }
 
@@ -969,17 +1166,19 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (!$('browse-modal').hidden) { $('browse-cancel').click(); return; }
   if (!$('alert-modal').hidden) { $('alert-ok').click(); return; }
-  if (!$('pwd-modal').hidden) { closePrompt(); }
+  if (!$('pwd-modal').hidden) { closePrompt(); return; }
+  if (!$('vault-edit-modal').hidden) { closeVaultEdit(); }
 });
 // 路径框回车直接打开。
 $('open-path').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); doList(); }
 });
 // 点遮罩关闭；密码框不参与，取消要连带处理排队请求。
-for (const id of ['alert-modal', 'browse-modal']) {
+for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal']) {
   $(id).addEventListener('mousedown', (e) => {
     if (e.target !== $(id)) return;
     if (id === 'alert-modal') $('alert-ok').click();
+    else if (id === 'vault-edit-modal') closeVaultEdit();
     else $('browse-cancel').click();
   });
 }

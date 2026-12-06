@@ -3,7 +3,7 @@
 在本机运行（无需 fnOS），针对真实的 7-Zip 二进制：
     YUZIP_7Z=/path/to/7zz YUZIP_TMP=/tmp/YuZip-test python3 tests-regress.py
 Linux 版 `7zz` 在安装包内的 app/bin/7zzs；macOS 上用官方 7z 发行包
-（7z*-mac.tar.xz）。预期结果："130 pass, 0 fail"。
+（7z*-mac.tar.xz）。预期结果：安装了 zstd 时 140 pass, 0 fail；未安装时 138 pass, 0 fail（自动跳过两项）。
 """
 import os, re, sys, json, shutil, subprocess, traceback, collections
 
@@ -69,8 +69,12 @@ check("multi source", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a
 
 # --- 错误处理 ---
 expect_error("rar rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.rar', "fmt": "rar"}), "没有开源压缩器")
-check("tar.zst", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/a.tar.zst', "fmt": "tar.zst"}))
-check("zst single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.zst', "fmt": "zst"}))
+# zstd 依赖系统安装 zstd 命令；没装的环境把这两项跳过，避免误报回归失败。
+if shutil.which("zstd"):
+    check("tar.zst", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/a.tar.zst', "fmt": "tar.zst"}))
+    check("zst single", lambda: server.do_archive(job(), {"sources": [ROOT+'/src/a.txt'], "output": ROOT+'/a.txt.zst', "fmt": "zst"}))
+else:
+    print("SKIP tar.zst / zst single：系统未安装 zstd")
 expect_error("rar rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.rar', "fmt": "rar"}), "没有开源压缩器")
 expect_error("gbk+7z rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.7z', "fmt": "7z", "archiveCodepage": "gbk"}), "仅支持 ZIP")
 expect_error("gbk+volume rejected", lambda: server.do_archive(job(), {"sources": [ROOT+'/src'], "output": ROOT+'/x.zip', "fmt": "zip", "archiveCodepage": "gbk", "volume": "50k"}), "不支持分卷")
@@ -257,9 +261,25 @@ def _extract_nopw_still_prompts():
     raise AssertionError("expected PasswordRequired")
 check("empty vault still prompts", _extract_nopw_still_prompts)
 
+def _vault_update():
+    items = server.vault_list(1000)
+    target = [it for it in items if it.get("password") == "s3cret"][0]
+    old_id = target["id"]
+    assert server.vault_update(1000, old_id, "newpass", "改过的备注"), "update failed"
+    items = server.vault_list(1000)
+    updated = [it for it in items if it.get("id") == old_id][0]
+    assert updated["password"] == "newpass" and updated["label"] == "改过的备注", updated
+    assert len(items) == 1, "update should not duplicate entry"
+    assert server.vault_unlock(1000, ROOT + "/p.7z") in ("", "newpass"), "old password should not be used"
+    assert server.vault_update(1000, "not-exist", "x", "y") is False, "unknown id must fail"
+    assert server.vault_update(1000, old_id, "", "y") is False, "empty password must fail"
+    return "changed password + label, no duplicate"
+check("vault update by id", _vault_update)
+
 def _vault_forget():
     items = server.vault_list(1000)
-    server.vault_forget(1000, items[0]["id"])
+    updated = [it for it in items if it.get("label") == "改过的备注"][0]
+    server.vault_forget(1000, updated["id"])
     assert _vault_count() == 0, _vault_count()
     return "deleted"
 check("vault delete", _vault_forget)
@@ -869,6 +889,65 @@ check('archive+extract GBK password roundtrip', _test_archive_pwd_encoding_round
 
 
 # --- 三项性能优化的回归测试 -------------------------------------------------
+def _test_zip_prefix_cache():
+    """ZIP 前缀探测按 (大小, mtime) 缓存，文件变化后重新探测。"""
+    p = ROOT + '/a.zip'
+    server._ZIP_PREFIX_CACHE.clear()
+    real = server._zip_prefix_offset_uncached
+    calls = []
+    def counting(path):
+        calls.append(path)
+        return real(path)
+    server._zip_prefix_offset_uncached = counting
+    try:
+        assert server.zip_prefix_offset(p) == 0
+        assert server.zip_prefix_offset(p) == 0
+        assert len(calls) == 1, '重复调用应命中缓存，实际 %d 次' % len(calls)
+        st = os.stat(p)
+        os.utime(p, (st.st_atime, st.st_mtime + 10))
+        assert server.zip_prefix_offset(p) == 0
+        assert len(calls) == 2, '文件变化后应重新探测，实际 %d 次' % len(calls)
+    finally:
+        server._zip_prefix_offset_uncached = real
+        server._ZIP_PREFIX_CACHE.clear()
+    return 'ZIP 前缀探测缓存命中与失效正常'
+check('zip prefix cache', _test_zip_prefix_cache)
+
+def _test_parallel_cache():
+    """并行数缓存到内存：重复读不碰磁盘，set_parallel 写盘后同步更新缓存。"""
+    real_cache, real_file = server._PARALLEL_CACHE, server.PARALLEL_FILE
+    tmp = ROOT + '/parallel-cache.json'
+    try:
+        server.PARALLEL_FILE = tmp
+        server._PARALLEL_CACHE = None
+        open(tmp, 'w').write(json.dumps({'max': 5}))
+        assert server.get_parallel() == 5
+        os.unlink(tmp)                       # 缓存命中后即使文件消失也不再读盘
+        assert server.get_parallel() == 5
+        assert server.set_parallel(7) == 7   # 写盘并更新缓存
+        assert json.load(open(tmp))['max'] == 7
+        assert server.get_parallel() == 7
+    finally:
+        server._PARALLEL_CACHE, server.PARALLEL_FILE = real_cache, real_file
+    return '并行数内存缓存与写盘同步正常'
+check('parallel config cache', _test_parallel_cache)
+
+def _test_acl_fast_path():
+    """自有存储且真实可访问时直接放行，不调用网关 ACL；越权路径仍走网关。"""
+    real_acl, real_own = server.check_acl, server._own_storage
+    calls = []
+    try:
+        server._own_storage = lambda path, uid: True
+        server.check_acl = lambda path, uid, mode='read': calls.append(path) or False
+        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is False
+        assert calls == [], '自有存储不应调用网关，实际 %d 次' % len(calls)
+        server._own_storage = lambda path, uid: False
+        assert server.acl_denied(ROOT + '/src/a.txt', '1000') is True
+        assert len(calls) == 1, '非自有存储应调用网关，实际 %d 次' % len(calls)
+    finally:
+        server.check_acl, server._own_storage = real_acl, real_own
+    return 'ACL 自有存储快路径正常'
+check('acl fast path', _test_acl_fast_path)
 def _test_format_cache():
     """detect_format 按 (大小, mtime) 缓存嗅探结果，文件变化后自动失效。"""
     p = ROOT + '/a.zip'
@@ -965,6 +1044,85 @@ def _test_acl_denied_fallbacks():
         server.check_acl, server._own_storage = real_acl, real_own
     return 'ACL 误判兜底：自有目录放行、越权与不存在路径拦下'
 check('acl denied fallback', _test_acl_denied_fallbacks)
+
+# --- 路径浏览器混合多选 -------------------------------------------------------
+def _test_browse_entries():
+    """路径浏览器要同时列出文件和文件夹，才能混选压缩源。"""
+    real_acl = server.check_acl
+    try:
+        server.check_acl = lambda path, uid, mode='read': True
+        got = server.browse_dirs(ROOT + '/src', '1000')['entries']
+    finally:
+        server.check_acl = real_acl
+    by_name = {e['name']: e for e in got}
+    assert by_name['sub']['dir'] is True and os.path.isdir(by_name['sub']['path'])
+    assert by_name['a.txt']['dir'] is False and os.path.isfile(by_name['a.txt']['path'])
+    return '同时列出文件与文件夹（%d 项）' % len(got)
+check('browse mixed entries', _test_browse_entries)
+
+# --- 文件浏览器快捷根目录 ---------------------------------------------------
+def _test_authorized_roots():
+    """快捷位置只列出可访问的存储根，且卷根与用户目录不重复。"""
+    real_acl = server.check_acl
+    real_own = server._own_storage
+    try:
+        server.check_acl = lambda path, uid, mode='read': True
+        server._own_storage = lambda path, uid: True
+        os.makedirs(ROOT + '/fakeroot/1000', exist_ok=True)
+        real_isdir = server.os.path.isdir
+        server.os.path.isdir = lambda p: p.startswith('/vol') or real_isdir(p)
+        roots = server.authorized_roots('1000')
+        server.os.path.isdir = real_isdir
+        paths = [r['path'] for r in roots]
+        assert '/vol1' in paths and '/vol1/1000' in paths
+        assert len(paths) == len(set(paths)), '重复的根目录应去重'
+        assert all(r['label'] for r in roots), '快捷位置需要可读标签'
+        # ACL 明确拒绝的根不能出现在快捷列表里。
+        server.check_acl = lambda path, uid, mode='read': False
+        server._own_storage = lambda path, uid: False
+        assert server.authorized_roots('1000') == []
+        return '列出卷根与用户目录，并按 ACL 复核（%d 项）' % len(paths)
+    finally:
+        server.check_acl, server._own_storage = real_acl, real_own
+check('authorized roots', _test_authorized_roots)
+
+# --- 伪装成 EXE 的自解压 RAR -------------------------------------------------
+def _test_disguised_rar():
+    """伪装成 .exe 的自解压 RAR 要按文件头识别，并剥掉前缀交给 7-Zip。"""
+    path = ROOT + '/disguised.exe'
+    with open(path, 'wb') as f:
+        f.write(b'MZ' + bytes(65534))
+        f.write(b'Rar!\x1a\x07\x01\x00' + bytes(64))
+    assert server.rar_prefix_offset(path) == 65536, '应定位到 EXE 启动段之后的 RAR 标志'
+    assert server.detect_format(path) == 'rar5', '应按文件头识别为 rar5'
+    job = {}
+    stripped, forced = server.sfx_archive_path(path, job)
+    assert forced == 'rar5' and stripped != path, '应切出干净的 RAR 副本并指定类型'
+    assert job.get('tempfiles') and os.path.exists(stripped)
+    with open(stripped, 'rb') as f:
+        assert f.read(8) == b'Rar!\x1a\x07\x01\x00'
+    for tmp in job['tempfiles']:
+        os.unlink(tmp)
+    # 普通 RAR 文件开头就是标志，偏移应为 0。
+    plain = ROOT + '/plain.rar'
+    with open(plain, 'wb') as f:
+        f.write(b'Rar!\x1a\x07\x01\x00' + bytes(32))
+    assert server.rar_prefix_offset(plain) == 0
+    return '识别带 EXE 前缀的 RAR5（偏移 %d）' % 65536
+check('disguised self-extracting RAR', _test_disguised_rar)
+
+# --- 压缩格式能力（前端选项置灰） -------------------------------------------
+def _test_archive_format_capabilities():
+    """按格式给出分卷、文件名编码、密码编码能力，和界面置灰规则一致。"""
+    caps = server.archive_format_capabilities
+    assert caps('7z') == {'volume': True, 'codepage': False, 'passwordEncoding': False}
+    assert caps('zip') == {'volume': True, 'codepage': True, 'passwordEncoding': True}
+    assert caps('tar.gz') == {'volume': True, 'codepage': False, 'passwordEncoding': False}
+    assert caps('tar') == {'volume': False, 'codepage': False, 'passwordEncoding': False}
+    assert caps('gz') == {'volume': False, 'codepage': False, 'passwordEncoding': False}
+    assert caps('docx') == {'volume': True, 'codepage': True, 'passwordEncoding': False}
+    return '按格式给出分卷/编码能力'
+check('archive format capabilities', _test_archive_format_capabilities)
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 for n, e in fail: print(" -", n, e)

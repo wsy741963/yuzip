@@ -72,11 +72,18 @@ PARALLEL_FILE = os.environ.get("YUZIP_PARALLEL_FILE", os.path.join(
     os.environ.get("TRIM_PKGVAR") or APPDEST,
     "parallel.json"))
 PARALLEL_LOCK = threading.Lock()
+# 并行数在内存里缓存一份：/api/jobs 每秒轮询都要读它，不必每次访问磁盘。
+# 只在启动后首次读取时落盘取值，set_parallel 写盘成功后同步更新缓存。
+_PARALLEL_CACHE = None
 _JOB_QUEUE = collections.deque()   # 等待中的任务（任务号、函数、参数）
 _RUNNING = 0
 _ENGINE_VERSION = None   # 首次调用 /api/config 时缓存；7z 版本运行时不会变化
 _FORMAT_CACHE = {}       # 路径 -> (大小, mtime_ns, 格式)：避免列表/解压反复嗅探同一文件
 _FORMAT_CACHE_MAX = 256  # 缓存上限，防止长期运行后无限增长
+# ZIP 前缀探测要读文件尾部 64 KiB；同一个大文件在列表/解压流程里会被问好几次，
+# 按 (大小, mtime_ns) 缓存结果，避免 SMB 上反复读同一段尾部。
+_ZIP_PREFIX_CACHE = {}
+_ZIP_PREFIX_CACHE_MAX = 256
 
 
 def engine_version():
@@ -93,12 +100,16 @@ def engine_version():
 
 
 def get_parallel():
+    global _PARALLEL_CACHE
+    if _PARALLEL_CACHE is not None:
+        return _PARALLEL_CACHE
     try:
         with open(PARALLEL_FILE, "r", encoding="utf-8") as fh:
             n = int(json.load(fh).get("max"))
-        return max(PARALLEL_MIN, min(PARALLEL_MAX, n))
+        _PARALLEL_CACHE = max(PARALLEL_MIN, min(PARALLEL_MAX, n))
     except Exception:
-        return DEFAULT_PARALLEL
+        _PARALLEL_CACHE = DEFAULT_PARALLEL
+    return _PARALLEL_CACHE
 
 
 def set_parallel(n):
@@ -113,6 +124,8 @@ def set_parallel(n):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump({"max": n}, fh)
     os.replace(tmp, PARALLEL_FILE)
+    global _PARALLEL_CACHE
+    _PARALLEL_CACHE = n
     return n
 
 # ----------> 辅助函数 <---------
@@ -222,8 +235,40 @@ def stat_sources(paths, uid):
     return out
 
 
+def authorized_roots(uid):
+    """列出当前用户可访问的存储根目录，供文件浏览器顶部快捷跳转。
+
+    不做全盘扫描，只枚举每个卷的根目录与当前用户的主目录：这些地方
+    几乎覆盖了用户授过权的常用起点，列举时仍按 ACL 与真实访问能力复核。
+    """
+    roots = []
+    seen = set()
+    uid_text = str(uid)
+
+    def add(path, label):
+        if path in seen or not os.path.isdir(path):
+            return
+        try:
+            if acl_denied(path, uid, "read"):
+                return
+        except Exception:
+            return
+        seen.add(path)
+        roots.append({"path": path, "label": label})
+
+    for number in range(1, 10):
+        root = "/vol%d" % number
+        if not os.path.isdir(root):
+            continue
+        add(root, "卷 %d" % number)
+        home = os.path.join(root, uid_text)
+        if os.path.isdir(home):
+            add(home, "卷 %d · 用户目录" % number)
+    return roots
+
+
 def browse_dirs(path, uid):
-    """列出 /volN/... 下的子目录供路径选择器使用；允许卷根与用户主目录根本身。"""
+    """列出 /volN/... 下的文件或文件夹供路径选择器使用；允许卷根与用户主目录根本身。"""
     if not path:
         for vol in range(1, 10):
             guess = "/vol%d/%d" % (vol, int(uid)) if str(uid).isdigit() else "/vol%d/1000" % vol
@@ -250,13 +295,13 @@ def browse_dirs(path, uid):
             continue
         child = os.path.join(real, name)
         try:
-            if not os.path.isdir(child):
-                continue
+            is_dir = os.path.isdir(child)
+            is_file = os.path.isfile(child)
         except OSError:
             continue
-        if acl_denied(child, uid, "read"):
+        if not (is_dir or is_file) or acl_denied(child, uid, "read"):
             continue
-        entries.append({"name": name, "path": child})
+        entries.append({"name": name, "path": child, "dir": is_dir})
     return {"path": real, "entries": entries}
 
 
@@ -515,11 +560,22 @@ def acl_denied(path, uid, mode="read"):
     """网关 ACL 判定为拒绝时，判断是否应当真正拦下这次操作。
 
     trim.file.checkUserACL 在「路径不存在」或「应用无权读取路径状态」时统一回 false，
-    因此 false 并不等于「用户没有权限」。两种已知的误判要排除：
-    1. 写入目标目录还没创建（解压默认会在压缩包旁新建同名文件夹），改查已存在的上级目录；
-    2. 用户授权目录后仍回 false，但该路径其实是用户自己的存储目录，且进程确实能读写。
-    只有既不在上述情形、又无法真实访问时才拦下，避免把正常操作误报成「无权限」。
+    因此 false 并不等于「用户没有权限」。先看路径是不是用户自己的存储目录且进程确实可访问，
+    是的话直接放行，连网关都不用问；其余情况再走网关 + 上级目录复核。
     """
+    # 快速放行：网关调用要新建 AF_UNIX 连接并同步等待返回，自有存储且真实可访问时
+    # 没必要付这笔开销；列表选择器一次会检查几十个子目录，这里省得很明显。
+    fast_target = nearest_existing(path) if mode == "write" else path
+    if _own_storage(fast_target, uid):
+        try:
+            if mode == "write":
+                fast_ok = os.path.isdir(fast_target) and os.access(fast_target, os.W_OK | os.X_OK)
+            else:
+                fast_ok = os.access(fast_target, os.R_OK)
+        except OSError:
+            fast_ok = False
+        if fast_ok:
+            return False
     if check_acl(path, uid, mode) is not False:
         return False
     if mode == "write":
@@ -642,6 +698,29 @@ def vault_remember(uid, password, label="", path=""):
         data[key] = items[-VAULT_MAX:]
         _vault_save(data)
     return True
+
+
+def vault_update(uid, entry_id, password, label):
+    """按条目 id 修改密码或备注；密码不能为空。"""
+    password = (password or "").strip()
+    if not password:
+        return False
+    with VAULT_LOCK:
+        data = _vault_load()
+        key = _vault_key(uid)
+        items = data.get(key) or []
+        found = False
+        for it in items:
+            if isinstance(it, dict) and it.get("id") == entry_id:
+                it["password"] = password
+                if label is not None:
+                    it["label"] = (label or "未命名").strip()
+                found = True
+                break
+        if found:
+            data[key] = items
+            _vault_save(data)
+        return found
 
 
 def vault_forget(uid, entry_id):
@@ -1074,8 +1153,13 @@ def _detect_format_uncached(path):
         return "zip"
     if head.startswith(b"7z\xbc\xaf\x27\x1c"):
         return "7z"
-    if head.startswith(b"Rar!\x1a\x07\x01\x00"):
-        return "rar5"
+    # RAR 自解压包前面带 EXE 启动段时，标志不在文件头，要扫一小段才能识别。
+    rar_offset = rar_prefix_offset(path)
+    if rar_offset >= 0:
+        with open(path, "rb") as f:
+            f.seek(rar_offset)
+            sig = f.read(8)
+        return "rar5" if sig.startswith(b"Rar!\x1a\x07\x01") else "rar"
     if head.startswith(b"Rar!\x1a\x07\x00"):
         return "rar"
     if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
@@ -1321,7 +1405,26 @@ def job_queue_info():
 # ----------> 操作 <---------
 
 def zip_prefix_offset(path):
-    """返回 ZIP 在文件中的起始偏移：普通 ZIP 为 0，带前缀为正，不是 ZIP 为 -1。"""
+    """返回 ZIP 在文件中的起始偏移；按 (大小, mtime) 缓存，避免同一文件反复读尾部。"""
+    try:
+        st = os.stat(path)
+        key = (st.st_size, st.st_mtime_ns)
+        hit = _ZIP_PREFIX_CACHE.get(path)
+        if hit and hit[0] == key:
+            return hit[1]
+    except OSError:
+        key = None
+    offset = _zip_prefix_offset_uncached(path)
+    if key is not None:
+        if len(_ZIP_PREFIX_CACHE) >= _ZIP_PREFIX_CACHE_MAX:
+            for old in list(_ZIP_PREFIX_CACHE)[:_ZIP_PREFIX_CACHE_MAX // 2]:
+                _ZIP_PREFIX_CACHE.pop(old, None)
+        _ZIP_PREFIX_CACHE[path] = (key, offset)
+    return offset
+
+
+def _zip_prefix_offset_uncached(path):
+    """真正执行 ZIP 前缀探测（无缓存版本）。"""
     try:
         with open(path, "rb") as f:
             f.seek(0, 2)
@@ -1420,12 +1523,9 @@ def _looks_like_split_failure(path, out):
     ))
 
 
-def sfx_zip_path(path, job):
-    """把带前缀归档中的 ZIP 部分切到临时文件（登记在任务上，结束即删）。"""
-    prefix = zip_prefix_offset(path)
-    if prefix <= 0:
-        return path
-    fd, tmp = tempfile.mkstemp(prefix="YuZip-sfx-", suffix=".zip")
+def _strip_archive_prefix(path, job, prefix, suffix, label):
+    """把自解压包前面的启动程序剥掉，留下真正的归档供 7-Zip 读取。"""
+    fd, tmp = tempfile.mkstemp(prefix="YuZip-sfx-", suffix=suffix)
     os.close(fd)
     try:
         size = os.path.getsize(path)
@@ -1441,7 +1541,7 @@ def sfx_zip_path(path, job):
                 dst.write(chunk)
                 remaining -= len(chunk)
         job.setdefault("tempfiles", []).append(tmp)
-        log("prefixed ZIP: stripped %d bytes into %s" % (prefix, tmp))
+        log("prefixed %s: stripped %d bytes into %s" % (label, prefix, tmp))
         return tmp
     except Exception:
         try:
@@ -1449,6 +1549,59 @@ def sfx_zip_path(path, job):
         except OSError:
             pass
         raise
+
+
+# 带 EXE 启动段的自解压 RAR：标志出现在偏移 0x40000 附近，做一次有界扫描即可。
+RAR_SIGNATURES = (b"Rar!\x1a\x07\x01\x00", b"Rar!\x1a\x07\x00")
+RAR_PREFIX_SCAN_LIMIT = 4 * 1024 * 1024
+
+
+def rar_prefix_offset(path):
+    """返回 EXE 前缀之后 RAR 标志的偏移；文件开头就是 RAR 时返回 0。"""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            head = f.read(min(size, 64))
+            if head.startswith(RAR_SIGNATURES):
+                return 0
+            # 刚才读了头部，回到文件开头再扫描，保证偏移从 0 算起。
+            f.seek(0)
+            # 只读前 4 MiB，分块滑动查找，避免把 600MB 文件全部读进内存。
+            limit = min(size, RAR_PREFIX_SCAN_LIMIT)
+            block = 1024 * 1024
+            overlap = max(len(sig) for sig in RAR_SIGNATURES) - 1
+            prev_tail = b""
+            pos = 0
+            while pos < limit:
+                chunk = f.read(min(block, limit - pos))
+                if not chunk:
+                    break
+                data = prev_tail + chunk
+                base = pos - len(prev_tail)
+                for sig in RAR_SIGNATURES:
+                    idx = data.find(sig)
+                    if idx >= 0:
+                        return base + idx
+                prev_tail = data[-overlap:]
+                pos += len(chunk)
+    except OSError:
+        pass
+    return -1
+
+
+def sfx_archive_path(path, job):
+    """统一处理 ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型。"""
+    fmt = detect_format(path)
+    if fmt == "zip":
+        if zip_prefix_offset(path) > 0:
+            return _strip_archive_prefix(path, job, zip_prefix_offset(path), ".zip", "ZIP"), "zip"
+        return path, ""
+    if fmt in ("rar", "rar5"):
+        offset = rar_prefix_offset(path)
+        if offset > 0:
+            return _strip_archive_prefix(path, job, offset, ".rar", fmt.upper()), fmt
+        return path, ""
+    return path, ""
 
 
 def detect_mislabeled(path):
@@ -1533,9 +1686,9 @@ def do_list(job, params):
         out = list_tar_stream(job, path)
         rc = 0
     else:
-        zpath = sfx_zip_path(path, job)
-        if zpath != path:
-            largs.insert(1, "-tzip")  # 在剥离后的副本上强制指定 ZIP 类型
+        zpath, forced_type = sfx_archive_path(path, job)
+        if forced_type:
+            largs.insert(1, "-t%s" % forced_type)  # 剥离前缀后强制指定真实归档类型
         largs += ["--", zpath]
 # 某些构建无法从首卷定位后续分卷：先把同目录分卷拼成临时归档再重试一次。
         rc, out = run7z(largs, job=job)
@@ -2355,8 +2508,8 @@ def do_extract(job, params):
     mismatch = detect_mislabeled(path)
     if mismatch:
         raise ValueError(mismatch)
-    # 带长前缀的 ZIP，7-Zip 无法自动识别，改为对切出的干净副本操作。
-    zpath = sfx_zip_path(path, job)
+    # 带长前缀的自解压 ZIP/RAR，7-Zip 无法自动识别，改为对切出的干净副本操作。
+    zpath, forced_type = sfx_archive_path(path, job)
 
     dest_arg = (params.get("dest") or "").strip()
     if dest_arg:
@@ -2485,8 +2638,8 @@ def do_extract(job, params):
         args.append("-aou")  # 同名文件另存成「名字_1」，原文件不动
     elif not overwrite:
         args.append("-aos")  # 跳过磁盘上已存在的文件
-    if zpath != path and is_zip(zpath):
-        args.insert(1, "-tzip")  # 在剥离后的副本上强制指定 ZIP 类型
+    if forced_type:
+        args.insert(1, "-t%s" % forced_type)  # 剥离前缀后强制指定真实归档类型
 # 只用一个 --：其后第一个文件名是归档本身，成员过滤器跟在后面。
     args += ["--", zpath]
     if members:
@@ -2595,6 +2748,17 @@ def _resolve_out_conflict(out, overwrite, auto_rename):
                      "或勾选「自动重命名」另存一份" % os.path.basename(out))
 
 
+def archive_format_capabilities(fmt):
+    """给前端置灰用的格式能力，与 do_archive 的实际分支保持一致。"""
+    base = (fmt or '').strip().lower()
+    zip_like = ('zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp')
+    volume_formats = ('7z', 'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'tar.xz', 'txz',
+                      'tar.zst', 'tzst') + zip_like
+    return {'volume': base in volume_formats,
+            'codepage': base in zip_like,
+            'passwordEncoding': base == 'zip'}
+
+
 def _output_names(out):
     """输出归档本体与它当前的所有分卷名（同一目录下）。"""
     base = os.path.basename(out)
@@ -2691,6 +2855,11 @@ def do_archive(job, params):
         if os.path.isdir(p) and (final_out == p or final_out.startswith(p + os.sep)):
             raise ValueError("输出文件不能放在待压缩目录内部，否则归档会包含自身")
     fmt = params.get("fmt") or params.get("format") or "7z"
+    # 非 zip 的自定义密码编码没有实现，提前拦住并说明原因，不要让用户误以为设置已生效。
+    pwd_encoding_input = (params.get("passwordEncoding") or "").strip()
+    if (pwd_encoding_input and pwd_encoding_input.lower() not in ("utf-8", "utf8", "auto")
+            and fmt.strip().lower() != "zip"):
+        raise ValueError("密码编码目前仅支持 ZIP 格式，请改用 ZIP 或将密码编码保持为 UTF-8")
     level = params.get("level")
     try:
         level = int(level) if level not in (None, "") else 6
@@ -2900,8 +3069,10 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "app": APP_NAME, "engine": ver,
                 "codepages": codepage_choices(),
                 "formats": ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"],
+                "archiveCapabilities": {f: archive_format_capabilities(f) for f in ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]},
                 "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
                 "home": home,
+                "browseRoots": authorized_roots(uid),
             })
             return
         if path == "/api/jobs":
@@ -3092,6 +3263,12 @@ class Handler(BaseHTTPRequestHandler):
                 elif action == "save":
                     vault_remember(uid, data.get("password"), data.get("label"),
                                    data.get("path"))
+                    items = vault_list(uid)
+                elif action == "update":
+                    if not vault_update(uid, data.get("id"), data.get("password"),
+                                        data.get("label")):
+                        error(self, 400, "没有找到要修改的密码条目")
+                        return
                     items = vault_list(uid)
                 elif action == "delete":
                     vault_forget(uid, data.get("id"))

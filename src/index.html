@@ -49,8 +49,10 @@
           <label class="inline-field">文件名编码
             <select id="codepage" title="仅旧版 ZIP 文件名乱码时需要调整"></select>
           </label>
-          <button id="btn-set-password" class="ghost" type="button" title="提前设置解压密码或选择密码库中的密码">设置密码…</button>
-          <span class="hint" id="password-hint">默认空，加密包会在需要时提示</span>
+          <span class="ex-pwd">
+            <button id="btn-set-password" class="ghost" type="button" title="提前设置解压密码或选择密码库中的密码">设置密码…</button>
+            <span class="hint" id="password-hint">默认空，加密包会在需要时提示</span>
+          </span>
         </div>
       </section>
 
@@ -67,19 +69,21 @@
 
         <div class="action-bar">
           <div class="action-fields">
-            <label class="grow">输出文件
-              <span class="path-row">
-                <input id="extract-dest" type="text" placeholder="留空则保存到源文件所在目录">
-                <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
-              </span>
-            </label>
             <div class="action-options">
               <label class="inline-field">线程数
                 <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
               </label>
+              <label class="grow">输出文件
+                <span class="path-row">
+                  <input id="extract-dest" type="text" placeholder="留空则保存到源文件所在目录">
+                  <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
+                </span>
+              </label>
+            </div>
+            <span class="check-pair">
               <label class="check"><input type="checkbox" id="overwrite"> 覆盖已有文件</label>
               <label class="check" title="目标目录里已有同名文件时，把新解出的文件改名成「名字_1」，原文件保持不变"><input type="checkbox" id="auto-rename"> 自动重命名</label>
-            </div>
+            </span>
           </div>
           <button id="btn-extract" class="primary wide" disabled>开始解压</button>
         </div>
@@ -94,9 +98,9 @@
           <small>文件路径</small>
         </div>
         <div class="src-row">
-          <input id="src-path" type="text" placeholder="多个文件用英文逗号分隔">
-          <button id="btn-pick-src" class="ghost" type="button" title="选择文件或文件夹">浏览…</button>
-          <button id="btn-add-src" class="ghost" type="button">添加</button>
+          <input id="src-path" type="text" placeholder="可多选：用逗号分隔文件或文件夹">
+          <button id="btn-pick-src" class="ghost" type="button" title="多选文件或文件夹（可混选）">浏览…</button>
+          <button id="btn-add-src" class="primary" type="button">添加</button>
         </div>
         <div class="chips" id="src-chips"></div>
       </section>
@@ -114,24 +118,22 @@
           <label>线程数
             <select id="ar-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>4</option><option>8</option><option>16</option></select>
           </label>
-          <label>分卷大小
+          <label id="volume-wrap">分卷大小
             <select id="volume"><option value="0" selected>不分卷</option><option value="10m">10 MB</option><option value="50m">50 MB</option><option value="100m">100 MB</option><option value="500m">500 MB</option><option value="1g">1 GB</option><option value="4g">4 GB (FAT32)</option></select>
+            <span class="hint" id="file-fmt-tip"></span>
           </label>
-          <label>文件名编码 <select id="archive-codepage"></select></label>
+          <hr class="ar-divider">
+          <label id="archive-codepage-wrap">文件名编码 <select id="archive-codepage"></select></label>
+          <span class="pw-picker">
+            <button id="btn-archive-pwd" class="ghost" type="button" title="提前设置压缩密码或选择密码库中的密码">设置密码…</button>
+            <span class="hint ar-pwd-hint" id="archive-pwd-hint">留空不加密。</span>
+          </span>
           <label class="grow">输出文件
             <span class="path-row">
               <input id="archive-out" type="text" placeholder="留空则保存到源文件所在目录">
               <button id="btn-pick-out" class="ghost" type="button" title="选择保存目录">浏览…</button>
             </span>
           </label>
-        </div>
-        <div class="grid">
-          <label>加密密码（可选） <input id="archive-password" type="password" placeholder="留空则不加密" autocomplete="new-password"></label>
-          <label class="check inline"><input type="checkbox" id="save-archive-pwd"> 同时存入密码库</label>
-        </div>
-        <div class="grid">
-          <label>密码编码 <select id="archive-pwd-encoding"></select></label>
-          <p class="hint">老工具压的包若用 GBK 等编码存密码，解压时也要选同样的编码；拿不准就保持 UTF-8。</p>
         </div>
         <div class="action-options ar-options">
           <label class="check"><input type="checkbox" id="ar-overwrite"> 覆盖已有文件</label>
@@ -175,7 +177,7 @@
         </div>
         <div class="vault-add">
           <input id="vault-pass" type="password" placeholder="密码" autocomplete="new-password">
-          <input id="vault-label" type="text" placeholder="备注（可选）">
+          <input id="vault-label" type="text" placeholder="备注（可选）" title="给这条密码起个短名字，方便在弹窗里挑选">
           <button id="btn-vault-add" class="primary">保存</button>
         </div>
         <div class="vault-list" id="vault-list"></div>
@@ -211,10 +213,24 @@
     <label>密码编码
       <select id="pwd-encoding"></select>
     </label>
-    <p class="hint" id="pwd-encoding-hint">自研 AES 写入器,密码必须使用创建压缩包时使用的编码。</p>
+    <p class="hint" id="pwd-encoding-hint">自研 AES 写入器，密码必须使用创建压缩包时使用的编码。</p>
+    <label class="check inline" id="pwd-save-wrap" hidden><input type="checkbox" id="pwd-save"> 同时加入密码库</label>
     <div class="modal-actions">
       <button id="pwd-cancel" class="ghost">取消</button>
       <button id="pwd-ok" class="primary">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 修改密码库条目 -->
+<div class="modal" id="vault-edit-modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <h3>修改密码</h3>
+    <label>密码<input id="vault-edit-pass" type="password" placeholder="新密码" autocomplete="new-password"></label>
+    <label>备注<input id="vault-edit-label" type="text" placeholder="备注（可选）"></label>
+    <div class="modal-actions">
+      <button id="vault-edit-cancel" class="ghost" type="button">取消</button>
+      <button id="vault-edit-save" class="primary" type="button">保存</button>
     </div>
   </div>
 </div>
@@ -224,13 +240,18 @@
   <div class="modal-box browse-box" role="dialog" aria-modal="true">
     <h3 id="browse-title">选择路径</h3>
     <div class="browse-crumb" id="browse-crumb"></div>
+    <div class="browse-quick" id="browse-quick" hidden><span class="browse-quick-label">常用位置</span><div class="browse-quick-list" id="browse-quick-list"></div></div>
+    <p class="hint browse-hint" id="browse-hint" hidden>点文件打勾，点文件夹进入；文件夹左侧的方框可整包勾选，也可进入后点「选择当前文件夹」。</p>
     <div class="browse-list" id="browse-list"></div>
+    <div class="browse-current-folder" id="browse-current-folder" hidden>
+      <button id="btn-browse-current-folder" class="ghost" type="button">选择当前文件夹</button>
+    </div>
     <div class="browse-current">
       <input id="browse-path" type="text" placeholder="/vol1/1000/…">
     </div>
     <div class="modal-actions">
       <button id="browse-cancel" class="ghost" type="button">取消</button>
-      <button id="browse-ok" class="primary" type="button">选择此路径</button>
+      <button id="browse-ok" class="primary" type="button">确定</button>
     </div>
   </div>
 </div>
