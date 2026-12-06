@@ -528,6 +528,44 @@ def _test_aes_wrong_password():
 
 _test_aes_wrong_password()
 
+def _test_aes_corrupt_keeps_existing_target():
+    """HMAC 校验失败时不能把已有同名文件写成半截明文（原子落盘）。"""
+    import struct, hashlib, hmac, zlib
+    pw = 'pw1234'
+    name = 'victim.txt'
+    # 先造一个正常的 AES ZIP，随后篡改 HMAC AuthCode 让校验失败。
+    plain = b'ORIGINAL-CONTENT-MUST-SURVIVE'
+    salt = bytes.fromhex('0ec4af175245330f51a7c65b609daf65')
+    derived = hashlib.pbkdf2_hmac('sha1', pw.encode('utf-8'), salt, 1000, 66)
+    key, mac, ver = derived[:32], derived[32:64], derived[64:66]
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    enc_ct = server._AES_CTR(key).decrypt(co.compress(plain) + co.flush())
+    data = salt + ver + enc_ct + (b'\x00' * 10)  # 故意用错误 HMAC
+    nameb = name.encode('utf-8')
+    aesextra = struct.pack('<HHH2sBH', 0x9901, 7, 1, b'AE', 3, 8)
+    crc = zlib.crc32(plain) & 0xffffffff
+    lfh = struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0x9, 99, 0, 0,
+                      crc, len(data), len(plain), len(nameb), len(aesextra)) + nameb + aesextra + data
+    cd = struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0x9, 99, 0, 0,
+                     crc, len(data), len(plain), len(nameb), len(aesextra),
+                     0, 0, 0, 0, 0) + nameb + aesextra
+    eocd = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, len(cd), len(lfh), 0)
+    zpath = ROOT + '/aes-corrupt.zip'
+    with open(zpath, 'wb') as f:
+        f.write(lfh + cd + eocd)
+    dest = ROOT + '/aes-corrupt-out'
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(dest, exist_ok=True)
+    victim = dest + '/' + name
+    with open(victim, 'wb') as f:
+        f.write(b'ORIGINAL-CONTENT-MUST-SURVIVE')
+    expect_error('corrupt AES ZIP HMAC failure',
+                 lambda: server.do_extract(job(), {'path': zpath, 'dest': dest,
+                     'password': pw, 'overwrite': True}), '密码错误或压缩包已损坏')
+    assert open(victim, 'rb').read() == b'ORIGINAL-CONTENT-MUST-SURVIVE', '校验失败竟覆盖了已有文件'
+    return 'AES 校验失败时保留已有同名文件'
+check('AES corrupt keeps existing target', _test_aes_corrupt_keeps_existing_target)
+
 # --- 按文件头识别格式（无后缀 / 非压缩包）-----------------------------------
 def _test_probe_no_extension():
     """魔数探测忽略扩展名：无后缀的压缩包仍能识别。"""
@@ -1115,14 +1153,34 @@ check('disguised self-extracting RAR', _test_disguised_rar)
 def _test_archive_format_capabilities():
     """按格式给出分卷、文件名编码、密码编码能力，和界面置灰规则一致。"""
     caps = server.archive_format_capabilities
-    assert caps('7z') == {'volume': True, 'codepage': False, 'passwordEncoding': False}
-    assert caps('zip') == {'volume': True, 'codepage': True, 'passwordEncoding': True}
-    assert caps('tar.gz') == {'volume': True, 'codepage': False, 'passwordEncoding': False}
-    assert caps('tar') == {'volume': False, 'codepage': False, 'passwordEncoding': False}
-    assert caps('gz') == {'volume': False, 'codepage': False, 'passwordEncoding': False}
-    assert caps('docx') == {'volume': True, 'codepage': True, 'passwordEncoding': False}
-    return '按格式给出分卷/编码能力'
+    assert caps('7z') == {'volume': True, 'archiveCodepage': False, 'password': True, 'passwordEncoding': False}
+    assert caps('zip') == {'volume': True, 'archiveCodepage': True, 'password': True, 'passwordEncoding': True}
+    assert caps('tar.gz') == {'volume': True, 'archiveCodepage': False, 'password': False, 'passwordEncoding': False}
+    assert caps('tar') == {'volume': False, 'archiveCodepage': False, 'password': False, 'passwordEncoding': False}
+    assert caps('gz') == {'volume': False, 'archiveCodepage': False, 'password': False, 'passwordEncoding': False}
+    assert caps('docx') == {'volume': True, 'archiveCodepage': True, 'password': False, 'passwordEncoding': False}
+    return '按格式给出分卷/编码/加密能力'
 check('archive format capabilities', _test_archive_format_capabilities)
+
+def _test_unsupported_format_password_rejected():
+    """tar/gzip 等格式设置密码时后端必须明确报错，不能静默压出明文包。"""
+    for fmt in ('tar', 'tar.gz', 'tar.bz2', 'tar.xz', 'tar.zst', 'gz', 'bz2', 'xz'):
+        expect_error('password rejected for %s' % fmt,
+                     lambda fmt=fmt: server.do_archive(job(), {
+                         'sources': [ROOT+'/src'], 'output': ROOT+'/pwd_unsupported.'+fmt.replace('.', '_'),
+                         'fmt': fmt, 'password': '1234'}),
+                     '不支持加密')
+    return 'tar/gzip 等格式设置密码被明确拒绝'
+check('unsupported archive format password rejected', _test_unsupported_format_password_rejected)
+
+def _test_nonzip_custom_password_encoding_rejected():
+    """非 zip 格式即使绕过前端置灰，后端也要拒绝自定义密码编码。"""
+    expect_error('non-zip custom password encoding rejected',
+                 lambda: server.do_archive(job(), {'sources': [ROOT+'/src'], 'output': ROOT+'/pwd_enc.7z',
+                                                   'fmt': '7z', 'password': '1234', 'passwordEncoding': 'gbk'}),
+                 '仅支持 ZIP')
+    return '非 zip 自定义密码编码被拒绝'
+check('non-zip custom password encoding reject', _test_nonzip_custom_password_encoding_rejected)
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
 for n, e in fail: print(" -", n, e)

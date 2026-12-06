@@ -118,7 +118,23 @@ async function askPassword(desc, onOk, path, mode) {
   $('pwd-ok').textContent = archiveMode ? '应用' : '确定';
   // 压缩场景回填已配置的密码与编码，重开弹窗时能直接看到当前设置；解压场景每次留空。
   $('pwd-input').value = archiveMode ? (archivePwd || '') : '';
-  if ($('pwd-encoding')) $('pwd-encoding').value = archiveMode ? (archivePwdEnc || '') : '';
+  const pwdEnc = $('pwd-encoding');
+  const caps = archiveMode ? formatCapabilities($('archive-fmt').value) : null;
+  if (pwdEnc) {
+    // 解压场景重置为自动；压缩场景按当前格式决定是否允许自定义密码编码。
+    pwdEnc.disabled = archiveMode ? !caps.passwordEncoding : false;
+    pwdEnc.value = archiveMode ? (archivePwdEnc || '') : '';
+    const pwdEncWrap = pwdEnc.parentElement;
+    if (pwdEncWrap) pwdEncWrap.classList.toggle('is-muted', pwdEnc.disabled);
+    pwdEnc.title = pwdEnc.disabled ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码' : '';
+  }
+  const pwdEncHint = $('pwd-encoding-hint');
+  if (pwdEncHint) {
+    pwdEncHint.textContent = archiveMode && !caps.passwordEncoding
+      ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。'
+      : '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。';
+    pwdEncHint.hidden = !!(archiveMode && pwdEnc && pwdEnc.disabled);
+  }
   // 「同时存入密码库」在解压与压缩弹窗里都显示：只要勾选，点确定就按当前时间存一条，
   // 密码取本次弹窗里输入（或从密码库选择）的那一个，不再区分场景。
   const saveWrap = $('pwd-save-wrap');
@@ -171,8 +187,10 @@ $('pwd-ok').onclick = () => {
   // 勾选「同时存入密码库」时在这里统一落库：备注用当前时间戳，
   // 密码就是本次弹窗里输入或选择的那一个，点完确定立刻能在密码库里看到。
   if (saveToVault && pwd) {
-    savePassword(pwd, vaultTimeLabel(), '').then((ok) => {
-      if (ok) toast('已存入密码库: ' + pwd);
+    // 按本次弹窗关联的路径入库，密码库自动解锁时才能优先匹配到对应的包；
+    // 提示里不回显密码明文，避免被旁人从屏幕上看到。
+    savePassword(pwd, vaultTimeLabel(), (fn && fn._path) || '').then((ok) => {
+      if (ok) toast('已存入密码库');
     });
   }
   // fn 可能已同步打开新输入框（密码被拒），别用队列里的下一个覆盖它。
@@ -292,6 +310,8 @@ async function loadConfig() {
       const o = document.createElement('option'); o.value = f; o.textContent = f; fmt.appendChild(o);
     }
     $('archive-fmt').title = '仅解压：' + cfg.extractOnly.join(', ');
+    // 初次进入压缩页就要按默认格式置灰，不能等到用户切换格式才生效。
+    syncArchiveFormatOptions();
     await loadVault();
   } catch (e) { setStatus(false, '连接失败: ' + e.message); }
 }
@@ -336,28 +356,18 @@ $('alert-ok').onclick = () => {
   if (cb) cb();
 };
 
-// 列表中确实有加密条目时才使用主动设置的密码。
-function listingHasEncryption() {
-  return !!(listing && (listing.entries || []).some(
-    e => String(e.Encrypted || '').trim().toUpperCase() === '+'));
-}
-// 文件名未加密时看不到 Encrypted 标志，保留主动设置的密码即可。
-
 /* ---------- 文件列表 ---------- */
 async function doList(password) {
   const path = $('open-path').value.trim();
   if (!path) { toast('请先填写压缩包路径'); return; }
-  // 用新密码重试；若结果不需要密码说明是误设。
-  const useSession = !password && !!sessionPassword;
   try {
     listing = await api('/api/list', 'POST', {
-      path, codepage: $('codepage').value, password: password || sessionPassword || ''
+      path, codepage: $('codepage').value,
+      password: password || sessionPassword || '',
+      passwordEncoding: sessionPasswordEncoding || '',
+      // 没有主动设密码时让后端尝试密码库里的密码，避免用户还要手动去库里挑。
+      useVault: !password && !sessionPassword
     });
-    if (useSession && !listingHasEncryption()) {
-      // 主动设置的密码对非加密包无意义，清除以免干扰后续解压。
-      sessionPassword = ''; sessionPasswordEncoding = '';
-      updatePasswordHint();
-    }
     renderListing();
     if (listing.autoUnlocked) toast('已用密码库中的密码打开');
   } catch (e) {
@@ -494,6 +504,13 @@ function renderTree() {
   kids.sort((a, b) => (b.folder - a.folder) || a.name.localeCompare(b.name));
   for (const c of kids) renderTreeNode(c, fl, 0, selectedSet);
   fl.scrollTop = top;
+  // 全选框跟着实际勾选状态走：部分选中时显示半选，不能只由 sel-all.onchange 单向驱动。
+  const total = allTreePaths().length;
+  const selAll = $('sel-all');
+  if (selAll) {
+    selAll.checked = total > 0 && selectedSet.size >= total;
+    selAll.indeterminate = selectedSet.size > 0 && selectedSet.size < total;
+  }
   $('btn-extract').disabled = !listing || !listing.entries || !listing.entries.length;
   updateSelCount();
 }
@@ -754,12 +771,13 @@ async function refreshTasks() {
     for (const j of jobs) {
       if (j.done && !seenJobs.has(j.id)) {
         seenJobs.add(j.id);
-        // 打开应用时把历史任务静默登记为已提示，避免每次重开都重放「任务完成」。
-        // 但需要密码的任务不能静默跳过：它正卡着等输入，重开后也要弹框（用户取消后才不再弹）。
-        if (firstTaskSync && !(j.needPassword && !j.ok)) continue;
-        if (j.needPassword && !j.ok) {
+        // 打开应用时把历史任务静默登记为已提示，避免每次重开都重放通知；
+        // 待密码任务的参数只存在内存里，重开后 jobParams 为空，弹框也重试不了，
+        // 只有本次会话产生的任务（参数还在）才弹密码框。
+        if (firstTaskSync) continue;
+        if (j.needPassword && !j.ok && jobParams.has(j.id)) {
           // 按任务自己的 ID 取回参数，避免并行任务密码串台。
-          const params = jobParams.get(j.id) || {};
+          const params = jobParams.get(j.id);
           const payload = params.payload;
           const taskPath = (payload && (payload.path || (payload.sources || [])[0])) || '';
           askPassword(j.error, (pwd, encoding) => {
@@ -771,6 +789,8 @@ async function refreshTasks() {
               }), params.title);
             }
           }, taskPath);
+        } else if (j.needPassword && !j.ok) {
+          // 无参数可重试的历史待密码任务：跳过，不弹框。
         } else {
           toast(j.ok ? '任务完成: ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
         }
@@ -866,7 +886,9 @@ $('btn-extract').onclick = async () => {
     autoRename: $('auto-rename').checked,
     threads: Number($('ex-threads').value), members,
     password: sessionPassword || '',
-    passwordEncoding: sessionPasswordEncoding || ''
+    passwordEncoding: sessionPasswordEncoding || '',
+    // 列表阶段可能已用密码库自动解锁，解压时让后端复用同一份密码库。
+    useVault: !sessionPassword
   };
   runJob('/api/extract', payload, '解压 ' + path.split('/').pop());
 };
@@ -886,14 +908,18 @@ $('src-path').addEventListener('input', syncArchiveButton);
 $('archive-fmt').onchange = () => { syncArchiveFormatOptions(); syncArchiveButton(); };
 let archivePwd = '';
 let archivePwdEnc = '';
-// 格式能力（与后端一致）：非 zip 只能用 UTF-8 文件名编码，tar/gz/bz2/xz 不能分卷，
-// 只有 zip 的 AES 写入器支持自定义密码编码；按当前格式把不适用的选项置灰。
+// 格式能力以 /api/config 返回的 archiveCapabilities 为准；后端还没回来时按相同的规则兜底。
+// 注意区分「能否设置密码」和「能否自定义密码编码」：所有格式都能设密码，
+// 只有 zip（自研 AES 写入器）支持自定义密码编码，其他格式的密码固定按 UTF-8 处理。
 const ZIP_LIKE = ['zip','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
 const VOLUME_OK_FORMATS = ['7z','zip','tar.gz','tgz','tar.bz2','tbz2','tar.xz','txz','tar.zst','tzst','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
 function formatCapabilities(fmt) {
+  if (cfg && cfg.archiveCapabilities && cfg.archiveCapabilities[fmt]) return cfg.archiveCapabilities[fmt];
   return {
     volume: VOLUME_OK_FORMATS.includes(fmt),
-    codepage: ZIP_LIKE.includes(fmt),
+    archiveCodepage: ZIP_LIKE.includes(fmt),
+    // 7-Zip 对 tar/gzip/bzip2/xz 的 -p 会静默忽略，只有 7z 和 zip 能真正加密。
+    password: fmt === '7z' || fmt === 'zip',
     passwordEncoding: fmt === 'zip'
   };
 }
@@ -906,14 +932,37 @@ function syncArchiveFormatOptions() {
   volume.disabled = !caps.volume;
   volumeWrap.classList.toggle('is-muted', !caps.volume);
   volume.title = caps.volume ? '' : '该格式不支持分卷，请改用 7z 或 zip';
-  cp.disabled = !caps.codepage;
-  cpWrap.classList.toggle('is-muted', !caps.codepage);
-  cp.title = caps.codepage ? '' : '非 UTF-8 文件名编码仅支持 ZIP';
-  if (!caps.codepage) cp.value = 'utf-8';
-  pwdBtn.disabled = !caps.passwordEncoding;
-  pwdBtn.classList.toggle('is-muted', !caps.passwordEncoding);
-  if (pwdHint) pwdHint.classList.toggle('is-muted', !caps.passwordEncoding);
-  pwdBtn.title = caps.passwordEncoding ? '设置压缩密码或选择密码库中的密码' : '密码编码仅支持 ZIP；如需设置密码请改用 ZIP 格式';
+  cp.disabled = !caps.archiveCodepage;
+  cpWrap.classList.toggle('is-muted', !caps.archiveCodepage);
+  cp.title = caps.archiveCodepage ? '' : '非 UTF-8 文件名编码仅支持 ZIP';
+  if (!caps.archiveCodepage) cp.value = '';
+  // 只有真正支持加密的格式（7z / zip）才允许设置密码；
+  // 其余格式即便传 -p 也只会产出明文，必须置灰并在清除已设密码，避免误以为已加密。
+  pwdBtn.disabled = !caps.password;
+  pwdBtn.classList.toggle('is-muted', !caps.password);
+  pwdBtn.title = caps.password ? '设置压缩密码或选择密码库中的密码' : '当前格式不支持加密，请改用 7z 或 zip';
+  if (!caps.password && archivePwd) {
+    archivePwd = ''; archivePwdEnc = '';
+    syncArchivePwdButton();
+    toast('当前格式不支持加密，已清除密码设置');
+  }
+  // 密码弹窗里的编码选项只在 zip 下有意义：非 zip 格式锁定为自动，避免误设被忽略的编码。
+  const pwdEnc = $('pwd-encoding'), pwdEncWrap = pwdEnc ? pwdEnc.parentElement : null;
+  if (pwdEnc) {
+    pwdEnc.disabled = !caps.passwordEncoding;
+    if (!caps.passwordEncoding) pwdEnc.value = '';
+    if (pwdEncWrap) pwdEncWrap.classList.toggle('is-muted', !caps.passwordEncoding);
+    pwdEnc.title = caps.passwordEncoding ? '' : '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码';
+  }
+  const pwdEncHint = $('pwd-encoding-hint');
+  if (pwdEncHint) {
+    pwdEncHint.textContent = caps.passwordEncoding
+      ? '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。'
+      : (caps.password ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。'
+                       : '当前格式不支持加密，请改用 7z 或 zip。');
+    pwdEncHint.hidden = caps.passwordEncoding;
+  }
+  if (pwdHint) pwdHint.classList.toggle('is-muted', !caps.password);
   const tip = $('file-fmt-tip');
   if (tip) {
     tip.textContent = caps.volume ? '' : (fmt === 'tar' ? 'tar 格式本身无法分卷' : '该格式不支持分卷');
@@ -924,11 +973,13 @@ function syncArchiveFormatOptions() {
     chip.classList.toggle('cant-volume', !caps.volume);
     chip.title = caps.volume ? (chip.dataset.path || '') : '该格式不支持分卷';
   }
-  // 已经选好的密码编码在非 zip 格式下会被忽略，直接清空，避免暗地里改了密钥。
+  // 非 zip 格式会忽略自定义密码编码，清空已选值，避免提交一个暗地里不生效的编码。
   if (!caps.passwordEncoding && archivePwdEnc) {
     archivePwdEnc = '';
-    toast('已清除仅适用于 ZIP 的密码编码设置');
+    toast('当前格式不支持自定义密码编码，已重置为自动');
   }
+  // 不支持加密的格式连密码一起清掉（上一个分支可能已清过编码，这里避免重复提示）。
+  if (!caps.password) archivePwdEnc = '';
 }
 function syncArchivePwdButton() {
   const btn = $('btn-archive-pwd');
@@ -939,7 +990,8 @@ $('btn-archive-pwd').onclick = () => {
   // 压缩密码也走解压那一套弹窗：密码库选择、编码、存入密码库都在同一处。
   askPassword('设置压缩密码；留空则不加密。', (pwd, encoding) => {
     archivePwd = pwd || '';
-    archivePwdEnc = encoding || '';
+    // 非 zip 格式的密码编码固定按 UTF-8 处理，不保留用户误选的编码。
+    archivePwdEnc = formatCapabilities($('archive-fmt').value).passwordEncoding ? (encoding || '') : '';
     syncArchivePwdButton();
   }, $('archive-out').value.trim() || defaultOut(), 'archive');
 };
@@ -951,9 +1003,9 @@ $('btn-archive').onclick = async () => {
   runJob('/api/archive', {
     sources: allSources, output: out || defaultOut(), fmt: $('archive-fmt').value,
     level: Number($('level').value), threads: Number($('ar-threads').value),
-    volume: $('volume').value, password: archivePwd || null,
-    passwordEncoding: archivePwdEnc,
-    utf8: $('archive-codepage').value === 'utf-8',
+    volume: $('volume').value,
+    password: formatCapabilities($('archive-fmt').value).password ? (archivePwd || null) : null,
+    passwordEncoding: formatCapabilities($('archive-fmt').value).passwordEncoding ? (archivePwdEnc || '') : '',
     archiveCodepage: $('archive-codepage').value,
     overwrite: $('ar-overwrite').checked,
     autoRename: $('ar-auto-rename').checked
@@ -987,6 +1039,14 @@ async function pickInto(target, directory, append, multiple) {
   if (picked && picked.length) {
     const vals = append ? target.value.split(',').map(s => s.trim()).filter(Boolean) : [];
     target.value = [...new Set([...vals, ...picked])].join(', ');
+    // 选压缩源时和手工输入一样刷新来源列表与大小统计，否则 chips 不显示。
+    const isSource = !!(target.id === 'src-path' || target.closest('#source-input'));
+    if (isSource) {
+      sources = [...new Set([...sources, ...picked])];
+      target.value = '';
+      renderSources();
+      loadSourceStats();
+    }
   }
   // 用户手动关闭选择器：返回 undefined，不再补弹另一个选择框。
   return picked && picked[0];

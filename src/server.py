@@ -673,7 +673,8 @@ def vault_list(uid):
 
 def vault_remember(uid, password, label="", path=""):
     """保存一次密码；若已存在则更新其标签/路径。"""
-    password = (password or "").strip()
+    # 密码必须原样保存：首尾空格可能是密码的一部分，不能再 strip 掉。
+    password = password if password is not None else ""
     if not password:
         return False
     with VAULT_LOCK:
@@ -702,7 +703,8 @@ def vault_remember(uid, password, label="", path=""):
 
 def vault_update(uid, entry_id, password, label):
     """按条目 id 修改密码或备注；密码不能为空。"""
-    password = (password or "").strip()
+    # 同 vault_remember：密码首尾空格是内容的一部分，不做裁剪。
+    password = password if password is not None else ""
     if not password:
         return False
     with VAULT_LOCK:
@@ -1578,10 +1580,11 @@ def rar_prefix_offset(path):
                     break
                 data = prev_tail + chunk
                 base = pos - len(prev_tail)
-                for sig in RAR_SIGNATURES:
-                    idx = data.find(sig)
-                    if idx >= 0:
-                        return base + idx
+                # RAR 4.x 与 5.x 签名长度不同，必须取所有签名里最靠前的命中，
+                # 否则先查到的签名可能落在另一个签名之后，定位出靠后的假偏移。
+                hits = [base + data.find(sig) for sig in RAR_SIGNATURES if data.find(sig) >= 0]
+                if hits:
+                    return min(hits)
                 prev_tail = data[-overlap:]
                 pos += len(chunk)
     except OSError:
@@ -2100,31 +2103,44 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                     dec = zlib.decompressobj(-15)
                     crc_calc, written = 0, 0
                     remaining = csize - 28
-                    with open(target, "wb") as dst:
-                        while remaining > 0:
-                            n = min(chunk, remaining)
-                            block = f.read(n)
-                            if len(block) != n:
-                                raise RuntimeError("成员 %s 数据不完整" % name)
-                            # HMAC 覆盖密文（不是解密后的明文），这是 WinZip AES 的规定。
-                            hm.update(block)
-                            plain_ct = ctr.decrypt(block)
-                            out = dec.decompress(plain_ct)
-                            if out:
-                                dst.write(out)
-                                crc_calc = zlib.crc32(out, crc_calc)
-                                written += len(out)
-                            remaining -= n
-                        tail = dec.flush()
-                        if tail:
-                            dst.write(tail)
-                            crc_calc = zlib.crc32(tail, crc_calc)
-                            written += len(tail)
-                        auth = f.read(10)
-                        if len(auth) != 10 or hm.digest()[:10] != auth:
-                            raise RuntimeError("成员 %s 的 HMAC 校验失败（数据可能损坏）" % name)
-                    if written != usize or (crc_calc & 0xffffffff) != crc:
-                        raise RuntimeError("成员 %s 的大小或 CRC 校验失败" % name)
+                    # 先解到同目录的临时文件，等 HMAC 和 CRC 全部校验通过后再原子替换目标。
+                    # 否则校验失败时目标已被写成部分明文：覆盖模式下会毁掉用户原有的同名文件。
+                    target_dir = os.path.dirname(target) or "."
+                    fd, tmp_target = tempfile.mkstemp(prefix=".YuZip-aes-", dir=target_dir)
+                    try:
+                        with os.fdopen(fd, "wb") as dst:
+                            while remaining > 0:
+                                n = min(chunk, remaining)
+                                block = f.read(n)
+                                if len(block) != n:
+                                    raise RuntimeError("成员 %s 数据不完整" % name)
+                                # HMAC 覆盖密文（不是解密后的明文），这是 WinZip AES 的规定。
+                                hm.update(block)
+                                plain_ct = ctr.decrypt(block)
+                                out = dec.decompress(plain_ct)
+                                if out:
+                                    dst.write(out)
+                                    crc_calc = zlib.crc32(out, crc_calc)
+                                    written += len(out)
+                                remaining -= n
+                            tail = dec.flush()
+                            if tail:
+                                dst.write(tail)
+                                crc_calc = zlib.crc32(tail, crc_calc)
+                                written += len(tail)
+                            auth = f.read(10)
+                            if len(auth) != 10 or hm.digest()[:10] != auth:
+                                raise RuntimeError("成员 %s 的 HMAC 校验失败（数据可能损坏）" % name)
+                        if written != usize or (crc_calc & 0xffffffff) != crc:
+                            raise RuntimeError("成员 %s 的大小或 CRC 校验失败" % name)
+                        os.replace(tmp_target, target)
+                    except Exception:
+                        # 校验失败或写入中断：丢掉临时文件，目标文件保持原样。
+                        try:
+                            os.unlink(tmp_target)
+                        except OSError:
+                            pass
+                        raise
                     count += 1
                 job["progress"] = min(99, int((idx + 1) * 100 / total))
                 job["log"].append("解出 %s" % name)
@@ -2179,8 +2195,10 @@ def list_tar_stream(job, path):
 def extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec="",
                        existing=None, auto_rename=False):
     """解压 tar.gz 等单流归档；指定成员时先展开到临时目录再移动。"""
-    if password:
-        raise ValueError("%s 不支持按成员解压，请先解压外层流或改用 7z/zip" % os.path.basename(path))
+    # 只有在「按成员解压」时才需要中间落地，这条路径不支持密码；
+    # 解压整个流时密码对 tar 流本就无意义，不应因为会话里有残留密码就误拒绝。
+    if password and members:
+        raise ValueError("%s 不支持带密码按成员解压，请先解压整个流或改用 7z/zip" % os.path.basename(path))
     p1 = subprocess.Popen([SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if members:
@@ -2754,8 +2772,11 @@ def archive_format_capabilities(fmt):
     zip_like = ('zip', 'jar', 'whl', 'apk', 'epub', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp')
     volume_formats = ('7z', 'tar.gz', 'tgz', 'tar.bz2', 'tbz2', 'tar.xz', 'txz',
                       'tar.zst', 'tzst') + zip_like
+    # 7-Zip 对 tar/gzip/bzip2/xz 的 -p 会静默忽略（压出来仍是明文），
+    # 只有 7z（-mhe=on 连同文件名一起加密）和 ZIP（自研 AES 写入器）真正支持加密。
     return {'volume': base in volume_formats,
-            'codepage': base in zip_like,
+            'archiveCodepage': base in zip_like,
+            'password': base in ('7z', 'zip'),
             'passwordEncoding': base == 'zip'}
 
 
@@ -2785,6 +2806,7 @@ def _promote_output(temp, final):
     fbase = os.path.basename(final)
     _, tnames = _output_names(temp)
     kept = set()
+    failed = []
     for name in tnames:
         rest = name[len(tbase):]
         src = os.path.join(directory, name)
@@ -2793,8 +2815,13 @@ def _promote_output(temp, final):
         try:
             os.replace(src, os.path.join(directory, fbase + rest))
             kept.add(fbase + rest)
-        except OSError:
-            pass
+        except OSError as e:
+            # 替换失败必须记账：只要还有一个分卷没换过去，就绝不能删旧包，
+            # 否则会留下半新半旧的包，甚至旧包被删光、数据丢失。
+            failed.append("%s: %s" % (name, e))
+    if failed:
+        raise RuntimeError("归档已生成，但替换正式文件名失败（%s）；旧文件已保留，请检查目录权限后重试" %
+                           "；".join(failed[:5]))
     _, old = _output_names(final)
     for name in old:
         if name in kept:
@@ -2877,7 +2904,6 @@ def do_archive(job, params):
     pwd_encoding = (params.get("passwordEncoding") or "").strip()
     if pwd_encoding.lower() in ("utf-8", "utf8", "auto"):
         pwd_encoding = ""
-    utf8 = bool(params.get("utf8"))
     parent = os.path.dirname(out)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -2903,6 +2929,11 @@ def do_archive(job, params):
         "rar", "rar5", "lzh", "lha", "arj",
     }
     base_fmt = fmt.lower()
+    # 7-Zip 对 tar/tar.gz/bzip2/xz/zstd 等格式的 -p 会静默忽略，压出来仍是明文；
+    # 若这些格式指定了密码，宁可明确报错，也不能让用户误以为包已加密。
+    if password and base_fmt not in ("7z", "zip"):
+        raise ValueError("当前格式（%s）不支持加密：7-Zip 会忽略密码并生成明文归档；"
+                         "请改用 7z（连同文件名一起加密）或 zip" % base_fmt)
     if wanted_cp and wanted_cp not in ("auto", "gbk", "gb18030", "big5", "cp936", "cp950", "cp932", "cp949", "cp437", "cp850", "shift-jis", "shift_jis", "euc-kr"):
         raise ValueError("不支持的文件名编码: %s" % wanted_cp)
     zip_like = ("zip", "jar", "whl", "apk", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp")
@@ -3065,11 +3096,12 @@ class Handler(BaseHTTPRequestHandler):
                     if os.path.isdir(guess):
                         home = guess
                         break
+            formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
             json_response(self, 200, {
                 "ok": True, "app": APP_NAME, "engine": ver,
                 "codepages": codepage_choices(),
-                "formats": ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"],
-                "archiveCapabilities": {f: archive_format_capabilities(f) for f in ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]},
+                "formats": formats,
+                "archiveCapabilities": {f: archive_format_capabilities(f) for f in formats},
                 "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
                 "home": home,
                 "browseRoots": authorized_roots(uid),
@@ -3156,7 +3188,10 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     n = set_parallel(data.get("max"))
                 except ValueError as exc:
+                    # 参数非法时已回 400，必须立刻返回：否则 n 未绑定会抛
+                    # UnboundLocalError，并在同一连接上重复写一次响应破坏帧同步。
                     error(self, 400, str(exc))
+                    return
                 pump_jobs()
                 json_response(self, 200, {"ok": True, "max": n, **job_queue_info()})
                 return
