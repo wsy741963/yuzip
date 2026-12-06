@@ -102,7 +102,7 @@ function legacyCopy(text) {
 
 /* ---------- 密码输入框 ---------- */
 // 主动打开密码框；确认后只记录到会话，不写入密码库。
-function askPassword(desc, onOk, path) {
+async function askPassword(desc, onOk, path) {
   // 已有输入框打开时排队等待，而不是替换它。
   if (pending) { pendingQueue.push({ desc, onOk, path }); return; }
   pending = onOk;
@@ -110,6 +110,9 @@ function askPassword(desc, onOk, path) {
   $('pwd-desc').textContent = desc || '该压缩包已加密，请输入解压密码。';
   $('pwd-input').value = '';
   if ($('pwd-encoding')) $('pwd-encoding').value = '';
+  // 密码库平时只在「密码库」页打开时才加载；从文件管理器右键「用雨压缩打开」直接进解压页，
+  // 这里必须现拉一次，否则弹出的密码框看不到「从密码库选择」。
+  await loadVault();
   const wrap = $('pwd-saved-wrap'), sel = $('pwd-saved');
   sel.innerHTML = '';
   if (vault.length) {
@@ -705,7 +708,8 @@ async function refreshTasks() {
       if (j.done && !seenJobs.has(j.id)) {
         seenJobs.add(j.id);
         // 打开应用时把历史任务静默登记为已提示，避免每次重开都重放「任务完成」。
-        if (firstTaskSync) continue;
+        // 但需要密码的任务不能静默跳过：它正卡着等输入，重开后也要弹框（用户取消后才不再弹）。
+        if (firstTaskSync && !(j.needPassword && !j.ok)) continue;
         if (j.needPassword && !j.ok) {
           // 按任务自己的 ID 取回参数，避免并行任务密码串台。
           const params = jobParams.get(j.id) || {};
@@ -867,21 +871,24 @@ function renderTaskList() { refreshTasks(); }
 
 /* ---------- fnOS 文件选择器 ---------- */
 async function pickInto(target, directory, append) {
+  let picked;
   try {
-    const picked = await app.pickFile({ multiple: false, directory: !!directory });
-    if (picked && picked.length) {
-      if (append) {
-        const vals = target.value.split(',').map(s => s.trim()).filter(Boolean);
-        target.value = [...new Set([...vals, picked[0]])].join(', ');
-      } else {
-        target.value = picked[0];
-      }
-    }
-    return picked && picked[0];
+    picked = await app.pickFile({ multiple: false, directory: !!directory });
   } catch (e) {
+    // 选择器本身没打开（而非用户取消）：调用方会退回内置路径浏览器。
     toast('打开选择器失败，请手动输入路径');
-    return '';
+    return null;
   }
+  if (picked && picked.length) {
+    if (append) {
+      const vals = target.value.split(',').map(s => s.trim()).filter(Boolean);
+      target.value = [...new Set([...vals, picked[0]])].join(', ');
+    } else {
+      target.value = picked[0];
+    }
+  }
+  // 用户手动关闭选择器：返回 undefined，不再补弹另一个选择框。
+  return picked && picked[0];
 }
 /* ---------- 应用内路径浏览器 ----------
    内置的后备方案，处处可用（包括手机应用），同时支持
@@ -945,7 +952,8 @@ for (const [btnId, target, isDir] of [
   if (!btn) continue;
   if (typeof app.pickFile === 'function' && btnId !== 'btn-pick-out') {
     btn.onclick = () => pickInto(target, isDir, btnId === 'btn-pick-src').then(p => {
-      if (!p) openBrowser(target, target.value);
+      // 只有原生选择器没打开时才退回内置浏览器；用户手动关闭就不再弹框。
+      if (p === null) openBrowser(target, target.value);
     });
   } else {
     btn.onclick = () => openBrowser(target, target.value);
