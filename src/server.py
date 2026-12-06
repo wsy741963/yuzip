@@ -346,7 +346,6 @@ def unique_target(path):
 #   * 当前版本（26.x）直接透传原始字节，于是 Python 的文件系统
 #     解码会把它们变成代理转义（U+DC80..U+DCFF）。
 PUA_BASE = 0xEF00
-SUR_BASE = 0xDC00
 
 
 def has_raw_bytes(name):
@@ -1643,13 +1642,16 @@ def detect_mislabeled(path):
     return ""
 
 
-def probe_archive(path):
+def probe_archive(path, uid=None):
     """按文件头探测是否为可打开的压缩包；供打开文件与提交任务前校验。
 
     不依赖扩展名（这样无后缀文件也能正确识别）；无法识别时返回明确的中文提示，
-    让界面阻止对普通文件的打开/解压操作。
+    让界面阻止对普通文件的打开/解压操作。与列目录一致做读权限校验，避免
+    通过探测接口猜出他人目录下的压缩包是否存在及其格式。
     """
     path = safe_path(path, must_exist=True)
+    if acl_denied(path, uid):
+        raise ValueError("当前用户没有读取该文件的权限")
     if os.path.isdir(path):
         raise ValueError("这是一个文件夹，不是压缩包")
     fmt = detect_format(path)
@@ -2357,12 +2359,6 @@ def _snapshot_entries(root):
                 continue
             files[full] = (info.st_size, info.st_mtime_ns)
     return files, dirs
-
-
-def _snapshot_paths(root):
-    """记录目录树里所有已存在的绝对路径（字节形式），用于区分本次解压的新文件。"""
-    files, dirs = _snapshot_entries(root)
-    return set(files) | dirs
 
 
 def _reported_files(out):
@@ -3260,7 +3256,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/probe":
             try:
-                result = probe_archive(data.get("path"))
+                result = probe_archive(data.get("path"), uid)
             except Exception as exc:
                 error(self, 400, str(exc))
                 return

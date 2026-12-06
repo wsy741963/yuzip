@@ -39,17 +39,36 @@ let activeTab = '';
 function showTab(name) {
   const changed = activeTab !== name;
   activeTab = name;
-  for (const t of document.querySelectorAll('.tab')) {
+  const tabs = [...document.querySelectorAll('.tab')];
+  for (const t of tabs) {
     const on = t.dataset.tab === name;
     t.classList.toggle('active', on);
     t.setAttribute('aria-selected', on ? 'true' : 'false');
+    t.tabIndex = on ? 0 : -1;  // 只有当前标签进入 Tab 序列，方向键在组内切换。
   }
-  for (const p of document.querySelectorAll('.panel')) p.hidden = (p.id !== 'panel-' + name);
-  if (changed) window.scrollTo({ top: 0, behavior: 'smooth' });
+  for (const p of document.querySelectorAll('.panel')) {
+    const on = p.id === 'panel-' + name;
+    p.hidden = !on;
+    p.setAttribute('aria-hidden', on ? 'false' : 'true');
+  }
+  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (changed) window.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' });
   if (name === 'vault') loadVault();
   if (name === 'tasks') startMonitor();
 }
-for (const t of document.querySelectorAll('.tab')) t.onclick = () => showTab(t.dataset.tab);
+for (const t of document.querySelectorAll('.tab')) {
+  t.onclick = () => showTab(t.dataset.tab);
+  // 左右方向键在标签间循环切换，符合 tablist 的键盘约定。
+  t.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    const tabs = [...document.querySelectorAll('.tab')];
+    const i = tabs.indexOf(t);
+    const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+    e.preventDefault();
+    showTab(next.dataset.tab);
+    next.focus();
+  });
+}
 
 /* ---------- 状态 / 提示 ----------
    顶栏不再有「运行中」标志；连接状态只在任务监测页（#conn-status）显示。 */
@@ -105,12 +124,14 @@ function legacyCopy(text) {
 
 /* ---------- 密码输入框 ---------- */
 // 主动打开密码框；确认后只记录到会话，不写入密码库。
+let pwdTrigger = null;  // 打开密码框前的焦点元素，关闭后归还，键盘用户焦点不掉到页面根部。
 async function askPassword(desc, onOk, path, mode) {
   // 已有输入框打开时排队等待，而不是替换它。
   if (pending) { pendingQueue.push({ desc, onOk, path, mode }); return; }
   pending = onOk;
   pending._path = path || '';
   pending._mode = mode || 'extract';
+  if (!pendingQueue.length) pwdTrigger = document.activeElement;
   const archiveMode = pending._mode === 'archive';
   $('pwd-title').textContent = archiveMode ? '设置压缩密码' : '密码设置';
   $('pwd-input').placeholder = archiveMode ? '压缩密码' : '解压密码';
@@ -168,6 +189,8 @@ function closePrompt() {
   $('pwd-modal').hidden = true; pending = null;
   const next = pendingQueue.shift();
   if (next) askPassword(next.desc, next.onOk, next.path, next.mode);
+  // 没有下一个弹窗时把焦点还给触发它的控件；队列里的下一个会自己记录触发点。
+  else if (pwdTrigger && typeof pwdTrigger.focus === 'function') pwdTrigger.focus();
 }
 $('pwd-cancel').onclick = closePrompt;
 $('pwd-input').onkeydown = (e) => { if (e.key === 'Enter') $('pwd-ok').click(); };
@@ -196,6 +219,7 @@ $('pwd-ok').onclick = () => {
   // fn 可能已同步打开新输入框（密码被拒），别用队列里的下一个覆盖它。
   const next = pendingQueue.shift();
   if (next && !pending) askPassword(next.desc, next.onOk, next.path, next.mode);
+  else if (!pending && pwdTrigger && typeof pwdTrigger.focus === 'function') pwdTrigger.focus();
 };
 
 /* ---------- 密码库 ---------- */
@@ -909,8 +933,9 @@ $('archive-fmt').onchange = () => { syncArchiveFormatOptions(); syncArchiveButto
 let archivePwd = '';
 let archivePwdEnc = '';
 // 格式能力以 /api/config 返回的 archiveCapabilities 为准；后端还没回来时按相同的规则兜底。
-// 注意区分「能否设置密码」和「能否自定义密码编码」：所有格式都能设密码，
-// 只有 zip（自研 AES 写入器）支持自定义密码编码，其他格式的密码固定按 UTF-8 处理。
+// 注意区分「能否设置密码」和「能否自定义密码编码」：
+// 只有 7z 与 zip 能真正加密；其中只有 zip（自研 AES 写入器）支持自定义密码编码，
+// 7z 的密码固定按 UTF-8 处理。
 const ZIP_LIKE = ['zip','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
 const VOLUME_OK_FORMATS = ['7z','zip','tar.gz','tgz','tar.bz2','tbz2','tar.xz','txz','tar.zst','tzst','jar','whl','apk','epub','docx','xlsx','pptx','odt','ods','odp'];
 function formatCapabilities(fmt) {
@@ -1026,7 +1051,7 @@ $('parallel-limit').onchange = async () => {
 function renderTaskList() { refreshTasks(); }
 
 /* ---------- fnOS 文件选择器 ---------- */
-async function pickInto(target, directory, append, multiple) {
+async function pickInto(target, directory, multiple) {
   let picked;
   try {
     // 压缩源一次挑多个路径；其余场景仍是单选。
@@ -1037,8 +1062,7 @@ async function pickInto(target, directory, append, multiple) {
     return null;
   }
   if (picked && picked.length) {
-    const vals = append ? target.value.split(',').map(s => s.trim()).filter(Boolean) : [];
-    target.value = [...new Set([...vals, ...picked])].join(', ');
+    target.value = [...new Set(picked)].join(', ');
     // 选压缩源时和手工输入一样刷新来源列表与大小统计，否则 chips 不显示。
     const isSource = !!(target.id === 'src-path' || target.closest('#source-input'));
     if (isSource) {
@@ -1210,8 +1234,8 @@ for (const [btnId, target, isDir, multi] of [
 ]) {
   const btn = $(btnId);
   if (!btn) continue;
-  if (typeof app.pickFile === 'function' && btnId !== 'btn-pick-out') {
-    btn.onclick = () => pickInto(target, isDir, false, multi).then(p => {
+  if (typeof app.pickFile === 'function') {
+    btn.onclick = () => pickInto(target, isDir, multi).then(p => {
       // 只有原生选择器没打开时才退回内置浏览器；用户手动关闭就不再弹框。
       if (p === null) openBrowser(target, target.value, multi);
     });
@@ -1242,6 +1266,12 @@ for (const id of ['alert-modal', 'browse-modal', 'vault-edit-modal']) {
     else $('browse-cancel').click();
   });
 }
+
+// 页面标题跟随系统语言（窗口边框由 fnOS 用 i18n 名称显示，这里仅兜住浏览器标题）。
+try {
+  const lang = (navigator.language || '').toLowerCase();
+  if (!lang.startsWith('zh')) document.title = 'YuZip';
+} catch (e) { /* 取不到语言时保留默认标题 */ }
 
 loadConfig();
 initFromUrl();

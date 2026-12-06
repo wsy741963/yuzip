@@ -8,7 +8,7 @@
   --bg-sunken:#f8fafc;
   --ink:#0f172a;
   --ink-2:#334155;
-  --muted:#64748b;
+  --muted:#5f6d80;
   --line:#e2e8f0;
   --line-strong:#cbd5e1;
   /* 品牌色 */
@@ -441,7 +441,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 .browse-quick[hidden]{display:none}
 .browse-quick-label{font-size:12px;color:var(--muted)}
 .browse-quick-list{display:flex;flex-wrap:wrap;gap:6px}
-.browse-root{border:1px solid var(--line);background:var(--surface-2);color:var(--text);border-radius:999px;padding:6px 12px;font-size:12.5px;cursor:pointer;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.browse-root{border:1px solid var(--line);background:var(--bg-sunken);color:var(--ink);border-radius:999px;padding:6px 12px;font-size:12.5px;cursor:pointer;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .browse-root:hover{border-color:var(--accent);color:var(--accent)}
 .browse-crumb{
   font-size:12px;color:var(--muted);
