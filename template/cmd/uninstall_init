@@ -1,33 +1,31 @@
 #!/bin/bash
-# 卸载前脚本：先把用户在卸载向导中选择的「保留/删除数据」记下来，再停止服务。
-# 卸载向导的字段会按原名注入环境变量（例如 wizard_uninstall_action），
-# 但不同版本 fnOS 是否在卸载后回调中再次注入并不确定，因此这里额外落盘一份标记，
-# 供卸载后脚本（uninstall_callback）读取，避免「删数据」选择丢失。
+# 卸载前：记下向导的「保留/删除数据」选择再停服。
+# 部分版本卸载后不再注入该变量，故写入多个候选目录防丢失。
 set -u
 
-# 用户选择：keep=保留配置与数据，delete=彻底删除。缺省按保留处理，避免误删。
+# keep=保留，delete=彻底删除；缺省保留。
 ACTION="${wizard_uninstall_action:-keep}"
 [ "$ACTION" = "delete" ] || ACTION="keep"
 
-# 记录选择的文件。优先放配置目录（配置目录本身在「删除」分支才会被清空），
-# 其次放运行数据目录、临时目录；三者都不可写时仍可依赖环境变量传递。
-MARK=""
+# 每个候选目录都写一遍，平台可能在回调前清空其中一处。
+MARK_NAME=".YuZip-uninstall-action"
 for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}"; do
-  if [ -n "$d" ] && mkdir -p "$d" 2>/dev/null && touch "$d/.YuZip-uninstall-action" 2>/dev/null; then
-    MARK="$d/.YuZip-uninstall-action"
-    printf '%s\n' "$ACTION" > "$MARK" 2>/dev/null || MARK=""
-    break
+  [ -n "$d" ] || continue
+  if mkdir -p "$d" 2>/dev/null && printf '%s\n' "$ACTION" > "$d/$MARK_NAME" 2>/dev/null; then
+    continue
   fi
+  # 写不进去也不留旧标记。
+  rm -f "$d/$MARK_NAME" 2>/dev/null || true
 done
 
-# 卸载前先停服，避免进程仍在读写密码库、并行设置等文件。
+# 先停服，避免进程仍在写数据。
 if [ -x "${TRIM_APPDEST:-}/cmd/main" ]; then
   "${TRIM_APPDEST}/cmd/main" stop >/dev/null 2>&1 || true
 fi
 
-# 把标记本身的路径写进临时日志，方便排查卸载行为。
+# 排查用临时日志。
 if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
-  printf 'YuZip uninstall init: action=%s mark=%s\n' "$ACTION" "${MARK:-none}" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+  printf 'YuZip uninstall init: action=%s\n' "$ACTION" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
 fi
 
 exit 0

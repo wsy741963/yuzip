@@ -1,18 +1,17 @@
 #!/bin/bash
-# 卸载后脚本：按用户在向导中的选择处理配置与数据。
-# keep   = 保留密码库、并行设置等持久化数据，只清理运行态文件（socket、PID）。
-# delete = 连同配置目录、运行数据目录、用户数据目录一并清除。
+# 卸载后：按向导选择处理配置与数据（keep 只清运行态，delete 连数据目录）。
 set -u
 
-# 优先读取本次回调直接注入的向导变量；若平台未注入，再回退到卸载前脚本
-# 落盘的选择标记。缺省按保留处理，确保任何异常情况下都不会误删用户数据。
+MARK_NAME=".YuZip-uninstall-action"
+
+# 优先读本次注入的向导变量，否则回退到卸载前落盘的标记。
 ACTION="keep"
 if [ -n "${wizard_uninstall_action:-}" ]; then
   ACTION="${wizard_uninstall_action}"
 else
   for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}"; do
     [ -n "$d" ] || continue
-    MARK="$d/.YuZip-uninstall-action"
+    MARK="$d/$MARK_NAME"
     if [ -f "$MARK" ]; then
       read -r ACTION < "$MARK" 2>/dev/null || ACTION="keep"
       break
@@ -21,34 +20,43 @@ else
 fi
 [ "$ACTION" = "delete" ] || ACTION="keep"
 
-# 无论保留还是删除，运行态文件都应清理，避免下次安装残留旧 socket/PID。
-for d in "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}" "${TRIM_APPDEST:-}"; do
+# 变量未注入时用与 src/cmd-main 一致的默认值，绝不落到 /。
+SELF_DIR="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+APPDEST="${TRIM_APPDEST:-$SELF_DIR}"
+PKGVAR="${TRIM_PKGVAR:-/tmp/YuZip-var}"
+
+# 两种选择都清运行态文件（含自定义 SOCKET_PATH）。
+SOCKET_FILE="${SOCKET_PATH:-$APPDEST/app.sock}"
+for f in "$SOCKET_FILE" "$APPDEST/app.sock" "$PKGVAR/app.sock" "$PKGVAR/app.pid"; do
+  [ -n "$f" ] || continue
+  rm -f -- "$f" 2>/dev/null || true
+done
+for d in "${TRIM_PKGTMP:-}"; do
   [ -n "$d" ] || continue
-  rm -f "$d/app.sock" "$d/app.pid" 2>/dev/null || true
+  rm -f -- "$d/app.sock" "$d/app.pid" 2>/dev/null || true
 done
 
-# 判断目录是否确属本应用专属，防止环境变量异常时误删用户自己的文件。
-# fnOS 的实际布局为 /var/apps/{应用名} 及 /volN/@app{conf,data,home,temp}/{应用名}。
-# 用解析后的真实路径做精确匹配：末级目录必须是应用名，且父目录是应用系统目录。
+# 目录是否确属本应用：真实路径末级名与父目录都要匹配，防变量异常时误删。
+# fnOS 布局为 /var/apps/<应用名> 与 /volN/@app{conf,data,home,temp}/<应用名>。
 is_app_dir() {
-  local d="$1" real base parent
+  local d="$1" real base parent base_lower parent_lower
   [ -n "$d" ] || return 1
   real=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d")
   base=$(basename "$real")
   parent=$(dirname "$real")
-  # 统一转小写比较，兼容旧版本留下的不同大小写目录名。
   base_lower=$(printf '%s' "$base" | tr 'A-Z' 'a-z')
+  parent_lower=$(printf '%s' "$parent" | tr 'A-Z' 'a-z')
   case "$base_lower" in
     com.yu.yuzip|yuzip) ;;
     *) return 1 ;;
   esac
-  case "$parent" in
+  case "$parent_lower" in
     /var/apps|*/@appdata|*/@appconf|*/@apphome|*/@apptemp) return 0 ;;
     *) return 1 ;;
   esac
 }
 
-# 清空目录内容但不删除目录本身；逐个判断避免通配符无匹配时的歧义。
+# 清空目录内容，保留目录本身。
 clear_dir() {
   local d="$1" f
   [ -d "$d" ] || return 0
@@ -59,21 +67,21 @@ clear_dir() {
 }
 
 if [ "$ACTION" = "delete" ]; then
-  # 彻底删除：只清空确属本应用专属的目录，绝不触碰用户自己的文件。
-  for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGHOME:-}"; do
+  # 只清确属本应用的目录。
+  for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGHOME:-}" "${TRIM_PKGTMP:-}" "$APPDEST"; do
     if is_app_dir "$d"; then
       clear_dir "$d"
     fi
   done
 fi
 
-# 卸载前脚本落盘的选择标记已不再需要，无论哪种选择都清理掉。
+# 两种选择都清掉标记。
 for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}"; do
   [ -n "$d" ] || continue
-  rm -f "$d/.YuZip-uninstall-action" 2>/dev/null || true
+  rm -f "$d/$MARK_NAME" 2>/dev/null || true
 done
 
-# 记录卸载结果，便于排查。
+# 排查用临时日志。
 if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
   printf 'YuZip uninstall callback: action=%s\n' "$ACTION" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
 fi

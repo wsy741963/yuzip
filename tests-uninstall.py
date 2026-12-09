@@ -1,0 +1,188 @@
+"""卸载脚本回归测试（无需 fnOS，直接在本机 bash 跑 template/cmd 下两个脚本）。
+
+    python3 tests-uninstall.py
+
+覆盖：
+- 卸载前脚本把 keep/delete 选择写到所有候选目录（单点丢失修复）
+- 回调在向导变量缺失时能从残留标记读到 delete
+- delete 清理 TRIM_PKGTMP 与 APPDEST 回退密码库
+- is_app_dir 对目录名/父目录忽略大小写，且不会误删非应用目录
+- keep 保留密码库；运行态 socket/PID（含自定义 SOCKET_PATH）一律清理
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+INIT = os.path.join(HERE, "template", "cmd", "uninstall_init")
+CALLBACK = os.path.join(HERE, "template", "cmd", "uninstall_callback")
+ENV_KEYS = [
+    "wizard_uninstall_action", "TRIM_APPDEST", "TRIM_PKGETC", "TRIM_PKGVAR",
+    "TRIM_PKGHOME", "TRIM_PKGTMP", "TRIM_TEMP_LOGFILE", "SOCKET_PATH",
+]
+
+ok, fail = [], []
+
+
+def check(name, fn):
+    try:
+        result = fn()
+        ok.append(name)
+        print("PASS", name, "" if result is None else str(result)[:120])
+    except Exception as e:
+        fail.append((name, repr(e)))
+        print("FAIL", name, "->", repr(e)[:300])
+
+
+def run(script, **env):
+    e = os.environ.copy()
+    for key in ENV_KEYS:
+        e.pop(key, None)
+    e.update({k: str(v) for k, v in env.items()})
+    p = subprocess.run(["bash", script], env=e, capture_output=True, text=True)
+    assert p.returncode == 0, "脚本退出码 %s: %s" % (p.returncode, p.stderr)
+    return p
+
+
+def d(path):
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def touch(path, content="x"):
+    with open(path, "w") as f:
+        f.write(content)
+    return path
+
+
+def test_delete_choice_survives_etc_wipe():
+    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
+    try:
+        etc = d(root + "/@appconf/com.yu.yuzip")
+        var = d(root + "/@appdata/com.yu.yuzip")
+        tmp = d(root + "/@apptemp/com.yu.yuzip")
+        touch(var + "/passwords.json")
+        touch(tmp + "/stale.tmp")
+        run(INIT, wizard_uninstall_action="delete", TRIM_PKGETC=etc,
+            TRIM_PKGVAR=var, TRIM_PKGTMP=tmp)
+        mark = ".YuZip-uninstall-action"
+        assert all(os.path.exists(os.path.join(p, mark)) for p in (etc, var, tmp)), \
+            "选择标记必须写到所有候选目录"
+        # 模拟平台在回调前清空了配置目录中的标记，且回调未注入向导变量
+        os.unlink(etc + "/" + mark)
+        run(CALLBACK, TRIM_PKGETC=etc, TRIM_PKGVAR=var, TRIM_PKGTMP=tmp)
+        assert not os.path.exists(var + "/passwords.json"), "delete 必须清密码库"
+        assert not os.path.exists(tmp + "/stale.tmp"), "delete 必须清 PKGTMP"
+        assert not os.path.exists(etc + "/" + mark), "标记本身必须清掉"
+        return "多点标记 + PKGTMP 清理 + 向导变量缺失时回退"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+check("delete choice survives etc wipe", test_delete_choice_survives_etc_wipe)
+
+
+def test_keep_preserves_data_but_cleans_runtime():
+    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
+    try:
+        var = d(root + "/@appdata/com.yu.yuzip")
+        dest = d(root + "/cmd")  # 包内 cmd 目录的父目录不是应用系统目录
+        touch(var + "/passwords.json")
+        touch(var + "/info.log")
+        touch(var + "/app.pid")
+        touch(var + "/app.sock")
+        custom_socket = touch(root + "/custom.sock")
+        run(INIT, wizard_uninstall_action="keep", TRIM_PKGVAR=var)
+        run(CALLBACK, wizard_uninstall_action="keep", TRIM_PKGVAR=var,
+            TRIM_APPDEST=dest, SOCKET_PATH=custom_socket)
+        assert os.path.exists(var + "/passwords.json"), "keep 必须保留密码库"
+        assert os.path.exists(var + "/info.log"), "keep 必须保留日志"
+        assert not os.path.exists(var + "/app.pid"), "PID 文件必须清理"
+        assert not os.path.exists(var + "/app.sock"), "socket 必须清理"
+        assert not os.path.exists(custom_socket), "自定义 SOCKET_PATH 必须清理"
+        return "keep 保留数据、清理运行态"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+check("keep preserves data but cleans runtime", test_keep_preserves_data_but_cleans_runtime)
+
+
+def test_app_dir_case_insensitive_and_safe():
+    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
+    try:
+        mixed = d(root + "/@APPDATA/COM.YU.YUZIP")
+        foreign = d(root + "/mydata/com.yu.yuzip")
+        touch(mixed + "/passwords.json")
+        touch(foreign + "/passwords.json")
+        run(CALLBACK, wizard_uninstall_action="delete", TRIM_PKGVAR=mixed,
+            TRIM_PKGETC=foreign)
+        assert not os.path.exists(mixed + "/passwords.json"), \
+            "目录名/父目录大小写不同也应识别为应用目录"
+        assert os.path.exists(foreign + "/passwords.json"), \
+            "父目录不是应用系统目录时绝不能删用户文件"
+        return "is_app_dir 忽略大小写且不误删用户目录"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+check("app dir case-insensitive and safe", test_app_dir_case_insensitive_and_safe)
+
+
+def test_appdest_fallback_vault_cleaned():
+    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
+    try:
+        dest = d(root + "/@appdata/com.yu.yuzip")
+        touch(dest + "/passwords.json")
+        touch(dest + "/parallel.json")
+        run(CALLBACK, wizard_uninstall_action="delete", TRIM_APPDEST=dest)
+        assert not os.path.exists(dest + "/passwords.json"), \
+            "PKGVAR 未注入时回落到 APPDEST 的密码库必须清理"
+        assert not os.path.exists(dest + "/parallel.json"), "并行设置必须清理"
+        return "APPDEST 回退文件清理"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+check("appdest fallback vault cleaned", test_appdest_fallback_vault_cleaned)
+
+
+def test_init_writes_remaining_dirs_when_first_unwritable():
+    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
+    try:
+        etc_file = touch(root + "/etc_blocked")  # 不是目录，mkdir -p 会失败
+        var = d(root + "/@appdata/com.yu.yuzip")
+        tmp = d(root + "/@apptemp/com.yu.yuzip")
+        run(INIT, wizard_uninstall_action="delete", TRIM_PKGETC=etc_file,
+            TRIM_PKGVAR=var, TRIM_PKGTMP=tmp)
+        mark = ".YuZip-uninstall-action"
+        assert os.path.exists(var + "/" + mark) and os.path.exists(tmp + "/" + mark), \
+            "第一处不可写时仍应在其余目录落标记"
+        return "首目录不可写时其余目录仍落标记"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+check("init writes remaining dirs when first unwritable",
+      test_init_writes_remaining_dirs_when_first_unwritable)
+
+
+def test_missing_env_defaults_no_root_cleanup():
+    """脚本静态保护：目录变量缺失时有 cmd-main 同款默认值，且不会落到 /。"""
+    for path in (INIT, CALLBACK):
+        text = open(path, encoding="utf-8").read()
+        assert "set -u" in text
+    cb = open(CALLBACK, encoding="utf-8").read()
+    assert 'PKGVAR="${TRIM_PKGVAR:-/tmp/YuZip-var}"' in cb
+    assert 'APPDEST="${TRIM_APPDEST:-$SELF_DIR}"' in cb
+    assert '"${TRIM_PKGTMP:-}"' in cb and "$APPDEST" in cb
+    return "缺失环境变量有安全默认值"
+
+check("missing env defaults", test_missing_env_defaults_no_root_cleanup)
+
+print("\n%d pass, %d fail" % (len(ok), len(fail)))
+for n, e in fail:
+    print(" -", n, e)
+sys.exit(1 if fail else 0)

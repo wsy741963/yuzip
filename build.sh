@@ -15,7 +15,7 @@ VERSION=$(grep -E '^version' src/manifest | head -1 | cut -d= -f2 | tr -d ' ')
 SEVENZ_VER=26.06
 SDK_PKG=@trimjs/web-app
 SDK_VER=0.7.0
-# 内置 Python 运行时（python-build-standalone，纯标准库够用）。
+# 内置 Python 运行时。
 PYSTANDALONE_TAG=20261201
 PYSTANDALONE_VER=3.12.16
 
@@ -31,11 +31,11 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = "--clean" ]; then
   log "removing dist/"
-  rm -f dist/com.yu.yuzip-*.fpk dist/[Yy]u[Zz]ip-*.fpk
+  rm -f dist/com.yu.yuzip-*.fpk
 fi
 mkdir -p dist "$DEPS"
 
-# ---------------------------------------------------------------- 依赖
+# 依赖
 fetch_sevenz() {
   local arch=$1
   local tarball=$DEPS/7z-${SEVENZ_VER}-${arch}.tar.xz
@@ -66,8 +66,8 @@ fetch_sdk() {
   echo "$out/package/dist/index.js"
 }
 
-# 下载并裁剪自包含 Python 运行时，供 FPK 内置（去掉 install_dep_apps 依赖）。
-# 每个架构只能放对应平台的二进制，故 x86/arm 分别处理。
+# 下载并裁剪自包含 Python 运行时内置进 FPK，免 install_dep_apps。
+# 每个架构只能用对应平台二进制。
 fetch_python() {
   local arch=$1
   local tarball=$DEPS/python/cpython-${PYSTANDALONE_VER}+${PYSTANDALONE_TAG}-${arch}-unknown-linux-gnu-install_only_stripped.tar.gz
@@ -83,7 +83,7 @@ fetch_python() {
   if [ ! -x "$trimmed/bin/python3.12" ]; then
     mkdir -p "$raw"
     tar -xzf "$tarball" -C "$raw" --strip-components=1
-    # 裁剪脚本的进度输出走 stderr，避免污染命令替换返回的目录路径。
+    # 裁剪脚本进度走 stderr，避免污染命令替换的返回值。
     "$PY" tools/trim_python.py "$raw" "$trimmed" >&2
   fi
   echo "$trimmed"
@@ -105,9 +105,8 @@ if [ "${1:-}" = "--deps-only" ]; then
   exit 0
 fi
 
-# ---------------------------------------------------------------------- 暂存目录
-# stage-<arch>/ 是 fnpack 要求的项目布局（manifest、cmd/、config/、app/、
-# ICON*.PNG）。它在这里生成，不纳入 git 管理。
+# 暂存目录
+# stage-<arch>/ 是 fnpack 要求的布局，生成物不纳入 git。
 make_stage() {
   local st=$ROOT/stage-$1 platform=$2 sevenz=$3 pyruntime=$4
   local icondir=$ROOT/src/icons
@@ -116,11 +115,9 @@ make_stage() {
   rm -rf "$st"
   mkdir -p "$st"/{app/bin,app/ui/images,app/www/vendor,config,wizard}
   cp -R template/cmd "$st/cmd"
-  # 注意：不放 i18n/ 目录。manifest 字段用硬编码字面值；${common.*} 占位符
-  # + i18n/ 机制没有官方文档，且会导致 fnOS 手机 App 安装失败。
-  # 为兼容性起见，这里保持字面值。
+  # 不放 i18n/：manifest 用字面值，${common.*} 会致手机 App 安装失败。
   find "$st/cmd" -type f -exec chmod 755 {} +
-  # 卸载向导：让用户在卸载时选择「保留配置」还是「删除配置」。
+  # 卸载向导：选择保留或删除配置。
   install -m 644 template/wizard/uninstall "$st/wizard/uninstall"
 
   install -m 644 src/server.py        "$st/app/server.py"
@@ -136,8 +133,7 @@ make_stage() {
   install -m 755 "$sevenz/7zzs"             "$st/app/bin/7zzs"
   install -m 644 "$sevenz/License.txt"      "$st/app/bin/7z-License.txt"
 
-  # 内置 Python 运行时：fnpack 只打包 app/ 等已知目录，app/ 内容会在安装时
-  # 平铺到应用根目录，因此放到 app/runtime/，安装后即 $TRIM_APPDEST/runtime/。
+  # fnpack 只打包 app/ 等已知目录，安装后平铺为 $TRIM_APPDEST/runtime/。
   mkdir -p "$st/app/runtime"
   cp -R "$pyruntime"/bin "$pyruntime"/lib "$st/app/runtime/"
   find "$st/app/runtime" -type f -exec chmod 644 {} +
@@ -146,25 +142,21 @@ make_stage() {
   sed "s/^platform *=.*/platform              = $platform/" src/manifest > "$st/manifest"
   chmod 644 "$st/manifest"
 
-  # 图标不再由脚本生成：直接取 src/icons/ 下自备的静态图标（ICON.PNG=64px、
-  # ICON_256.PNG=256px 两个文件），拷到打包工具与运行时引用的 6 个固定位置
-  # （icon_64/icon_256 与 ICON 同尺寸，直接复制同源文件，不用准备 4 份）。
+  # 图标取自 src/icons/，拷到 4 个固定位置（app/www/images 副本无人引用）。
   install -m 644 "$icondir/ICON.PNG"        "$st/ICON.PNG"
   install -m 644 "$icondir/ICON_256.PNG"    "$st/ICON_256.PNG"
-  install -d "$st/app/ui/images" "$st/app/www/images"
+  install -d "$st/app/ui/images"
   install -m 644 "$icondir/ICON.PNG"        "$st/app/ui/images/icon_64.png"
   install -m 644 "$icondir/ICON_256.PNG"    "$st/app/ui/images/icon_256.png"
-  install -m 644 "$icondir/ICON.PNG"        "$st/app/www/images/icon_64.png"
-  install -m 644 "$icondir/ICON_256.PNG"    "$st/app/www/images/icon_256.png"
   find "$st" -name '.DS_Store' -print0 | xargs -0 rm -f
 }
 
 make_stage x86   x86   "$SEVENZ_X64"   "$PY_X64"
 make_stage arm   arm   "$SEVENZ_ARM64" "$PY_ARM64"
 
-# ---------------------------------------------------------------------- 构建
-# fnpack 会自动用 `fnpack cert import` 导入的证书签名。若未配置证书，
-# 则退回 --nosign（调试包）。设置 YUZIP_NOSIGN=1 可强制构建未签名包。
+# 构建
+# fnpack 自动用 cert import 的证书签名，无证书则退回 --nosign。
+# YUZIP_NOSIGN=1 强制未签名。
 CERT_STATUS=$("$FNPACK" cert status 2>&1 || true)
 if [ -n "${YUZIP_NOSIGN:-}" ] || printf '%s' "$CERT_STATUS" | grep -q "not configured"; then
   SIGN_OPT="--nosign"
@@ -178,7 +170,7 @@ build_one() {
   local st=$1 arch=$2
   rm -f ./*.fpk
   "$FNPACK" build -d "$st" $SIGN_OPT >/dev/null
-  # fnpack 用 appname 命名产物（com.yu.yuzip.fpk）；取实际生成的文件。
+  # fnpack 按 appname 命名产物，取实际生成的文件。
   local out
   out=$(ls -t ./*.fpk 2>/dev/null | head -1)
   [ -n "$out" ] && [ -s "$out" ] || die "fnpack produced no package for $arch"

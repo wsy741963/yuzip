@@ -9,7 +9,7 @@
 </head>
 <body>
 <div class="app">
-  <!-- 标题由 fnOS 窗口边框显示，页面内不重复。 -->
+  <!-- 标题由 fnOS 窗口边框显示 -->
   <header class="topbar">
     <nav class="tabs" role="tablist" aria-label="功能切换">
       <button class="tab active" data-tab="extract" id="tab-extract" role="tab" aria-controls="panel-extract" aria-selected="true">
@@ -29,7 +29,7 @@
         <span>密码库</span>
       </button>
     </nav>
-    <!-- 顶栏不再放「运行中」标志；连接状态只在任务监测页显示（#conn-status）。 -->
+    <!-- 连接状态只在任务监测页显示 -->
   </header>
 
   <main>
@@ -81,8 +81,8 @@
               </label>
             </div>
             <span class="check-pair">
-              <label class="check" title="与「自动重命名」二选一"><input type="checkbox" id="overwrite"> 覆盖已有文件（二选一）</label>
-              <label class="check" title="目标目录里已有同名文件时，把新解出的文件改名成「名字_1」，原文件保持不变；与「覆盖」二选一"><input type="checkbox" id="auto-rename"> 自动重命名</label>
+              <label class="check"><input type="checkbox" id="overwrite"> 覆盖已有文件</label>
+              <label class="check" title="目标目录里已有同名文件时，把新解出的文件改名成「名字_1」，原文件保持不变"><input type="checkbox" id="auto-rename"> 自动重命名</label>
             </span>
           </div>
           <button id="btn-extract" class="primary wide" disabled>开始解压</button>
@@ -135,9 +135,11 @@
             </span>
           </label>
         </div>
-        <div class="action-options ar-options">
-          <label class="check" title="与「自动重命名」二选一"><input type="checkbox" id="ar-overwrite"> 覆盖已有文件（二选一）</label>
-          <label class="check" title="输出文件已存在时，把新压缩包另存成「名字_1」，原有文件保持不变；与「覆盖」二选一"><input type="checkbox" id="ar-auto-rename"> 自动重命名</label>
+        <div class="ar-options">
+          <span class="check-pair">
+            <label class="check"><input type="checkbox" id="ar-overwrite"> 覆盖已有文件</label>
+            <label class="check" title="输出文件已存在时，把新压缩包另存成「名字_1」，原有文件保持不变"><input type="checkbox" id="ar-auto-rename"> 自动重命名</label>
+          </span>
         </div>
         <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
       </section>
@@ -149,7 +151,7 @@
         <div class="card-head">
           <div class="head-main"><h2>任务监测 <span class="hint" id="queue-info"></span></h2>
           <p class="conn-status" id="conn-status" hidden></p></div>
-          <!-- 操作按钮不能塞进 <small>：窄屏下 small 会被整体隐藏 -->
+          <!-- 操作按钮不能塞进 <small>，窄屏会隐藏 -->
           <div class="head-actions">
             <button id="btn-clear-tasks" class="ghost icon" type="button" title="清除已结束任务">清除已完成</button>
           </div>
@@ -161,7 +163,7 @@
               <option>5</option><option>6</option><option>8</option><option>12</option><option>16</option>
             </select>
           </label>
-          <span class="hint">同时运行的任务上限，超出的排队等待</span>
+          <span class="hint">7z、xz 等自身多线程格式的同时运行上限，超出的排队等待；zip、tar.gz 与解压按 CPU 核数自动并行</span>
         </div>
         <p class="empty-note" id="tasks-empty">还没有任务。解压或压缩开始后，进度会显示在这里，可以随时停止。</p>
         <div id="task-list" class="task-list"></div>
@@ -204,7 +206,7 @@
     <h3 id="pwd-title">密码设置</h3>
     <p class="muted" id="pwd-desc">该压缩包已加密，请输入解压密码。</p>
     <input id="pwd-input" type="password" placeholder="解压密码" autocomplete="off">
-    <!-- 密码库放在编码之前：最常用的是直接挑一条密码，编码只是补充项。 -->
+    <!-- 先密码库后编码：挑密码比改编码常用 -->
     <div class="pwd-saved" id="pwd-saved-wrap" hidden>
       <label>从密码库选择
         <select id="pwd-saved"></select>
