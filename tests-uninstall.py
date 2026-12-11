@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INIT = os.path.join(HERE, "template", "cmd", "uninstall_init")
@@ -46,6 +47,16 @@ def run(script, **env):
     return p
 
 
+@contextmanager
+def tmpdir():
+    """建临时目录，退出时清理；替代每个测试重复的 mkdtemp + try/finally。"""
+    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def d(path):
     os.makedirs(path, exist_ok=True)
     return path
@@ -58,8 +69,7 @@ def touch(path, content="x"):
 
 
 def test_delete_choice_survives_etc_wipe():
-    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
-    try:
+    with tmpdir() as root:
         etc = d(root + "/@appconf/com.yu.yuzip")
         var = d(root + "/@appdata/com.yu.yuzip")
         tmp = d(root + "/@apptemp/com.yu.yuzip")
@@ -77,16 +87,13 @@ def test_delete_choice_survives_etc_wipe():
         assert not os.path.exists(tmp + "/stale.tmp"), "delete 必须清 PKGTMP"
         assert not os.path.exists(etc + "/" + mark), "标记本身必须清掉"
         return "多点标记 + PKGTMP 清理 + 向导变量缺失时回退"
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 check("delete choice survives etc wipe", test_delete_choice_survives_etc_wipe)
 
 
 def test_keep_preserves_data_but_cleans_runtime():
-    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
-    try:
+    with tmpdir() as root:
         var = d(root + "/@appdata/com.yu.yuzip")
         dest = d(root + "/cmd")  # 包内 cmd 目录的父目录不是应用系统目录
         touch(var + "/passwords.json")
@@ -103,16 +110,13 @@ def test_keep_preserves_data_but_cleans_runtime():
         assert not os.path.exists(var + "/app.sock"), "socket 必须清理"
         assert not os.path.exists(custom_socket), "自定义 SOCKET_PATH 必须清理"
         return "keep 保留数据、清理运行态"
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 check("keep preserves data but cleans runtime", test_keep_preserves_data_but_cleans_runtime)
 
 
 def test_app_dir_case_insensitive_and_safe():
-    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
-    try:
+    with tmpdir() as root:
         mixed = d(root + "/@APPDATA/COM.YU.YUZIP")
         foreign = d(root + "/mydata/com.yu.yuzip")
         touch(mixed + "/passwords.json")
@@ -124,16 +128,13 @@ def test_app_dir_case_insensitive_and_safe():
         assert os.path.exists(foreign + "/passwords.json"), \
             "父目录不是应用系统目录时绝不能删用户文件"
         return "is_app_dir 忽略大小写且不误删用户目录"
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 check("app dir case-insensitive and safe", test_app_dir_case_insensitive_and_safe)
 
 
 def test_appdest_fallback_vault_cleaned():
-    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
-    try:
+    with tmpdir() as root:
         dest = d(root + "/@appdata/com.yu.yuzip")
         touch(dest + "/passwords.json")
         touch(dest + "/parallel.json")
@@ -142,16 +143,13 @@ def test_appdest_fallback_vault_cleaned():
             "PKGVAR 未注入时回落到 APPDEST 的密码库必须清理"
         assert not os.path.exists(dest + "/parallel.json"), "并行设置必须清理"
         return "APPDEST 回退文件清理"
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 check("appdest fallback vault cleaned", test_appdest_fallback_vault_cleaned)
 
 
 def test_init_writes_remaining_dirs_when_first_unwritable():
-    root = tempfile.mkdtemp(prefix="yuzip-uninst-")
-    try:
+    with tmpdir() as root:
         etc_file = touch(root + "/etc_blocked")  # 不是目录，mkdir -p 会失败
         var = d(root + "/@appdata/com.yu.yuzip")
         tmp = d(root + "/@apptemp/com.yu.yuzip")
@@ -161,8 +159,6 @@ def test_init_writes_remaining_dirs_when_first_unwritable():
         assert os.path.exists(var + "/" + mark) and os.path.exists(tmp + "/" + mark), \
             "第一处不可写时仍应在其余目录落标记"
         return "首目录不可写时其余目录仍落标记"
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
 
 
 check("init writes remaining dirs when first unwritable",
@@ -179,6 +175,7 @@ def test_missing_env_defaults_no_root_cleanup():
     assert 'APPDEST="${TRIM_APPDEST:-$SELF_DIR}"' in cb
     assert '"${TRIM_PKGTMP:-}"' in cb and "$APPDEST" in cb
     return "缺失环境变量有安全默认值"
+
 
 check("missing env defaults", test_missing_env_defaults_no_root_cleanup)
 

@@ -9,8 +9,8 @@
   --ink:#0f172a;
   --ink-2:#334155;
   --muted:#5f6d80;
-  --line:#e2e8f0;
-  --line-strong:#cbd5e1;
+  --line:#dbe3ee;
+  --line-strong:#94a3b8;
   /* 品牌色 */
   --accent:#2563eb;
   --accent-hover:#1d4ed8;
@@ -21,6 +21,7 @@
   --warn:#b45309;
   --danger:#dc2626;
   --danger-weak:#fef2f2;
+  --on-accent:#ffffff;
   /* 形状 */
   --r-sm:8px;
   --r-md:12px;
@@ -30,6 +31,7 @@
   --shadow-3:0 24px 60px rgba(15,23,42,.22);
   --ease:cubic-bezier(.2,.7,.3,1);
   --nav-h:0px;
+  color-scheme:light dark;
 }
 
 @media (prefers-color-scheme:dark){
@@ -40,8 +42,8 @@
     --ink:#e8eefb;
     --ink-2:#c2cddf;
     --muted:#8b9ab3;
-    --line:#243047;
-    --line-strong:#33415c;
+    --line:#3a4a66;
+    --line-strong:#64748b;
     --accent:#5b8cff;
     --accent-hover:#7aa2ff;
     --accent-weak:#18243c;
@@ -50,6 +52,7 @@
     --warn:#fbbf24;
     --danger:#f87171;
     --danger-weak:#2a1620;
+    --on-accent:#0b1220;
     --shadow-1:0 1px 2px rgba(0,0,0,.4);
     --shadow-2:0 4px 16px rgba(0,0,0,.45);
     --shadow-3:0 24px 60px rgba(0,0,0,.6);
@@ -58,6 +61,7 @@
 
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 body{
   margin:0;
   background:var(--bg);
@@ -145,9 +149,9 @@ input[type=text],input[type=password],select{
   transition:border-color .15s var(--ease),box-shadow .15s var(--ease);
 }
 input[type=text]:hover,input[type=password]:hover,select:hover{border-color:var(--muted)}
-input[type=text]:focus,input[type=password]:focus,select:focus{
-  outline:0;border-color:var(--accent);
-  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent);
+input[type=text]:focus-visible,input[type=password]:focus-visible,select:focus-visible{
+  outline:2px solid var(--accent);outline-offset:1px;
+  border-color:var(--accent);
 }
 input[type=text]{flex:1;min-width:180px}
 input::placeholder{color:var(--muted);opacity:.75}
@@ -160,6 +164,9 @@ label{
   font-size:12.5px;color:var(--muted);
   display:flex;flex-direction:column;gap:5px;min-width:0;
 }
+/* 输出文件等：标签在上、输入行在下，避免 label 包住浏览按钮污染可及名称。 */
+.field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.field > label{display:block}
 label.check{
   flex-direction:row;align-items:center;gap:7px;
   color:var(--ink-2);font-size:13px;cursor:pointer;
@@ -194,7 +201,7 @@ button:active{transform:translateY(.5px)}
 button.icon{padding:7px 10px;line-height:1}
 
 .primary{
-  background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;
+  background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600;
   box-shadow:0 1px 2px color-mix(in srgb,var(--accent) 40%,transparent);
 }
 .primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
@@ -219,8 +226,7 @@ button.icon{padding:7px 10px;line-height:1}
 }
 /* 输出文件独占整行。 */
 .open-actions label.grow{flex:1 1 100%;min-width:0}
-.muted{color:var(--muted);font-size:12px}
-.hint{color:var(--muted);font-size:12px}
+.muted,.hint{color:var(--muted);font-size:12px}
 
 /* 解压操作区。 */
 .action-bar{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
@@ -238,7 +244,7 @@ button.icon{padding:7px 10px;line-height:1}
   display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
   gap:12px;margin-top:14px;
 }
-.grid:first-of-type{margin-top:0}
+.grid{margin-top:0}
 /* 带浏览按钮的输入行独占整行，否则按钮换行。 */
 .grid label.grow{grid-column:1/-1}
 .grid label.check.inline{align-self:center;padding-top:14px}
@@ -256,12 +262,15 @@ button.icon{padding:7px 10px;line-height:1}
 .chip-name{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip-meta{font-size:11px;opacity:.8}
 .chip-x{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:24px;min-height:24px;
   cursor:pointer;font-weight:700;flex:none;
   opacity:.5;transition:opacity .15s,color .15s;
 }
 .chip-x:hover{opacity:1;color:var(--danger)}
 .chip.cant-volume{opacity:.55;border-style:dashed}
-.grid label.is-muted,.pw-picker.is-muted{opacity:.55}
+.grid label.is-muted,.pw-picker.is-muted,.field.is-muted{opacity:.62}
+.field.is-muted select{cursor:not-allowed}
 .grid label.is-muted select,.pw-picker.is-muted button{cursor:not-allowed}
 
 /* 不支持分卷时在下方加小字说明。 */
@@ -291,8 +300,8 @@ button.icon{padding:7px 10px;line-height:1}
 .file-name{flex:1;word-break:break-all;color:var(--ink);min-width:0}
 .file-name.folder{font-weight:600;color:var(--accent)}
 .tree-toggle{
-  flex:none;width:14px;cursor:pointer;color:var(--muted);
-  user-select:none;text-align:center;
+  flex:none;width:44px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;
+  cursor:pointer;color:var(--muted);user-select:none;text-align:center;
 }
 .tree-row .file-name{cursor:pointer}
 .file-name.folder::before{content:"▸ ";color:var(--accent)}
@@ -308,7 +317,6 @@ button.icon{padding:7px 10px;line-height:1}
 
 /* ---------- 进度 ---------- */
 .progress{height:6px;background:var(--line);border-radius:99px;overflow:hidden}
-#progress-bar{height:100%;width:0;background:var(--accent);transition:width .3s var(--ease)}
 pre{
   background:#0b1220;color:#cbd5e1;
   border:1px solid #1e293b;border-radius:var(--r-sm);
@@ -321,7 +329,7 @@ pre{
 /* ---------- 任务 ---------- */
 .badge{
   display:inline-block;min-width:17px;padding:0 5px;margin-left:2px;
-  border-radius:9px;background:var(--accent);color:#fff;
+  border-radius:9px;background:var(--accent);color:var(--on-accent);
   font-size:11px;line-height:17px;text-align:center;font-weight:700;
   vertical-align:1px;
 }
@@ -481,7 +489,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 @media (max-width:640px){
   :root{--nav-h:calc(58px + env(safe-area-inset-bottom))}
 
-  .app{padding:0 14px calc(var(--nav-h) + 20px)}
+  .app{padding:env(safe-area-inset-top,0) 14px calc(var(--nav-h) + 20px)}
 
   /* 底栏 fixed 脱离文档流；顶栏只清留白不能隐藏，否则连底栏一起藏。 */
   .topbar{padding-top:4px;padding-bottom:4px;margin-bottom:0;background:transparent;-webkit-backdrop-filter:none;backdrop-filter:none}
@@ -555,7 +563,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
     display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
     overflow:hidden;word-break:break-all;
   }
-  .file-row input[type=checkbox]{width:19px;height:19px}
+  .file-row input[type=checkbox]{width:24px;height:24px;min-width:24px;min-height:24px}
   .list-tools{gap:10px}
 
   .task-row{padding:12px}

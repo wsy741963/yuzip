@@ -6,25 +6,37 @@
 
 ![YuZip 图标](src/icons/ICON_256.PNG)
 
+## 界面
+
+桌面端：
+
+![桌面端界面](docs/screenshots/desktop.png)
+
+移动端：
+
+| 解压 | 任务监测 |
+|---|---|
+| <img src="docs/screenshots/mobile-extract.png" width="280"> | <img src="docs/screenshots/mobile-tasks.png" width="280"> |
+
 ## 特性
 
 | 特性 | 说明 |
 |---|---|
 | **原生文件关联** | `app/ui/config` 注册桌面入口 `com.yu.yuzip.Application` 与 `noDisplay` 的 `com.yu.yuzip.Open`（41 种扩展名）；右键「打开方式 → 雨压缩」即带 `?path=` 列出包内内容 |
-| **全格式解压** | 7z、ZIP/GZ/BZ2/XZ/ZST、RAR/RAR5、TAR 全家、ISO、CAB、ARJ、LZH、RPM、DEB、CPIO、WIM、MSI、CHM、NSIS、SquashFS、DMG 等 7-Zip 支持的全部格式 |
-| **分卷** | 读取 `.001`、`.z01`、`.part1.rar`；创建时可选 10 MB – 4 GB 分卷，结束时报告分卷数量 |
+| **全格式解压** | 7z、ZIP/GZ/BZ2/XZ/ZST、RAR/RAR5、TAR 全家、ISO、CAB、ARJ、LZH、RPM、DEB、CPIO、WIM、MSI、CHM、NSIS、SquashFS、DMG 等40+支持的格式 |
+| **分卷** | 读取 `.001`、`.z01`、`.part1.rar` 分卷；创建时可选 10 MB – 4 GB 分卷，结束时报告分卷数量 |
 | **覆盖 / 自动重命名** | 解压与压缩共用一套冲突策略：默认不动原文件，可勾「覆盖」替换或「自动重命名」另存「名字_1」（互斥）。压缩先写临时名、成功后整体替换，取消或失败原包完好 |
-| **压缩密码编码** | 加密 ZIP 可选密码编码（UTF-8 / GBK / BIG5 等）以兼容老工具；走自研 WinZip AES-256 写入器按所选编码派生密钥，常见工具均可打开（不支持分卷） |
-| **非 UTF-8 编码** | 探测并还原 7z / RAR / ZIP / TAR 的非 UTF-8 文件名（GBK / BIG5 / SHIFT-JIS / CP949 / CP437 / CP850 等），按原始字节匹配成员，并把磁盘上的乱码名改成可读中文；压缩端可选输出编码 |
-| **伪装包** | 「前面拼视频、后面才是真 ZIP」的包 7-Zip 会报「不是压缩包」：扫描定位真正的 ZIP 起点再解压，结束清理临时文件 |
-| **真实格式检测** | 按文件头识别 7z / ZIP / RAR / TAR / tar.gz 等，**无后缀、后缀写错的文件也能列出与解压**，列表页显示识别结果 |
-| **多线程** | `-mmt` 全流程多线程，可选 1/2/4/8/16 或自动 |
+| **压缩密码编码** | 加密 ZIP 可选密码编码（UTF-8 / GBK / BIG5 等）以兼容老工具；走自研 WinZip AES-256 写入器按所选编码派生密钥，非UTF-8编码密码均可打开 |
+| **非 UTF-8 编码** | 探测并还原 7z / RAR / ZIP / TAR 的非 UTF-8 文件名（GBK / BIG5 / SHIFT-JIS / CP949 / CP437 / CP850 等），按原始字节匹配成员，并把磁盘上的乱码名改成可读中文；压缩端可选压缩编码 |
+| **伪装包** | 「前面拼视频、后面才是真 ZIP」的包扫描定位真正的 ZIP 起点再解压，结束清理临时文件 |
+| **真实格式检测** | 按文件头识别 7z / ZIP / RAR / TAR / tar.gz 等，**无后缀、后缀写错的文件也能列出与解压** |
+| **多线程** | `-mmt` 全流程多线程，可选 1/2/4/8/16 或自动适配线程 |
 | **后台任务** | 压缩/解压跑在子线程，前端轮询进度与日志，可随时取消并清理半成品 |
-| **并行任务** | 任务页可设置同时运行的任务数（1–16，默认 3），超出的排队，设置自动保存 |
+| **并行任务** | 任务页可设置同时运行的任务数（1–16，默认 3），超出队列的排队，设置自动保存 |
 | **四页分离** | 顶部「解压 / 压缩 / 任务 / 密码库」四个标签页；任务页同时监测多个任务的进度与输出 |
-| **树状预览** | 树状目录可展开/折叠；勾选文件夹自动包含其下所有文件，半选状态直观，每项显示大小 |
+| **树状预览** | 树状目录可展开/折叠；勾选文件夹自动包含其下所有文件，状态直观并显示大小 |
 | **密码库** | 密码可保存、查看、修改、删除，需要时在弹窗里选用；按网关用户（`X-Trim-Userid`）隔离，落盘 `TRIM_PKGVAR/passwords.json`，权限 `0600` |
-| **按需要密码** | 只有真的报密码错误时才弹框，未加密的包全程不出现密码输入 |
+| **按需要密码** | 只有真的报密码错误时才弹框，未加密的包不出现密码输入 |
 | **卸载可选** | 卸载时可选择「保留配置和数据」（重装后继续用）或「删除所有配置和数据」 |
 | **安全** | 只接受 `/volN/...`，realpath 双侧校验，成员路径逐段过滤，按 uid 走 `trim.file.checkUserACL`，失败即拒 |
 
@@ -87,7 +99,7 @@ YUZIP_7Z=/path/to/7zz python3 tests-regress.py
 ## 项目结构
 
 ```
-src/                 唯一源码（改动只改这里）
+src/                 唯一源码
   server.py          后端：Unix Socket HTTP + 任务队列 + 7-Zip 调用 + 编码修复
   app.js index.html style.css   前端界面
   cmd-main           生命周期脚本模板（start/stop/status）
@@ -98,6 +110,7 @@ template/wizard/     卸载向导（选择保留/删除配置与数据）
 tools/trim_python.py 裁剪内置 Python 运行时
 build.sh             下载依赖 → 裁剪 Python → 生成 stage → 打包
 tests-regress.py     功能回归
+docs/screenshots/    README 界面截图（不参与打包）
 ```
 
 生成的 `stage-<arch>/` 就是 fnpack 认识的项目目录：

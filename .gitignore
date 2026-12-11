@@ -20,6 +20,7 @@ workdir/trimjs-web-app.tgz
 /tmp/
 *.log
 *.pid
+src/passwords.json.key
 
 # ---- python ----
 __pycache__/
