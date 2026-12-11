@@ -254,7 +254,8 @@ async function askPassword(desc, onOk, mode, onCancel) {
     pwdEncHint.textContent = archiveMode && !caps.passwordEncoding
       ? '非 ZIP 格式的密码固定按 UTF-8 处理，无需选择编码。'
       : '自研 AES 写入器，密码必须使用创建压缩包时使用的编码。';
-    pwdEncHint.hidden = !!(archiveMode && pwdEnc && pwdEnc.disabled);
+    // 与设置页 syncArchiveFormatOptions 同语义：编码可选时无需提示。
+    pwdEncHint.hidden = !!(archiveMode && caps && caps.passwordEncoding);
   }
   // 两种弹窗都显示「存入密码库」，勾选即按当前时间存。
   const saveWrap = $('pwd-save-wrap');

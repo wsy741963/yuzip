@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import struct
@@ -27,6 +28,7 @@ import urllib.parse
 import uuid
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 
 # 可选依赖，缺失时回退到内置的字节评分逻辑。
@@ -356,18 +358,31 @@ def browse_dirs(path, uid):
         names = sorted(os.listdir(real))
     except OSError as exc:
         raise ValueError("无法读取目录: %s" % exc)
+
+    def _visible(item):
+        name, child, is_dir = item
+        if acl_denied(child, uid, "read"):
+            return None
+        return {"name": name, "path": child, "dir": is_dir}
+
+    # ACL 查询是网络往返，大目录首次浏览串行会拖到数秒；小并发池摊平延迟。
+    todo = []
     for name in names:
         if name.startswith("."):
             continue
         child = os.path.join(real, name)
         try:
             is_dir = os.path.isdir(child)
-            is_file = os.path.isfile(child)
+            if not (is_dir or os.path.isfile(child)):
+                continue
         except OSError:
             continue
-        if not (is_dir or is_file) or acl_denied(child, uid, "read"):
-            continue
-        entries.append({"name": name, "path": child, "dir": is_dir})
+        todo.append((name, child, is_dir))
+    if len(todo) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(todo))) as pool:
+            entries = [e for e in pool.map(_visible, todo) if e]
+    else:
+        entries = [e for e in (_visible(t) for t in todo) if e]
     return {"path": real, "entries": entries}
 
 def safe_join(base, member):
@@ -533,6 +548,31 @@ def codepage_choices():
         {"value": "cp850", "label": "CP850（DOS 拉丁）"},
     ]
 
+# ACL 查询结果短 TTL 缓存：browse 大目录会对每个条目各做一次 unix-socket 往返，
+# 串行下千级条目要数秒且阻塞请求线程。只缓存读模式（写/删权限每次实时查询，收紧安全面）。
+ACL_CACHE_TTL = float(os.environ.get("YUZIP_ACL_CACHE_TTL", "10"))
+_ACL_CACHE = {}
+_ACL_CACHE_LOCK = threading.Lock()
+
+def _acl_cached(cache_key):
+    if ACL_CACHE_TTL <= 0:
+        return None
+    with _ACL_CACHE_LOCK:
+        hit = _ACL_CACHE.get(cache_key)
+        if hit is None:
+            return None
+        expires, value = hit
+        if expires <= time.monotonic():
+            _ACL_CACHE.pop(cache_key, None)
+            return None
+        return value
+
+def _acl_cache_store(cache_key, value):
+    if ACL_CACHE_TTL <= 0:
+        return
+    with _ACL_CACHE_LOCK:
+        _ACL_CACHE[cache_key] = (time.monotonic() + ACL_CACHE_TTL, value)
+
 def check_acl(path, uid, mode="read"):
     """为当前网关用户调用 trim.file.checkUserACL：True 允许、False 拒绝。
 
@@ -549,6 +589,12 @@ def check_acl(path, uid, mode="read"):
         # 缺网关注入的 uid，说明请求并非来自网关，拒绝。
         log("ACL check: missing X-Trim-Userid, denying")
         return False
+    # 读模式走缓存；缓存键含路径，每个条目独立。
+    cache_key = ("read", path, uid) if mode == "read" else None
+    if cache_key is not None:
+        cached = _acl_cached(cache_key)
+        if cached is not None:
+            return cached
     payload = {
         "reqId": str(int(time.time() * 1000)),
         "req": "trim.file.checkUserACL",
@@ -589,7 +635,10 @@ def check_acl(path, uid, mode="read"):
             log("ACL check: unexpected response shape, denying")
             return False
         key = {"read": "readable", "write": "writable", "delete": "deletable"}.get(mode, "readable")
-        return bool(data.get(key, False))
+        result = bool(data.get(key, False))
+        if cache_key is not None:
+            _acl_cache_store(cache_key, result)
+        return result
     except Exception as exc:
         # ACL 不可达必须拒绝，不能退化成所有人可读写。
         log("ACL check failed (%s), denying" % exc)
@@ -725,10 +774,43 @@ def _vault_key_bytes():
     _VAULT_KEY = key
     return key
 
+# 用户目录临时产物日志：.YuZip-over-/.YuZip-aes- 等建在输出/解压目录里，
+# /tmp 扫清扫不到；进程崩溃时 job["tempfiles"] 随进程消失，落一条日志到运行数据目录，
+# 启动清扫时按文件 mtime 兜底删除。每行一个路径（不含换行的常规路径）。
+TEMP_JOURNAL = os.environ.get("YUZIP_TEMP_JOURNAL", os.path.join(
+    os.environ.get("TRIM_PKGVAR") or tempfile.gettempdir(),
+    "tempfiles.journal"))
+_TEMP_JOURNAL_LOCK = threading.Lock()
+
+def _temp_journal_add(path):
+    try:
+        with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "a", encoding="utf-8") as fh:
+            fh.write(path + "\n")
+    except OSError:
+        pass
+
+def _temp_journal_remove(path):
+    """成功清理后从日志去掉对应行；路径不在日志里时不动文件。"""
+    try:
+        with _TEMP_JOURNAL_LOCK:
+            try:
+                with open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                return
+            rest = [ln for ln in lines if ln.rstrip("\n") != path]
+            if len(rest) == len(lines):
+                return
+            with open(TEMP_JOURNAL, "w", encoding="utf-8") as fh:
+                fh.writelines(rest)
+    except OSError:
+        pass
+
 def _unlink_quiet(path):
     """尽力删除；不存在或无权删除时静默忽略（清理路径不应盖过原始错误）。"""
     try:
         os.unlink(path)
+        _temp_journal_remove(path)
     except OSError:
         pass
 
@@ -896,18 +978,52 @@ def run7z(args, job=None, timeout=None, capture_log=True):
     cmd = [SEVENZ, args[0], "-y"] + args[1:]
     log("run: %s" % mask_secrets(cmd))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
-    # capture_log=False 时整段读取：逐行解析在 2 万条目时占 57% 耗时。
+    # capture_log=False 时整块读取：逐行解析在 2 万条目时占 57% 耗时。
+    # 仍用 Popen 而非 subprocess.run：要注册 job["proc"] 供 /api/cancel 终止，
+    # 并在等待期间轮询 cancelled，避免解压预扫（l -slt）阶段点停止无响应。
     if job is None or not capture_log:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                errors="surrogateescape")
+        if job is not None:
+            job["proc"] = proc
+        chunks = []
+        deadline = time.monotonic() + timeout
+
+        def _reader():
+            try:
+                while True:
+                    chunk = proc.stdout.read(1 << 16)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            except Exception:
+                pass
+
+        reader = threading.Thread(target=_reader, daemon=True)
+        reader.start()
         try:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True,
-                                  errors="surrogateescape", timeout=timeout)
+            while reader.is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                if job is not None and job.get("cancelled"):
+                    proc.kill()
+                    proc.wait()
+                    raise RuntimeError("任务已取消")
+                reader.join(timeout=min(0.5, remaining))
+            proc.wait(timeout=max(0.001, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
             # 异常字符串带完整 argv（含 -p明文密码），不能冒泡到 job["error"]。
             raise RuntimeError("7-Zip 处理超时（超过 %d 秒）" % timeout) from None
+        finally:
+            if job is not None:
+                job["proc"] = None
         if job is not None and job.get("cancelled"):
             raise RuntimeError("任务已取消")
-        return proc.returncode, proc.stdout
+        return proc.returncode, "".join(chunks)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True,
                             errors="surrogateescape", bufsize=1)
@@ -929,10 +1045,16 @@ def run7z(args, job=None, timeout=None, capture_log=True):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
+            # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，
+            # 轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
+            if job.get("cancelled"):
+                proc.kill()
+                proc.wait()
+                raise RuntimeError("任务已取消")
             try:
-                line = queue.get(timeout=remaining)
+                line = queue.get(timeout=min(0.5, remaining))
             except _queue.Empty:
-                raise subprocess.TimeoutExpired(cmd, timeout) from None
+                continue
             if line is None:
                 break
             line = line.rstrip("\r\n")
@@ -1006,10 +1128,13 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     _expired()
+                if job is not None and job.get("cancelled"):
+                    _kill_all()
+                    raise RuntimeError("任务已取消")
                 try:
-                    line = q.get(timeout=remaining)
+                    line = q.get(timeout=min(0.5, remaining))
                 except _queue.Empty:
-                    _expired()
+                    continue
                 if line is None:
                     break
                 line = line.rstrip("\r\n")
@@ -1726,7 +1851,10 @@ def list_jobs(uid=None):
     return views
 
 def worker(jid, fn, params):
-    job = JOBS[jid]
+    with JOBS_LOCK:
+        job = JOBS.get(jid)
+    if job is None:
+        return
     job["queued"] = False   # 已占用槽位，真正开始运行
     # 排队中被取消则不起子进程，覆盖「已出队未开始」竞态。
     if job.get("cancelled"):
@@ -2582,6 +2710,8 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                     # 否则失败会留下部分明文并毁掉原文件。
                     target_dir = os.path.dirname(target) or "."
                     fd, tmp_target = tempfile.mkstemp(prefix=".YuZip-aes-", dir=target_dir)
+                    job.setdefault("tempfiles", []).append(tmp_target)
+                    _temp_journal_add(tmp_target)
                     try:
                         with os.fdopen(fd, "wb") as dst:
                             while remaining > 0:
@@ -2613,6 +2743,7 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                         if written != usize or not crc_ok:
                             raise RuntimeError("成员 %s 的大小或 CRC 校验失败" % name)
                         os.replace(tmp_target, target)
+                        _temp_journal_remove(tmp_target)
                     except Exception:
                         # 校验失败或中断：丢临时文件，目标文件不动。
                         _unlink_quiet(tmp_target)
@@ -3186,22 +3317,6 @@ def _first_volume(out):
     first = out + ".001"
     return first if os.path.exists(first) else out
 
-def _unique_out_target(out):
-    """给冲突的输出名找不占用的新名字。
-
-    分卷时磁盘上只有 out.001 而无 out，故不能直接用 unique_target，要连分卷判断。
-    """
-    if not os.path.exists(_first_volume(out)):
-        return out
-    folder, name = os.path.split(out)
-    stem, ext = os.path.splitext(name)
-    number = 1
-    while True:
-        candidate = os.path.join(folder, "%s_%d%s" % (stem, number, ext))
-        if not os.path.exists(_first_volume(candidate)):
-            return candidate
-        number += 1
-
 # 进程内已占用的输出名（绝对路径）。所有任务都在本进程执行，内存集合足够。
 _CLAIMED_OUTPUTS = set()
 
@@ -3395,11 +3510,15 @@ def _do_archive_impl(job, params):
     if overwrite and not auto_rename:
         out = os.path.join(os.path.dirname(out) or ".",
                            ".YuZip-over-%s-%s" % (job["id"], os.path.basename(out)))
+        # 记入 tempfiles：失败/取消时 worker 兜底删除；成功路径已被改名替换，清理是空操作。
+        job.setdefault("tempfiles", []).append(out)
+        _temp_journal_add(out)
 
     def _finish(result):
         """收尾：覆盖模式把临时归档换成正式名字，并把说明挂上。"""
         if out != final_out:
             _promote_output(out, final_out)
+            _temp_journal_remove(out)
             result["output"] = final_out
         if note:
             result["note"] = note
@@ -3853,11 +3972,20 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "list":
                     items = vault_list(uid)
                 elif action == "save":
-                    is_new = vault_remember(uid, data.get("password"), data.get("label"))
+                    pwd = data.get("password")
+                    # API 边界校验类型：非字符串会让 _vault_enc 原样返回而明文落盘。
+                    if not isinstance(pwd, str) or not pwd:
+                        error(self, 400, "密码必须是非空字符串")
+                        return
+                    is_new = vault_remember(uid, pwd, data.get("label"))
                     items = vault_list(uid)
                     existed = not is_new
                 elif action == "update":
-                    if not vault_update(uid, data.get("id"), data.get("password"),
+                    pwd = data.get("password")
+                    if not isinstance(pwd, str) or not pwd:
+                        error(self, 400, "密码必须是非空字符串")
+                        return
+                    if not vault_update(uid, data.get("id"), pwd,
                                         data.get("label")):
                         error(self, 400, "没有找到要修改的密码条目")
                         return
@@ -3914,6 +4042,69 @@ def sweep_stale_tempfiles():
                     os.unlink(path)
             except OSError:
                 pass
+    _sweep_journal(cutoff)
+
+def _sweep_journal(cutoff):
+    """处理日志里的用户目录临时产物（.YuZip-over-/.YuZip-aes-）。
+
+    .YuZip-bak- 不入日志：回滚失败时备份要留给用户人工检查，不能被清扫自动删掉。
+    """
+    try:
+        with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+    kept = []
+    changed = False
+    for line in lines:
+        path = line.rstrip("\n")
+        if not path:
+            continue
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            changed = True   # 已不存在：正常清理过但日志未及删除，丢掉该行
+            continue
+        if mtime >= cutoff:
+            kept.append(line)
+            continue
+        changed = True
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    if changed:
+        try:
+            with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "w", encoding="utf-8") as fh:
+                fh.writelines(kept)
+        except OSError:
+            pass
+
+def _terminate_job_procs():
+    """停机时终结仍在运行的 7z 子进程，避免遗留孤儿进程继续写盘。"""
+    with JOBS_LOCK:
+        procs = []
+        for job in JOBS.values():
+            procs.extend(p for p in (job.get("procs") or []) if p)
+            if job.get("proc"):
+                procs.append(job["proc"])
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except Exception:
+            pass
+    for p in procs:
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
 
 def main():
     if not os.path.isfile(SEVENZ):
@@ -3926,11 +4117,17 @@ def main():
     server = UnixServer(SOCKET_PATH, Handler)
     os.chmod(SOCKET_PATH, SOCKET_MODE)
     log("serving %s on %s (www=%s, socket mode=%o)" % (GATEWAY_PREFIX, SOCKET_PATH, WWW_DIR, SOCKET_MODE))
+    # fnOS 的 stop 发 SIGTERM（cmd-main 等待 5 秒后才 SIGKILL）：转成 KeyboardInterrupt
+    # 走既有的优雅退出路径，给运行中任务几秒收尾时间。
+    def _on_sigterm(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        _terminate_job_procs()
         server.server_close()
         if os.path.exists(SOCKET_PATH):
             os.unlink(SOCKET_PATH)
