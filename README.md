@@ -87,14 +87,19 @@ fnpack cert status                  # 确认 Key/Cert 都在
 
 ## 测试
 
-`tests-regress.py` 有 153 项功能回归（各格式压缩/解压、分卷、密码、GBK 与非 UTF-8 文件名还原、
+`tests-regress.py` 功能回归（各格式压缩/解压、分卷、密码、GBK 与非 UTF-8 文件名还原、
 伪装 ZIP、真实格式检测、文件夹排序与大小、按成员解压、路径穿越与越界拒绝、密码库与按需弹框、
-SFX ZIP、分卷清理、覆盖与自动重命名、日志轮转与临时文件清理）。它不依赖 fnOS，任何平台的 7-Zip CLI 都能跑：
+SFX ZIP、分卷清理、覆盖与自动重命名、日志轮转与临时文件清理、解压体积上限与磁盘空间守卫）。
+它不依赖 fnOS，任何平台的 7-Zip CLI 都能跑（macOS 本机需设 `YUZIP_DEV_NO_ACL=1` 绕过网关 ACL）：
 
 ```bash
 YUZIP_7Z=/path/to/7zz python3 tests-regress.py
-# 可用 YUZIP_TMP 换测试目录；期望输出：153 pass, 0 fail（未装 zstd 时跳过 2 项）
+# 可用 YUZIP_TMP 换测试目录；期望输出：169 pass, 0 fail（未装 zstd 时跳过 2 项）
 ```
+
+解压体积上限默认 64 GiB，超限会弹窗询问是否继续；用户确认后仅绕过体积上限，压缩比异常与不安全路径仍会拦截。
+可用 `YUZIP_EXTRACT_MAX_BYTES` 覆盖阈值。解压前还会检查目标盘剩余空间，空间不足即中止并提示，
+预留量可用 `YUZIP_EXTRACT_FREE_MARGIN`（默认 512 MiB）调整。
 
 ## 项目结构
 

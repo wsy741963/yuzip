@@ -9,8 +9,8 @@
   --ink:#0f172a;
   --ink-2:#334155;
   --muted:#5f6d80;
-  --line:#dbe3ee;
-  --line-strong:#94a3b8;
+  --line:#e2e8f0;
+  --line-strong:#cbd5e1;
   /* 品牌色 */
   --accent:#2563eb;
   --accent-hover:#1d4ed8;
@@ -21,7 +21,6 @@
   --warn:#b45309;
   --danger:#dc2626;
   --danger-weak:#fef2f2;
-  --on-accent:#ffffff;
   /* 形状 */
   --r-sm:8px;
   --r-md:12px;
@@ -31,7 +30,6 @@
   --shadow-3:0 24px 60px rgba(15,23,42,.22);
   --ease:cubic-bezier(.2,.7,.3,1);
   --nav-h:0px;
-  color-scheme:light dark;
 }
 
 @media (prefers-color-scheme:dark){
@@ -42,8 +40,8 @@
     --ink:#e8eefb;
     --ink-2:#c2cddf;
     --muted:#8b9ab3;
-    --line:#3a4a66;
-    --line-strong:#64748b;
+    --line:#243047;
+    --line-strong:#33415c;
     --accent:#5b8cff;
     --accent-hover:#7aa2ff;
     --accent-weak:#18243c;
@@ -52,7 +50,6 @@
     --warn:#fbbf24;
     --danger:#f87171;
     --danger-weak:#2a1620;
-    --on-accent:#0b1220;
     --shadow-1:0 1px 2px rgba(0,0,0,.4);
     --shadow-2:0 4px 16px rgba(0,0,0,.45);
     --shadow-3:0 24px 60px rgba(0,0,0,.6);
@@ -143,17 +140,19 @@ body{
 
 /* ---------- 表单控件 ---------- */
 input,select,button{font:inherit;color:var(--ink);font-family:inherit}
-input[type=text],input[type=password],select{
+input[type=text],input[type=password],input[type=number],select{
   border:1px solid var(--line-strong);border-radius:var(--r-sm);
   padding:8px 11px;background:var(--bg-elev);
   transition:border-color .15s var(--ease),box-shadow .15s var(--ease);
 }
-input[type=text]:hover,input[type=password]:hover,select:hover{border-color:var(--muted)}
-input[type=text]:focus-visible,input[type=password]:focus-visible,select:focus-visible{
-  outline:2px solid var(--accent);outline-offset:1px;
-  border-color:var(--accent);
+input[type=text]:hover,input[type=password]:hover,input[type=number]:hover,select:hover{border-color:var(--muted)}
+input[type=text]:focus,input[type=password]:focus,input[type=number]:focus,select:focus{
+  outline:0;border-color:var(--accent);
+  box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 16%,transparent);
 }
-input[type=text]{flex:1;min-width:180px}
+input[type=text],input[type=number]{flex:1;min-width:180px}
+#volume-custom input[type=number]{min-width:90px;width:110px}
+#volume-custom select{min-width:64px;width:auto}
 input::placeholder{color:var(--muted);opacity:.75}
 input[type=checkbox]{
   width:16px;height:16px;flex:none;cursor:pointer;accent-color:var(--accent);
@@ -201,7 +200,7 @@ button:active{transform:translateY(.5px)}
 button.icon{padding:7px 10px;line-height:1}
 
 .primary{
-  background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600;
+  background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;
   box-shadow:0 1px 2px color-mix(in srgb,var(--accent) 40%,transparent);
 }
 .primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
@@ -244,7 +243,7 @@ button.icon{padding:7px 10px;line-height:1}
   display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
   gap:12px;margin-top:14px;
 }
-.grid{margin-top:0}
+.grid:first-of-type{margin-top:0}
 /* 带浏览按钮的输入行独占整行，否则按钮换行。 */
 .grid label.grow{grid-column:1/-1}
 .grid label.check.inline{align-self:center;padding-top:14px}
@@ -262,14 +261,12 @@ button.icon{padding:7px 10px;line-height:1}
 .chip-name{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip-meta{font-size:11px;opacity:.8}
 .chip-x{
-  display:inline-flex;align-items:center;justify-content:center;
-  min-width:24px;min-height:24px;
   cursor:pointer;font-weight:700;flex:none;
   opacity:.5;transition:opacity .15s,color .15s;
 }
 .chip-x:hover{opacity:1;color:var(--danger)}
 .chip.cant-volume{opacity:.55;border-style:dashed}
-.grid label.is-muted,.pw-picker.is-muted,.field.is-muted{opacity:.62}
+.grid label.is-muted,.pw-picker.is-muted,.field.is-muted{opacity:.55}
 .field.is-muted select{cursor:not-allowed}
 .grid label.is-muted select,.pw-picker.is-muted button{cursor:not-allowed}
 
@@ -300,8 +297,8 @@ button.icon{padding:7px 10px;line-height:1}
 .file-name{flex:1;word-break:break-all;color:var(--ink);min-width:0}
 .file-name.folder{font-weight:600;color:var(--accent)}
 .tree-toggle{
-  flex:none;width:44px;min-height:44px;display:inline-flex;align-items:center;justify-content:center;
-  cursor:pointer;color:var(--muted);user-select:none;text-align:center;
+  flex:none;width:14px;cursor:pointer;color:var(--muted);
+  user-select:none;text-align:center;
 }
 .tree-row .file-name{cursor:pointer}
 .file-name.folder::before{content:"▸ ";color:var(--accent)}
@@ -329,7 +326,7 @@ pre{
 /* ---------- 任务 ---------- */
 .badge{
   display:inline-block;min-width:17px;padding:0 5px;margin-left:2px;
-  border-radius:9px;background:var(--accent);color:var(--on-accent);
+  border-radius:9px;background:var(--accent);color:#fff;
   font-size:11px;line-height:17px;text-align:center;font-weight:700;
   vertical-align:1px;
 }
@@ -489,7 +486,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
 @media (max-width:640px){
   :root{--nav-h:calc(58px + env(safe-area-inset-bottom))}
 
-  .app{padding:env(safe-area-inset-top,0) 14px calc(var(--nav-h) + 20px)}
+  .app{padding:0 14px calc(var(--nav-h) + 20px)}
 
   /* 底栏 fixed 脱离文档流；顶栏只清留白不能隐藏，否则连底栏一起藏。 */
   .topbar{padding-top:4px;padding-bottom:4px;margin-bottom:0;background:transparent;-webkit-backdrop-filter:none;backdrop-filter:none}
@@ -526,7 +523,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
   button{min-height:44px;padding:11px 16px}
   .tab{min-height:auto}
   button.icon{min-height:38px;padding:7px 11px}
-  input[type=text],input[type=password],select{
+  input[type=text],input[type=password],input[type=number],select{
     min-height:44px;padding:11px 12px;
     font-size:16px; /* 16px 可防止 iOS 聚焦时自动放大页面 */
   }
@@ -563,7 +560,7 @@ button.danger:hover{background:var(--danger-weak);border-color:var(--danger)}
     display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
     overflow:hidden;word-break:break-all;
   }
-  .file-row input[type=checkbox]{width:24px;height:24px;min-width:24px;min-height:24px}
+  .file-row input[type=checkbox]{width:19px;height:19px}
   .list-tools{gap:10px}
 
   .task-row{padding:12px}

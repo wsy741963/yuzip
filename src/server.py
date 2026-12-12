@@ -79,6 +79,8 @@ STAT_MAX_FILES = 100000
 # 解压容量上限，防止压缩炸弹写满磁盘（可用环境变量覆盖）。
 EXTRACT_MAX_BYTES = int(os.environ.get("YUZIP_EXTRACT_MAX_BYTES", str(64 * 1024 ** 3)))
 EXTRACT_MAX_RATIO = int(os.environ.get("YUZIP_EXTRACT_MAX_RATIO", "2000"))
+# 解压前预留的磁盘空间：可用空间须大于「解压体积 + 该预留」才放行。
+EXTRACT_FREE_MARGIN = int(os.environ.get("YUZIP_EXTRACT_FREE_MARGIN", str(512 * 1024 ** 2)))
 
 # 任务并行
 # 最多并行 get_parallel() 个 heavy 任务，其余排队；上限可持久化。
@@ -655,6 +657,30 @@ def nearest_existing(path):
             return cur
         cur = parent
     return cur
+
+def _check_free_space(dest, need_bytes, job=None):
+    """解压前检查目标盘剩余空间，不足则中止并给出明确提示。
+
+    need_bytes 是预估的解压后总体积；再加一层预留空间给文件系统元数据与
+    并发写入。取目标目录最近的存在祖先所在分区的 statvfs，兼容 dest 尚不存在
+    的情况。statvfs 不可用（Windows 等）时不阻断，交给后续写入报错。
+    """
+    try:
+        st = os.statvfs(nearest_existing(dest))
+    except (AttributeError, OSError):
+        return
+    free = st.f_bavail * st.f_frsize   # 非 root 可用空间才算数
+    need = need_bytes + EXTRACT_FREE_MARGIN
+    if free >= need:
+        return
+    def _gib(n):
+        return "%.1f GiB" % (n / (1024.0 ** 3))
+    msg = ("目标磁盘剩余空间不足：需要约 %s（含 %s 预留），当前仅剩 %s，"
+           "已中止解压，请先清理磁盘或更换输出目录"
+           % (_gib(need), _gib(EXTRACT_FREE_MARGIN), _gib(free)))
+    if job is not None:
+        job["log"].append(msg)
+    raise ExtractLimitExceeded(msg)
 
 def acl_denied(path, uid, mode="read"):
     """网关 ACL 返回 false 时是否真该拦。
@@ -1718,10 +1744,12 @@ def _tar_list_pipeline(job, path):
         raise RuntimeError("任务已取消")
     return out
 
-def _check_archive_members(entries, total, link_getter, unsafe_message="归档包含不安全的成员路径或链接，已拒绝解压"):
+def _check_archive_members(entries, total, link_getter, size_confirmed=False,
+                           unsafe_message="归档包含不安全的成员路径或链接，已拒绝解压"):
     """体积守卫共用的成员判定：拒绝绝对路径/.. /链接成员，累加非目录成员的 Size。
 
     link_getter(entry) 返回成员是否为链接；不同 listing 的链接字段不同。
+    体积超限时：未确认则抛 SizeConfirmRequired 等用户拍板；已确认则放行（压缩比、路径守卫不受影响）。
     """
     for e in entries:
         raw = e.get("Path") or ""
@@ -1735,13 +1763,12 @@ def _check_archive_members(entries, total, link_getter, unsafe_message="归档�
             total += int(float(e.get("Size", 0) or 0))
         except (TypeError, ValueError):
             pass
-    if total > EXTRACT_MAX_BYTES:
-        raise ExtractLimitExceeded(
-            "解压后体积超过上限（%d MiB），已中止" % (EXTRACT_MAX_BYTES // 1024 // 1024))
+    if not size_confirmed and total > EXTRACT_MAX_BYTES:
+        raise SizeConfirmRequired(total)
     return total
 
-def _archive_size_guard(zpath, job=None, password=None, forced_type=None):
-    """7z 主路径解压前用 l -slt 预估总解压体积，超过上限直接拒绝。
+def _archive_size_guard(zpath, job=None, password=None, forced_type=None, size_confirmed=False):
+    """7z 主路径解压前用 l -slt 预估总解压体积，超过上限时按确认状态拒绝或放行。
 
     同时扫描成员路径：拒绝 ..、绝对路径与链接成员，防止路径穿越和链接逃逸。
     返回 (总体积, 成员条目列表)，供上层统计归档内文件总数以识别同名冲突。
@@ -1756,10 +1783,11 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None):
     entries = parse_7z_listing(out)
     # 列不出成员时不阻断，交给后续解压命令报错。
     total = _check_archive_members(
-        entries, 0, lambda e: bool(e.get("LinkTarget")) or "L" in (e.get("Attributes", "") or "").split())
+        entries, 0, lambda e: bool(e.get("LinkTarget")) or "L" in (e.get("Attributes", "") or "").split(),
+        size_confirmed=size_confirmed)
     return total, entries
 
-def _tar_stream_size_guard(path, job=None):
+def _tar_stream_size_guard(path, job=None, size_confirmed=False):
     """tar.gz/tar.bz2/tar.xz 等单流归档解压前的体积与链接防护。
 
     gzip 头部的 ISIZE 只有低 32 位可靠（mod 2^32），仅作为快速否决；
@@ -1768,7 +1796,7 @@ def _tar_stream_size_guard(path, job=None):
     估值失败时不阻断，交给后续解压命令报错；真正的链接防护还由 -snl -snh 兜底。
     """
     total = 0
-    # gzip 流可直接读尾部 ISIZE 做一次快速拒绝（膨胀超过 4 GiB 时必然触发）。
+    # gzip 流可直接读尾部 ISIZE 做一次快速否决（膨胀超过 4 GiB 时必然触发）。
     try:
         import struct
         with open(path, "rb") as fh:
@@ -1776,10 +1804,9 @@ def _tar_stream_size_guard(path, job=None):
             if head == b"\x1f\x8b":
                 fh.seek(-4, os.SEEK_END)
                 isize = struct.unpack("<I", fh.read(4))[0]
-                if isize > EXTRACT_MAX_BYTES:
-                    raise ExtractLimitExceeded(
-                        "解压后体积超过上限（%d MiB），已中止" % (EXTRACT_MAX_BYTES // 1024 // 1024))
-    except ExtractLimitExceeded:
+                if not size_confirmed and isize > EXTRACT_MAX_BYTES:
+                    raise SizeConfirmRequired(isize)
+    except SizeConfirmRequired:
         raise
     except OSError:
         pass
@@ -1790,7 +1817,8 @@ def _tar_stream_size_guard(path, job=None):
     # 返回条目数供上层统计归档文件数、识别被跳过的同名冲突。
     total = _check_archive_members(entries, 0, lambda e: bool(
         e.get("Symbolic Link") or e.get("Hard Link")
-        or "L" in (e.get("Attributes", "") or "").split()))
+        or "L" in (e.get("Attributes", "") or "").split()),
+        size_confirmed=size_confirmed)
     return total, entries
 
 # 任务管理
@@ -1839,6 +1867,8 @@ def job_view(jid, uid=None):
             "elapsed": round((job.get("finished") or time.time()) - job.get("started", 0), 1),
             # 需要密码时置位，界面据此弹输入框而非报错。
             "needPassword": job.get("needPassword", False),
+            # 体积超限时置位，界面据此弹确认框让用户决定是否继续解压。
+            "needConfirm": job.get("needConfirm", False),
         }
 
 def list_jobs(uid=None):
@@ -1873,6 +1903,11 @@ def worker(jid, fn, params):
         job["error"] = str(exc)
         job["needPassword"] = True
         log("job %s needs password" % jid)
+    except SizeConfirmRequired as exc:
+        job["error"] = str(exc)
+        job["needConfirm"] = True
+        job["result"] = {"sizeBytes": exc.size_bytes}
+        log("job %s needs size confirm" % jid)
     except Exception as exc:
         if job.get("cancelled"):
             job["error"] = "任务已取消"
@@ -1948,6 +1983,10 @@ def job_queue_info():
 
 # 操作
 
+# MP4 头伪装 ZIP 时，从文件头往后有界扫描 PK 魔数的上限（16 MiB）。
+MP4_ZIP_SCAN_LIMIT = 16 * 1024 * 1024
+
+
 def zip_prefix_offset(path):
     """返回 ZIP 在文件中的起始偏移；按 (大小, mtime) 缓存，避免同一文件反复读尾部。"""
     try:
@@ -1979,23 +2018,51 @@ def _zip_prefix_offset_uncached(path):
             size = f.tell()
             if size < 22:
                 return -1
+            # 第一优先：从 EOCD 反推 ZIP 起点，能精确定位长前缀或自解压包。
             tail = min(size, 65557)  # 64 KiB + EOCD 大小
             f.seek(size - tail)
             data = f.read()
             idx = data.rfind(b"PK\x05\x06")
-            if idx < 0 or idx + 22 > len(data):
-                return -1
-            eocd_abs = size - tail + idx
-            cd_size, cd_off = struct.unpack_from("<II", data, idx + 12)
-            if cd_size == 0xFFFFFFFF or cd_off == 0xFFFFFFFF:  # ZIP64 —— 不处理
-                return -1
-            prefix = eocd_abs - cd_size - cd_off
-            if prefix < 0 or prefix >= size:
-                return -1
-            f.seek(prefix)
-            if f.read(4) not in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
-                return -1
-            return prefix
+            if idx >= 0 and idx + 22 <= len(data):
+                eocd_abs = size - tail + idx
+                cd_size, cd_off = struct.unpack_from("<II", data, idx + 12)
+                if cd_size != 0xFFFFFFFF and cd_off != 0xFFFFFFFF:  # ZIP64 另走回退
+                    prefix = eocd_abs - cd_size - cd_off
+                    if 0 <= prefix < size:
+                        f.seek(prefix)
+                        if f.read(4) in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+                            return prefix
+            # 回退：MP4/MOV/HEIC 等 ISO BMFF 头伪装（如 .mp4 实为 ZIP）。
+            # 这类文件把 ZIP 藏在伪造的 ftyp/free box 之后，EOCD 的偏移
+            # 也可能被改写，EOCD 反推会失败；此时从头部有界扫描 PK 本地头。
+            # 先确认尾部确有 EOCD，避免普通 MP4 里的偶然 PK 字节被误判成 ZIP。
+            f.seek(0)
+            head = f.read(64)
+            if len(head) >= 12 and head[4:8] == b"ftyp" and b"PK\x05\x06" in data:
+                # 从头重新扫描：上面读 head 已把指针推到偏移 64，
+                # 不重置会错过紧随 ftyp/free 之后的 PK 本地头。
+                f.seek(0)
+                limit = min(size, MP4_ZIP_SCAN_LIMIT)
+                block = 1024 * 1024
+                overlap = 3
+                prev_tail = b""
+                pos = 0
+                while pos < limit:
+                    chunk = f.read(min(block, limit - pos))
+                    if not chunk:
+                        break
+                    data2 = prev_tail + chunk
+                    base = pos - len(prev_tail)
+                    hit = data2.find(b"PK\x03\x04")
+                    if hit < 0:
+                        hit = data2.find(b"PK\x05\x06")
+                    if hit < 0:
+                        hit = data2.find(b"PK\x07\x08")
+                    if hit >= 0:
+                        return base + hit
+                    prev_tail = data2[-overlap:]
+                    pos += len(chunk)
+        return -1
     except Exception:
         return -1
 
@@ -2128,11 +2195,17 @@ def rar_prefix_offset(path):
     return -1
 
 def sfx_archive_path(path, job):
-    """统一处理 ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型。"""
+    """统一处理 ZIP / RAR 自解压包：返回 7-Zip 能直接识别的归档路径和类型。
+
+    带前缀的 ZIP（自解压头、伪装成 MP4 等）7-Zip 和 Python zipfile 都能
+    直接识别，不必像 RAR 那样复制整个文件剥掉前缀——大文件复制会带来数秒
+    到数十秒的卡顿。这里保留探测与格式提示，但直接把原路径交给下游。
+    """
     fmt = detect_format(path)
     if fmt == "zip":
         if zip_prefix_offset(path) > 0:
-            return _strip_archive_prefix(path, job, zip_prefix_offset(path), ".zip", "ZIP"), "zip"
+            # 不再剥前缀：7-Zip 能自行补偿 ZIP 内部偏移，zipfile 也支持前置数据。
+            return path, "zip"
         return path, ""
     if fmt in ("rar", "rar5"):
         offset = rar_prefix_offset(path)
@@ -2297,24 +2370,44 @@ def do_list(job, params):
 class ExtractLimitExceeded(RuntimeError):
     """解压后体积或压缩比超过上限。"""
 
+def _human_bytes(n):
+    """把字节数转成易读的体积文本，用于体积超限提醒。"""
+    v = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if v < 1024 or unit == "TiB":
+            return "%.1f %s" % (v, unit) if unit != "B" else "%d B" % int(v)
+        v /= 1024
+
+class SizeConfirmRequired(RuntimeError):
+    """解压体积超过上限，等待用户确认是否继续；携带估算体积供界面展示。"""
+    def __init__(self, size_bytes):
+        self.size_bytes = size_bytes
+        super().__init__("解压后体积约 %s，超过 %s 上限，已暂停。是否继续解压？"
+                         % (_human_bytes(size_bytes), _human_bytes(EXTRACT_MAX_BYTES)))
+
 def _extract_guard(state, plain_bytes, packed_bytes):
     """累计解出字节与压缩比，超限立即中止，防止压缩炸弹写满磁盘。
 
     packed 口径是每个成员只累加一次 compress_size（由调用方传 0 表示已计入）。
+    state["size_confirmed"] 为真时跳过体积上限（用户已确认），压缩比守卫仍保留。
     """
     if packed_bytes:
         state["packed"] += packed_bytes
     state["plain"] += plain_bytes
-    if state["plain"] > EXTRACT_MAX_BYTES:
-        raise ExtractLimitExceeded(
-            "解压后体积超过上限（%d MiB），已中止" % (EXTRACT_MAX_BYTES // 1024 // 1024))
+    if not state.get("size_confirmed") and state["plain"] > EXTRACT_MAX_BYTES:
+        raise SizeConfirmRequired(state["plain"])
     if state["packed"] > 0 and state["plain"] > state["packed"] * EXTRACT_MAX_RATIO:
         raise ExtractLimitExceeded("压缩比异常（疑似压缩炸弹），已中止")
 
 def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True,
-                            auto_rename=False):
+                            auto_rename=False, size_confirmed=False):
     """用 Python 解压旧式编码的 ZIP，并修复成员名称。"""
     os.makedirs(dest, exist_ok=True)
+    with zipfile.ZipFile(path) as _zf:
+        _need = sum(i.file_size for i in _zf.infolist() if not i.is_dir())
+    if not size_confirmed and _need > EXTRACT_MAX_BYTES:
+        raise SizeConfirmRequired(_need)
+    _check_free_space(dest, _need, job=job)
     wanted = None
     if members:
         # 原始 7-Zip 名称与修复后名称都接受。
@@ -2324,7 +2417,7 @@ def extract_zip_with_codec(job, path, dest, codec, members=None, overwrite=True,
             wanted.add(fix_name(m, codec, from_bytes=True))
     count = 0
     skipped = 0
-    limit_state = {"plain": 0, "packed": 0}
+    limit_state = {"plain": 0, "packed": 0, "size_confirmed": size_confirmed}
     with zipfile.ZipFile(path) as zf:
         infos = zf.infolist()
         total = len(infos) or 1
@@ -2605,7 +2698,7 @@ def _parse_aes_extra(extra):
     return None
 
 def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite=True,
-                    codec="", auto_rename=False):
+                    codec="", auto_rename=False, size_confirmed=False):
     """自行实现 WinZip AES 解密：7-Zip 的 -p 只按 UTF-8 处理密码。"""
     try:
         pwbytes = password.encode(encoding)
@@ -2613,6 +2706,10 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
         raise ValueError("密码编码 %s 无效或无法表示输入的密码" % encoding)
     name_codec = codec or encoding
     os.makedirs(dest, exist_ok=True)
+    _need = sum(i.file_size for i in zipfile.ZipFile(path).infolist() if not i.is_dir())
+    if not size_confirmed and _need > EXTRACT_MAX_BYTES:
+        raise SizeConfirmRequired(_need)
+    _check_free_space(dest, _need, job=job)
     wanted = set()
     if members:
         for m in members:
@@ -2620,7 +2717,7 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
             wanted.add(fix_name(m, name_codec, from_bytes=True))
     count, skipped = 0, 0
     chunk = 1024 * 1024
-    limit_state = {"plain": 0, "packed": 0}
+    limit_state = {"plain": 0, "packed": 0, "size_confirmed": size_confirmed}
     with open(path, "rb") as f:
         with zipfile.ZipFile(f) as zf:
             infos = zf.infolist()
@@ -2789,7 +2886,7 @@ def list_tar_stream(job, path):
     return out
 
 def extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec="",
-                       existing=None, auto_rename=False):
+                       existing=None, auto_rename=False, size_confirmed=False):
     """解压 tar.gz 等单流归档；指定成员时先展开到临时目录再移动。"""
     # 按成员解压需中间落地，此路径不支持密码；
     # 不该因为会话里有残留密码就误拒绝。
@@ -2797,7 +2894,8 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
         raise ValueError("%s 不支持带密码按成员解压，请先解压整个流或改用 7z/zip" % os.path.basename(path))
     # 解压前按 tar 成员估算总体积并检查链接/危险路径；与 7z 主路径守卫保持一致。
     # 同时拿到成员列表，统计归档内文件数以识别被跳过的同名冲突。
-    _tar_total, tar_entries = _tar_stream_size_guard(path, job=job)
+    _tar_total, tar_entries = _tar_stream_size_guard(path, job=job, size_confirmed=size_confirmed)
+    _check_free_space(dest, _tar_total, job=job)
     tar_files = sum(1 for e in tar_entries if not e.get("Folder")) if tar_entries else None
     if members:
         tar_files = len(members)
@@ -3156,6 +3254,7 @@ def do_extract(job, params):
     codec = params.get("codepage") or ""
     password = params.get("password") or ""
     pwd_encoding = params.get("passwordEncoding") or ""
+    size_confirmed = bool(params.get("sizeConfirmed"))
     overwrite = bool(params.get("overwrite"))
     auto_rename = bool(params.get("autoRename"))
     threads = params.get("threads")
@@ -3184,7 +3283,7 @@ def do_extract(job, params):
             and is_zip(zpath)):
         count, skipped = extract_zip_aes(
             job, zpath, dest, password, pwd_encoding, members, overwrite, codec,
-            auto_rename)
+            auto_rename, size_confirmed)
         result = {"dest": dest, "files": count, "skipped": skipped,
                   "method": "zipfile-aes", "passwordEncoding": pwd_encoding}
         if codec and codec.lower() not in ("utf-8", "utf8", "auto"):
@@ -3209,7 +3308,7 @@ def do_extract(job, params):
         codec, auto_cp = "gbk", True
     if codec and is_zip(zpath) and not password and codec.lower() not in ("utf-8", "utf8", "auto"):
         count, skipped = extract_zip_with_codec(job, zpath, dest, codec, members, overwrite,
-                                                auto_rename)
+                                                auto_rename, size_confirmed)
         result = {"dest": dest, "files": count, "skipped": skipped, "method": "zipfile-codepage",
                   "filenameEncoding": codec}
         notes = []
@@ -3230,7 +3329,7 @@ def do_extract(job, params):
     wrapper = tar_wrapper(path)
     if wrapper:
         return extract_tar_stream(job, path, dest, members, overwrite, threads, password, codec,
-                                  existing_before, auto_rename)
+                                  existing_before, auto_rename, size_confirmed)
 
     # -snl/-snh：链接成员原样记录而非解成真实文件，配合列表扫描拒绝链接。
     args = ["x", "-snl", "-snh", "-mmt=%d" % threads if threads else "-mmt=on", "-o%s" % dest]
@@ -3244,7 +3343,9 @@ def do_extract(job, params):
         args.insert(1, "-t%s" % forced_type)  # 剥离前缀后强制指定真实归档类型
 # 只用一个 --：其后第一个文件名是归档本身，成员过滤器跟在后面。
     # 解压前先按 -slt 列表估算总体积并检查成员安全性，同时拿到成员列表以统计冲突。
-    _total, entries = _archive_size_guard(zpath, job=job, password=password, forced_type=forced_type)
+    _total, entries = _archive_size_guard(zpath, job=job, password=password, forced_type=forced_type,
+                                          size_confirmed=size_confirmed)
+    _check_free_space(dest, _total, job=job)
     # 归档内文件总数（不含目录），用于精确计算被跳过的同名文件数。
     archive_files = sum(1 for e in entries if not e.get("Folder")) if entries else None
     if members:

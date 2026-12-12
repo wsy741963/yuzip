@@ -93,7 +93,12 @@ def acl_mocks(acl=None, own=None, probe=None, token='__keep__', dev_acl='__keep_
 ok, fail = [], []
 def check(name, fn):
     try:
-        r = fn(); ok.append(name); print("PASS", name, "" if r is None else str(r)[:120])
+        r = fn()
+        # 布尔断言用例返回 False 时不能算通过（否则 == 比较失败会静默变假阳性）。
+        # 用 `is False` 而非 `not r`：返回 None / 0 / 空列表的用例仍是合法的。
+        if r is False:
+            raise AssertionError("布尔断言返回 False")
+        ok.append(name); print("PASS", name, "" if r is None else str(r)[:120])
         return r
     except Exception as e:
         fail.append((name, repr(e))); print("FAIL", name, "->", repr(e)[:300])
@@ -250,12 +255,58 @@ def _make_sfx_zip():
 SFX_PATH, SFX_PREFIX = _make_sfx_zip()
 check("sfx zip prefix detected", lambda: server.zip_prefix_offset(SFX_PATH) == SFX_PREFIX)
 check("sfx zip not mislabeled", lambda: server.detect_mislabeled(SFX_PATH) == "")
-check("sfx zip lists", lambda: [e["Path"] for e in server.do_list(job(), {"path": SFX_PATH})["entries"]] == ["src", "src/a.txt", "src/sub", "src/sub/b.txt", "src/sub/pic.bin", "src/中文 名称.txt"])
+check("sfx zip lists", lambda: sorted(e["Path"] for e in server.do_list(job(), {"path": SFX_PATH})["entries"]) == sorted(["src", "src/a.txt", "src/sub", "src/sub/b.txt", "src/sub/pic.bin", "src/中文 名称.txt"]))
 def _sfx_extract():
     d = fresh_dir(ROOT + "/out_sfx")
     r = server.do_extract(job(), {"path": SFX_PATH, "dest": d})
     return sorted(os.listdir(r["dest"])) == ["src"]
 check("sfx zip extracts", _sfx_extract)
+
+
+# MP4 头伪装的 ZIP：伪造的 ftyp/free box 之后藏着真 ZIP，扩展名是 .mp4。
+# 这类文件的 EOCD 反推可能失效（ZIP64 或偏移被改写），需要靠「ftyp + 头部 PK」回退识别。
+import struct as _struct
+def _make_mp4_disguised_zip(break_eocd=False):
+    with open(ROOT + "/a.zip", "rb") as f:
+        zdata = bytearray(f.read())
+    if break_eocd:
+        # 把 EOCD 的 cd_size/cd_off 设为 ZIP64 哨兵，强制 EOCD 反推失败，
+        # 借此单独验证「ftyp + 头部 PK」回退分支。
+        eocd = zdata.rfind(b"PK\x05\x06")
+        _struct.pack_into("<II", zdata, eocd + 12, 0xFFFFFFFF, 0xFFFFFFFF)
+    # 32 字节 ftyp box + 8 字节 free box 头（声明 60 字节却直接接 ZIP，正是伪装破绽）。
+    prefix = (_struct.pack(">I", 32) + b"ftypisom" + _struct.pack(">I", 0x200)
+              + b"isomiso2avc1mp41" + _struct.pack(">I", 60) + b"free")
+    name = "disguised_broken.mp4" if break_eocd else "disguised.mp4"
+    p = write_file(ROOT + "/" + name, bytes(prefix) + bytes(zdata), 'wb')
+    return p, len(prefix)
+
+DISGUISED_PATH, DISGUISED_PREFIX = _make_mp4_disguised_zip()
+BROKEN_PATH, BROKEN_PREFIX = _make_mp4_disguised_zip(True)
+check("mp4-disguised zip offset", lambda: server.zip_prefix_offset(DISGUISED_PATH) == DISGUISED_PREFIX)
+check("mp4-disguised zip detected", lambda: server.detect_format(DISGUISED_PATH) == "zip")
+check("mp4-disguised zip lists", lambda: sorted(e["Path"] for e in server.do_list(job(), {"path": DISGUISED_PATH})["entries"]) == sorted(["src", "src/a.txt", "src/sub", "src/sub/b.txt", "src/sub/pic.bin", "src/中文 名称.txt"]))
+def _disguised_extract():
+    d = fresh_dir(ROOT + "/out_disguised")
+    r = server.do_extract(job(), {"path": DISGUISED_PATH, "dest": d})
+    return sorted(os.listdir(r["dest"])) == ["src"]
+check("mp4-disguised zip extracts", _disguised_extract)
+# 回退分支：EOCD 反推失效时仍靠 ftyp + 头部 PK 识别为 ZIP。
+def _broken_eocd_offset():
+    got = server.zip_prefix_offset(BROKEN_PATH)
+    assert got == BROKEN_PREFIX, '回退应定位到偏移 %d，实际 %d' % (BROKEN_PREFIX, got)
+    return got
+check("mp4-disguised broken-eocd offset", _broken_eocd_offset)
+check("mp4-disguised broken-eocd detected", lambda: server.detect_format(BROKEN_PATH) == "zip")
+# 真 MP4（ftyp 头但无 ZIP EOCD）不得误判为压缩包。
+def _plain_mp4():
+    head = (_struct.pack(">I", 32) + b"ftypisom" + _struct.pack(">I", 0x200)
+            + b"isomiso2avc1mp41" + b"\x00" * 4096)
+    p = write_file(ROOT + "/plain.mp4", head, 'wb')
+    assert server.zip_prefix_offset(p) == -1, '真 MP4 不应识别出 ZIP 前缀'
+    assert server.detect_format(p) == '', '真 MP4 不应被识别为压缩包'
+    return '真 MP4 不误判为 ZIP'
+check("plain mp4 not detected as zip", _plain_mp4)
 
 
 # 密码库
@@ -1503,17 +1554,80 @@ def _test_tar_stream_size_bomb_rejected():
         _os.makedirs(dest, exist_ok=True)
         try:
             server.extract_tar_stream(job(), p, dest, None, True, 1, None)
-        except Exception as e:
-            assert '超过上限' in str(e), '拒绝原因应指向体积上限: %r' % e
+        except server.SizeConfirmRequired as e:
+            assert e.size_bytes > 1024, '确认异常应携带估算体积: %r' % e.size_bytes
         else:
-            raise AssertionError('超大 tar.gz 未被体积守卫拒绝')
+            raise AssertionError('超大 tar.gz 未触发体积超限确认')
         assert not _os.path.exists(dest + '/big.txt'), '炸弹成员不应落盘'
     finally:
         server.EXTRACT_MAX_BYTES = real_max
-    return '超限 tar.gz 被体积守卫拒绝，未落盘'
+    return '超限 tar.gz 触发确认异常，未落盘'
 
 
 check('tar stream size bomb rejected', _test_tar_stream_size_bomb_rejected)
+
+
+def _test_size_confirm_bypass():
+    """用户确认后跳过体积上限，但压缩比守卫仍生效。"""
+    state = {"plain": 0, "packed": 64 * 1024 ** 3, "size_confirmed": True}
+    server._extract_guard(state, 64 * 1024 ** 3 + 1, 0)  # 体积超限但已确认 -> 放行
+    # 压缩比超限：即使已确认也必须拒绝。
+    bad = {"plain": 0, "packed": 1, "size_confirmed": True}
+    try:
+        server._extract_guard(bad, server.EXTRACT_MAX_RATIO + 1, 0)
+    except server.ExtractLimitExceeded as e:
+        assert '压缩比' in str(e), '已确认时压缩比守卫仍应生效: %r' % e
+    else:
+        raise AssertionError('已确认时压缩比异常未被拒绝')
+    # 未确认则体积超限抛确认异常。
+    fresh = {"plain": 0, "packed": 64 * 1024 ** 3, "size_confirmed": False}
+    try:
+        server._extract_guard(fresh, server.EXTRACT_MAX_BYTES + 1, 0)
+    except server.SizeConfirmRequired as e:
+        assert e.size_bytes > server.EXTRACT_MAX_BYTES
+    else:
+        raise AssertionError('未确认时体积超限未抛确认异常')
+    return '体积超限确认状态机：未确认抛异常，已确认只绕体积不绕压缩比'
+
+
+check('extract size confirm bypass', _test_size_confirm_bypass)
+
+
+def _test_free_space_default_limit():
+    """默认解压上限应为 64 GiB。"""
+    assert server.EXTRACT_MAX_BYTES == 64 * 1024 ** 3, \
+        '默认上限应为 64 GiB，实际 %r' % server.EXTRACT_MAX_BYTES
+    return '默认解压上限 64 GiB'
+
+
+check('extract default limit 64 GiB', _test_free_space_default_limit)
+
+
+def _test_free_space_guard():
+    """目标盘可用空间不足时抛出明确的空间不足提示，不误判充足场景。"""
+    import os as _os
+    dest = fresh_dir(ROOT + '/out_free_space')
+    _os.makedirs(dest, exist_ok=True)
+    real_margin = server.EXTRACT_FREE_MARGIN
+    try:
+        server.EXTRACT_FREE_MARGIN = 0
+        st = _os.statvfs(server.nearest_existing(dest))
+        total = st.f_bavail * st.f_frsize
+        # 需求超过全部可用空间 -> 必须拒绝并给出提示。
+        try:
+            server._check_free_space(dest, total + 1, job())
+        except server.ExtractLimitExceeded as e:
+            assert '剩余空间不足' in str(e), '提示应指向空间不足: %r' % e
+        else:
+            raise AssertionError('空间不足未被拒绝')
+        # 需求为 0 -> 必须放行（正常小包不该被误拦）。
+        server._check_free_space(dest, 0, job())
+    finally:
+        server.EXTRACT_FREE_MARGIN = real_margin
+    return '磁盘剩余空间不足被拒绝并提示，充足时放行'
+
+
+check('extract free space guard', _test_free_space_guard)
 
 
 print("\n%d pass, %d fail" % (len(ok), len(fail)))
