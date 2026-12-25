@@ -49,17 +49,13 @@ for (const t of document.querySelectorAll('.tab')) {
 }
 
 
-// 错误按来源分开记，否则 ping 成功会清掉 jobs 的失败提示
-
-
-const statusMsgs = {};   
-function setStatus(ok, text, source) {
+let statusMsg = '';
+function setStatus(ok, text) {
   const el = $('conn-status');
   if (!el) return;
-  statusMsgs[source || 'ping'] = ok ? '' : (text || '连接失败');
-  const failed = Object.values(statusMsgs).find(Boolean);
-  el.hidden = !failed;
-  el.textContent = failed || '';
+  statusMsg = ok ? '' : (text || '连接失败');
+  el.hidden = !statusMsg;
+  el.textContent = statusMsg;
 }
 // 服务状态并入任务轮询（monitorTick）：任务页/监控期间每轮 /api/jobs 的结果已能反映连接状态，
 // 不再另跑 3s 一次的 /api/ping 定时器，避免两条轮询并存与慢网堆叠。

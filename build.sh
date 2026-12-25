@@ -273,7 +273,6 @@ make_stage() {
 
   install -m 644 "$icondir/ICON.PNG"        "$st/ICON.PNG"
   install -m 644 "$icondir/ICON_256.PNG"    "$st/ICON_256.PNG"
-  install -d "$st/app/ui/images"
   install -m 644 "$icondir/ICON.PNG"        "$st/app/ui/images/icon_64.png"
   install -m 644 "$icondir/ICON_256.PNG"    "$st/app/ui/images/icon_256.png"
   find "$st" -name '.DS_Store' -print0 | xargs -0 rm -f

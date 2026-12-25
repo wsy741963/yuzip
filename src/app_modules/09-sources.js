@@ -1,5 +1,11 @@
 // —— 职责：来源列表与统计 ——
 const sourceStats = {};   
+function cacheSourceStats(items, list) {
+  items.forEach((it, i) => {
+    if (list[i] != null) sourceStats[list[i]] = it;
+    if (it.path) sourceStats[it.path] = it;
+  });
+}
 // /api/stat 单次≤200路径（core.py:67），超量400
 // 分批请求，避免超200时整批400、所有chip无大小
 const STAT_BATCH = 200;
@@ -31,10 +37,7 @@ async function loadSourceStats() {
     const list = sources.slice();
     const items = await statPaths(list);
     if (!srcStatGuard.isCurrent(seq)) return;
-    items.forEach((it, i) => {
-      if (list[i] != null) sourceStats[list[i]] = it;
-      if (it.path) sourceStats[it.path] = it;
-    });
+    cacheSourceStats(items, list);
     renderSources();
   } catch (e) {
     if (srcStatGuard.isCurrent(seq)) toast('无法读取文件大小：' + e.message);
@@ -147,10 +150,7 @@ async function loadExtractStatsNow() {
   try {
     const items = await statPaths(list);   // 分批拉，避免超200整批400
     if (!extractStatGuard.isCurrent(seq) || extractSelection().join(', ') !== key) return;
-    items.forEach((it, i) => {
-      if (i < list.length) sourceStats[list[i]] = it;
-      if (it.path) sourceStats[it.path] = it;
-    });
+    cacheSourceStats(items, list);
     // 不调用 renderExtractChips，避免递归触发本函数
     renderChips('extract-chips', extractSelection(), true, removeExtractAt);
     syncExtractMode();

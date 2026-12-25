@@ -72,32 +72,24 @@ $('panel-create').addEventListener('change',packSummary);
 
 function loadDefaults() {
   const s = currentSettings();
-  for (const [key, field] of [['defaultFormat','archive-fmt'],['defaultLevel','level'],['defaultPolicy','policy'],['defaultThreads','ex-threads']]) {
-    const original = $(field);
-    const control = $('pref-' + key);
-    control.innerHTML = original.innerHTML;
-    original.value = control.value = s[key] || original.value;
-    control.onchange = () => {
-      const value = control.value;
-      $('defaults-state').textContent = '正在保存…';
+  for (const [key, id, label] of [['defaultFormat','archive-fmt','压缩格式'],['defaultLevel','level','压缩级别'],
+    ['defaultPolicy','policy','同名处理'],['defaultThreads','ex-threads','线程数']]) {
+    const el = $(id);
+    if (s[key]) el.value = s[key];
+    el.addEventListener('change', () => {
+      const value = el.value;
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {
           const r = await api('/api/settings','POST',{[key]:value});
           if (r.settings?.[key] !== value) throw Error('服务器未保存偏好设置');
           cfg.settings = r.settings;
           saveRetry(key);
-          $('defaults-state').textContent = '已保存，下次打开生效';
-        } catch(e) {
-          if (control.value === value) {
-            control.value = currentSettings()[key] || original.value;
-            retryPreference(key,control,value);
-          }
-          $('defaults-state').textContent = '保存失败，请重新选择';
+        } catch (e) {
+          if (el.value === value) saveRetry(key,label,() => { el.value = value; el.dispatchEvent(new Event('change')); });
           toast('保存失败 ' + e.message);
         }
-        updateFoldSummaries();
       });
-    };
+    });
   }
   $('ar-threads').value = $('ex-threads').value;
   syncArchiveFormatOptions({quiet:true});
@@ -107,7 +99,7 @@ function loadDefaults() {
 const foldControls = [];
 // 现有各栏的折叠位已持久化，新增栏使用下一个位，不随显示顺序变化。
 const settingCards = [document.querySelector('#panel-settings .card:has(#vault-list)'),
-  ...document.querySelectorAll('#panel-settings .card:not(.authorizations):not(.appearance):not(:has(#vault-list))'),
+  ...document.querySelectorAll('#panel-settings .card:not(.authorizations):not(:has(#vault-list))'),
   document.querySelector('#panel-settings .authorizations')];
 function updateFoldSummaries() {
   const s = currentSettings();
@@ -116,12 +108,6 @@ function updateFoldSummaries() {
     const summary = card.querySelector('.fold-summary');
     if (card.querySelector('#vault-list')) {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
-    } else if (card.classList.contains('defaults')) {
-      summary.textContent = [...card.querySelectorAll('select')].map(el => {
-        const text = el.selectedOptions[0]?.textContent || '';
-        if (el.id === 'pref-defaultThreads') return '线程 ' + text;
-        return el.id === 'pref-defaultFormat' ? text.toUpperCase() : text;
-      }).filter(Boolean).join(' · ');
     } else if (card.classList.contains('authorizations')) {
       summary.textContent = $('grant-count').textContent;
     } else if (card.querySelector('#set-recursive')) {
@@ -194,10 +180,6 @@ function saveRetry(id,label,retry) {
     area.appendChild(btn);
   }
   area.hidden = !area.childElementCount;
-}
-function retryPreference(key,control,value) {
-  const labels = {defaultFormat:'压缩格式',defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
-  saveRetry(key,labels[key],() => { control.value = value; control.onchange(); });
 }
 function restoreFolds() {
   const mask = cfg?.settings?.foldedSettings ?? 24;

@@ -527,10 +527,7 @@ $('btn-archive').onclick = async () => {
       if (unknown.length) {
         try {
           const items = await statPaths(unknown);
-          items.forEach((it, i) => {
-            sourceStats[unknown[i]] = it;
-            if (it.path) sourceStats[it.path] = it;
-          });
+          cacheSourceStats(items, unknown);
         } catch (e) {  }
       }
       const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);

@@ -1,5 +1,5 @@
 """对 /api/resolve-confirm、/api/retry-password 端到端验证（直接调 Handler.do_POST）。"""
-import os, sys, json, tempfile
+import os, json
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))

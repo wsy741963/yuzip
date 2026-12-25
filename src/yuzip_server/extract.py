@@ -2178,6 +2178,24 @@ def _extract_aes_branch(job, ctx):
     return result
 
 
+def _skip_or_empty_note(written, skipped, stage_dirs, members):
+    """生成跳过同名文件或零产出的提示；零产出且无空目录时直接报错。"""
+    if skipped:
+        return ("有 %d 个同名文件被跳过、原有文件保持不变；如需替换请勾选「覆盖已存在文件」" % skipped
+                if written else
+                "目标目录里已存在同名文件，已全部跳过；如需替换请勾选「覆盖已存在文件」")
+    if written == 0:
+        if stage_dirs:
+            return "解压完成，但压缩包内只有空文件夹，没有文件"
+        if members:
+            raise RuntimeError(
+                "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
+        raise RuntimeError(
+            "解压失败：没有解出任何文件。若目标目录里已有同名文件，请勾选「覆盖已存在文件」"
+            "或「自动重命名」后重试；若压缩包为空或已损坏，请检查文件是否完整。")
+    return ""
+
+
 def _extract_tar_branch(job, ctx):
     dest = ctx["dest"]
     final_dest = ctx["final_dest"]
@@ -2201,22 +2219,9 @@ def _extract_tar_branch(job, ctx):
     written, skipped = _yz_commit._commit_stage(layout, dest, job, overwrite)
     result = {"dest": final_dest, "files": written,
               "method": tar_result.get("method", "7zzs-tar-stream")}
-    note = ""
+    note = _skip_or_empty_note(written, skipped, stage_dirs, members)
     if skipped:
         result["skipped"] = skipped
-        note = ("有 %d 个同名文件被跳过、原有文件保持不变；如需替换请勾选「覆盖已存在文件」" % skipped
-                if written else
-                "目标目录里已存在同名文件，已全部跳过；如需替换请勾选「覆盖已存在文件」")
-    elif written == 0:
-        if stage_dirs:
-            note = "解压完成，但压缩包内只有空文件夹，没有文件"
-        elif members:
-            raise RuntimeError(
-                "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
-        else:
-            raise RuntimeError(
-                "解压失败：没有解出任何文件。若目标目录里已有同名文件，请勾选「覆盖已存在文件」"
-                "或「自动重命名」后重试；若压缩包为空或已损坏，请检查文件是否完整。")
     result = _extract_result_notes(result, note=note, before=target_before,
                                    dest=final_dest, auto_rename=auto_rename,
                                    renamed=tar_result.get("renamed", 0),
@@ -2247,9 +2252,7 @@ def _extract_7z_branch(job, ctx):
     pwd_stdin = _yz_settings.sevenz_password_stdin(password, pwd_encoding) if password else None
     if password and pwd_stdin is None:
         raise _yz_http_helpers.PasswordRequired("此格式无法通过标准输入使用含换行的密码，请更换密码")
-    if auto_rename:
-        args.append("-aou")  # 同名文件另存成「名字_1」，原文件不动
-    elif not overwrite:
+    if not overwrite:
         args.append("-aos")  # 跳过磁盘上已存在的文件
     if forced_type:
         args.insert(1, "-t%s" % forced_type)  # 强制指定真实归档类型
@@ -2324,24 +2327,13 @@ def _extract_7z_branch(job, ctx):
     renamed, used = repair_extracted_names(dest, codec, raw_entries=raw_stage[2])
     written, skipped = _yz_commit._commit_stage(layout, dest, job, overwrite)
     result = {"dest": final_dest, "files": written, "method": "7zzs", "output": out[-4000:]}
-    note = ""
-    if written == 0 and skipped == 0:
-        if stage_dirs:
-            note = "解压完成，但压缩包内只有空文件夹，没有文件"
-        elif members:
-            raise RuntimeError(
-                "没有匹配到选中的文件（文件名编码可能不对）。请在「文件名编码」里选择正确的编码后重新打开，再勾选解压。")
-        else:
-            raise RuntimeError(
-                "解压失败：没有解出任何文件。若目标目录里已有同名文件，请勾选「覆盖已存在文件」"
-                "或「自动重命名」后重试；若压缩包为空或已损坏，请检查文件是否完整。")
-    elif skipped:
-        if not partial_corrupt and not overwrite:
-            result["skipped"] = skipped
+    note = _skip_or_empty_note(written, skipped, stage_dirs, members)
+    if skipped:
         if not partial_corrupt:
-            note = ("有 %d 个同名文件被跳过、原有文件保持不变；如需替换请勾选「覆盖已存在文件」" % skipped
-                    if written else
-                    "目标目录里已存在同名文件，已全部跳过；如需替换请勾选「覆盖已存在文件」")
+            if not overwrite:
+                result["skipped"] = skipped
+        else:
+            note = ""
     if partial_corrupt:
         failed_names = err["failed"]
         result["partial"] = True

@@ -6,11 +6,9 @@ import argparse
 import collections
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, os.pardir, "src")

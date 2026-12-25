@@ -138,35 +138,14 @@ SEVENZ_PREFIX_LIMIT = 16 * 1024 * 1024
 
 def _prefixed_7z_offset(path):
     """返回自解压/隐写 7z 的起始偏移（同时校验 Start Header CRC），无则返回 -1。"""
-    try:
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            remaining = min(size, SEVENZ_PREFIX_LIMIT + 32)
-            tail = b""
-            while remaining:
-                chunk = f.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                data = tail + chunk
-                start = data.find(SEVENZ_SIGNATURE)
-                while 0 <= start <= len(data) - 32:
-                    crc, offset, length = struct.unpack_from("<IQQ", data, start + 8)
-                    end = f.tell() - len(data) + start + 32
-                    if (data[start + 6] == 0 and end + offset + length <= size
-                            and crc == _yz_extract._native_crc32(data[start + 12:start + 32])):
-                        return f.tell() - len(data) + start
-                    start = data.find(SEVENZ_SIGNATURE, start + 1)
-                tail = data[-31:]
-    except OSError:
-        pass
-    return -1
+    sevenz, _rar = _prefixed_7z_and_rar_offsets(path, scan_rar=False)
+    return sevenz
 
 
 def _has_prefixed_7z(path):
     return _prefixed_7z_offset(path) >= 0
 
-def _prefixed_7z_and_rar_offsets(path):
+def _prefixed_7z_and_rar_offsets(path, scan_rar=True):
     """单次流式扫描同时定位带前缀的 7z（校验 Start Header CRC）与 RAR，避免同一文件先后扫两遍。"""
     sevenz = -1
     rar = -1
@@ -184,7 +163,7 @@ def _prefixed_7z_and_rar_offsets(path):
                     break
                 data = tail + chunk
                 base = pos - len(tail)
-                if rar < 0:
+                if scan_rar and rar < 0:
                     hits = []
                     for sig in rar_sigs:
                         idx = data.find(sig)
@@ -204,7 +183,7 @@ def _prefixed_7z_and_rar_offsets(path):
                         start = data.find(SEVENZ_SIGNATURE, start + 1)
                 pos += len(chunk)
                 tail = data[-31:]
-                if sevenz >= 0 and rar >= 0:
+                if sevenz >= 0 and (not scan_rar or rar >= 0):
                     break
     except OSError:
         pass

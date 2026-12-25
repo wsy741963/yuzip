@@ -398,11 +398,20 @@ const path = require('node:path');
     // 在首个有可见控件的动画帧取样，避免只检查最终状态而漏掉闪屏。
     await page.addInitScript(() => {
       if (!location.search.includes('startup')) return;
-      requestAnimationFrame(function sample() {
+      let timer;
+      const sample = () => {
+        if (window.firstFrame) return;
         const btn = document.querySelector('.tabs');
-        if (!btn?.getClientRects().length) return requestAnimationFrame(sample);
+        if (!btn?.getClientRects().length) return;
         window.firstFrame = [document.documentElement.dataset.theme];
+        clearInterval(timer);
+      };
+      requestAnimationFrame(function frame() {
+        sample();
+        if (!window.firstFrame) requestAnimationFrame(frame);
       });
+      // 无头浏览器快速跳转时 rAF 可能被节流，定时器兜底避免首帧信号永久缺席。
+      timer = setInterval(sample, 60);
     });
     const initial = async expected => {
       await page.waitForFunction(() => !!window.firstFrame);
@@ -424,8 +433,8 @@ const path = require('node:path');
     assert.equal(await page.textContent('#grant-count'),'1 个已授权目录');
     await page.waitForFunction(() => document.getElementById('vault-count').textContent === '1 / 200');
     assert.equal(await page.locator('#vault-list .vault-row').count(),1);
-    assert.equal(await page.locator('.appearance').count(),1);
-    assert(await page.locator('.appearance').locator('#theme-toggle').count());
+    assert.equal(await page.locator('.appearance').count(),0);
+    assert(await page.locator('#panel-settings > .settings-bar > #theme-toggle').count());
     await page.setViewportSize({width:1280,height:800});
     await gotoUrl(baseUrl + '?startup&slowHost');
     await page.waitForFunction(() => window.reads?.length);
@@ -692,7 +701,7 @@ const path = require('node:path');
     await page.click('#theme-toggle');
     assert.equal(await mode(),'dark');
     assert.equal(await page.textContent('#theme-label'),'跟随系统');
-    assert(await page.isVisible('#theme-toggle'),'设置页外观卡片应显示主题切换');
+    assert(await page.isVisible('#theme-toggle'),'设置页右上角应显示主题切换');
     await page.click('#tab-extract');
     await page.click('#btn-pick');
     assert(await page.isHidden('#browse-modal'));
@@ -707,8 +716,10 @@ const path = require('node:path');
     assert.equal(await page.inputValue('#pwd-saved'),'');
     await page.click('#pwd-ok');
     // 保留 Chromium 的传统滚动条，比较短任务页和长设置页的布局。
+    await page.click('#tab-settings');
+    await page.locator('#panel-settings .card.folded .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
     for (const width of [1366,960,641,390]) {
-      await page.setViewportSize({width,height:940});
+      await page.setViewportSize({width,height:700});
       // WebKit 改窗口后可能在两个动画帧之后仍沿用旧的 vw。等胶囊导航适配新视口，
       // 然后在同一次 evaluate 内连续切页，仍逐项精确比较每次切页后的几何位置。
       const expectedTabs = width <= 640 ? Math.min(width - 24, 430) :
@@ -733,11 +744,11 @@ const path = require('node:path');
     await page.waitForFunction(() => document.body.scrollTop === 0);
     console.log('PASS stable navigation and content across short and scrolling tabs');
     await page.click('#tab-settings');
-    assert.equal(await page.locator('#panel-settings .fold').count(),5);
-    assert.equal(await page.locator('.card.folded').count(),2);
-    await page.click('.defaults .fold');
-    assert.equal(await page.locator('.appearance').count(),1);
-    assert(await page.locator('.appearance').locator('#theme-toggle').count());
+    await page.click('#panel-settings .authorizations .fold');
+    assert.equal(await page.locator('#panel-settings .fold').count(),4);
+    assert.equal(await page.locator('.card.folded').count(),1);
+    assert.equal(await page.locator('.appearance').count(),0);
+    assert(await page.locator('#panel-settings > .settings-bar > #theme-toggle').count());
     // 自动尝试密码提示不再写死密码库按 UTF-8 尝试。
     assert.doesNotMatch(await page.textContent('#panel-settings'),/密码库里的密码按 UTF-8 尝试/);
     assert.match(await page.textContent('#panel-settings'),/密码库里的密码按各自保存的编码尝试/);
@@ -763,30 +774,31 @@ const path = require('node:path');
           const bar = document.querySelector('.tabs').getBoundingClientRect();
           const expected = innerWidth <= 640 ? Math.min(innerWidth - 24,430) :
             innerWidth <= 960 ? 330 : Math.min(460, Math.max(360, innerWidth * .38));
+          const panel = document.querySelector('#panel-settings');
           return [document.body.scrollWidth <= document.body.clientWidth && document.documentElement.scrollWidth <= innerWidth,
-            document.querySelector('.appearance').contains(document.querySelector('#theme-toggle')),
+            panel.querySelector(':scope > .settings-bar > #theme-toggle') &&
+            Math.abs(document.querySelector('#theme-toggle').getBoundingClientRect().right - panel.getBoundingClientRect().right) < 2,
             Math.abs(bar.width - expected) < 1];
         });
         assert.deepEqual(geom,[true,true,true],[width,theme].join(' '));
       }
     }
-    await page.selectOption('#pref-defaultFormat','zip');
-    await page.waitForFunction(() => document.querySelector('#defaults-state').textContent.includes('已保存'));
-    await page.locator('#panel-settings .fold').evaluateAll(buttons => buttons.forEach(b=>b.click()));
-    assert.match(await page.textContent('.defaults .fold-summary'),/ZIP/);
-    assert(await page.isHidden('#pref-defaultPolicy'));
+    await page.click('#tab-create');
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/api/settings') && r.request().method() === 'POST'),
+      page.selectOption('#archive-fmt','zip')
+    ]);
+    await page.click('#tab-settings');
     for (const width of [320,360,390,430,640,641,768,1024,1366]) {
       await page.setViewportSize({width,height:800});
       const geometry = await page.evaluate(() => ({
         overflow:document.body.scrollWidth-document.body.clientWidth,
         rows:new Set([...document.querySelectorAll('.tab')].map(t=>t.offsetTop)).size,
-        hints:[...document.querySelectorAll('#panel-settings .card-head small')].filter(el=>el.offsetHeight).length
+        hints:[...document.querySelectorAll('#panel-settings .card-head small:not(.fold-summary)')].filter(el=>el.offsetHeight).length
       }));
-      assert.deepEqual(geometry,{overflow:0,rows:1,hints:5},'folded settings at '+width+' '+JSON.stringify(geometry));
+      assert.deepEqual(geometry,{overflow:0,rows:1,hints:3},'folded settings at '+width+' '+JSON.stringify(geometry));
     }
-    await page.click('.defaults .fold');
-    assert(await page.isVisible('#pref-defaultPolicy'));
-    assert(await page.isHidden('.defaults .fold-summary'));
+    await page.click('#panel-settings .authorizations .fold');
     await page.setViewportSize({width:390,height:844});
     await gotoUrl(baseUrl + '?path=/vol1/1000/pick.zip',{waitUntil:'networkidle'});
     await page.waitForSelector('.tree-row');
@@ -794,8 +806,7 @@ const path = require('node:path');
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
     await page.check('#once-keep');
     await page.click('#tab-settings');
-    assert.equal(await page.locator('.card.folded').count(),3);
-    await page.click('.card:has(#set-auto-password) .fold');
+    assert.equal(await page.locator('.card.folded').count(),0);
     await page.check('#set-auto-password');
     await page.waitForFunction(() => document.querySelector('#save-state').textContent==='已保存');
     await page.click('#tab-extract');

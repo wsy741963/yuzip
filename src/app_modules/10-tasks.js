@@ -509,7 +509,7 @@ async function refreshTasks() {
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
     if (r.downloads && !downloadBusy && revision === downloadRevision) renderDownloads(r.downloads);
     batchTotals = r.batches || {};
-    setStatus(true, '', 'jobs');
+    setStatus(true, '');
     const changed = new Map((r.jobs || []).map(j => [j.id,j]));
     const jobs = r.ids ? r.ids.map(id => changed.get(id) || historyRows.get(id)).filter(Boolean) : [...changed.values()];
     historyRows.clear();
@@ -582,7 +582,7 @@ async function refreshTasks() {
     firstTaskSync = false;   
     return jobs;
   } catch (e) {
-    setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
+    setStatus(false, '任务监测连接失败: ' + e.message);
     return null;   
   } finally {
     jobsInFlight = false;
@@ -664,7 +664,7 @@ async function monitorTick() {
     monitorKick = false;
   } catch (e) {
     idle = true;
-    setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
+    setStatus(false, '任务监测连接失败: ' + e.message);
   }
   monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);

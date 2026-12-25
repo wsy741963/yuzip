@@ -1,5 +1,5 @@
 """验证分卷合并优先使用目标盘（preferred_dir），避免只读分卷目录+小 tmpfs 导致的空间不足误报。"""
-import os, sys, tempfile, shutil
+import os, tempfile, shutil
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 import testlib

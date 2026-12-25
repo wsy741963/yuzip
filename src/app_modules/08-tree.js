@@ -201,16 +201,15 @@ function makeTreeRow(node, depth, sel) {
   sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
   sel.onchange = () => setNodeChecked(node, sel.checked);
   row.appendChild(sel);
-  const tog = document.createElement('span'); tog.className = 'tree-toggle';
+  let tog = document.createElement('span'); tog.className = 'tree-toggle';
   if (node.children.size) {
+    tog = document.createElement('button');
+    tog.type = 'button';
+    tog.className = 'tree-toggle';
     tog.textContent = node._expanded ? '收起' : '展开';
-    tog.setAttribute('role', 'button');
-    tog.setAttribute('tabindex', '0');
     tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + node.name);
+    tog.setAttribute('aria-expanded', String(!!node._expanded));
     tog.onclick = () => toggleTreeNode(node);
-    tog.onkeydown = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTreeNode(node); }
-    };
   }
   row.appendChild(tog);
   const name = document.createElement('span');

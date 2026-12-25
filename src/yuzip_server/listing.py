@@ -109,6 +109,7 @@ _LIST_CACHE_LOCK = threading.Lock()
 _LIST_CACHE_TTL = 600.0
 _LIST_CACHE_MAX_KEYS = 24
 _LIST_CACHE_MAX_ENTRIES = 120000
+_LIST_CACHE_MAX_BYTES = 96 * 1024 * 1024
 
 def _list_cache_key(path, password="", forced_type=""):
     try:
@@ -143,13 +144,16 @@ def _list_cache_get(key):
         # 调用方改写顶层字段不会回写缓存，无需 deepcopy。
         return [dict(e) for e in item[1]]
 
+def _estimate_entries_bytes(entries):
+    """估计条目内存，限制超长文件名带来的缓存常驻量。"""
+    return sum(512 + len(e.get("Path", "")) * 4 + len(e) * 64 for e in entries)
+
 def _list_cache_put(key, entries):
     if not key or not entries or len(entries) > _LIST_CACHE_MAX_ENTRIES:
         return
     now = time.monotonic()
-    # 估计包含字段和路径的内存，限制超长文件名带来的缓存常驻量。
-    estimate = sum(512 + len(e.get("Path", "")) * 4 + len(e) * 64 for e in entries)
-    if estimate > 96 * 1024 * 1024:
+    estimate = _estimate_entries_bytes(entries)
+    if estimate > _LIST_CACHE_MAX_BYTES:
         return
     with _LIST_CACHE_LOCK:
         _LIST_CACHE[key] = (now, [dict(e) for e in entries], estimate)
@@ -157,7 +161,7 @@ def _list_cache_put(key, entries):
         while len(_LIST_CACHE) > _LIST_CACHE_MAX_KEYS:
             _LIST_CACHE.popitem(last=False)
         total = sum(len(v[1]) for v in _LIST_CACHE.values())
-        while _LIST_CACHE and (total > _LIST_CACHE_MAX_ENTRIES or sum(v[2] for v in _LIST_CACHE.values()) > 96 * 1024 * 1024):
+        while _LIST_CACHE and (total > _LIST_CACHE_MAX_ENTRIES or sum(v[2] for v in _LIST_CACHE.values()) > _LIST_CACHE_MAX_BYTES):
             _, evicted = _LIST_CACHE.popitem(last=False)
             total -= len(evicted[1])
 
@@ -165,7 +169,7 @@ def _list_cache_put(key, entries):
 _LIST_VIEW_CACHE = collections.OrderedDict()
 _LIST_VIEW_MAX_KEYS = 24
 _LIST_VIEW_MAX_ENTRIES = 120000
-_LIST_VIEW_MAX_BYTES = 96 * 1024 * 1024
+_LIST_VIEW_MAX_BYTES = _LIST_CACHE_MAX_BYTES
 
 def _view_cache_get(key, codec):
     if not key:
@@ -185,7 +189,7 @@ def _view_cache_get(key, codec):
 def _view_cache_put(key, codec, entries, effective, guessed):
     if not key or not entries or len(entries) > _LIST_VIEW_MAX_ENTRIES:
         return
-    estimate = sum(512 + len(e.get("Path", "")) * 4 + len(e) * 64 for e in entries)
+    estimate = _estimate_entries_bytes(entries)
     if estimate > _LIST_VIEW_MAX_BYTES:
         return
     token = (key, codec or "")

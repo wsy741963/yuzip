@@ -471,15 +471,23 @@ def verify_download(path, dest, uid, expected=None, remove=False):
     return identity
 
 
+def _delivery_marker(task_key, path, size):
+    return hashlib.sha256(repr((task_key, path, size)).encode()).hexdigest()
+
+
+def _submission_fingerprint(identity):
+    return hashlib.sha256(repr(identity[1:5]).encode()).hexdigest()
+
+
 def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
     from . import http_server
     dest = rule["dest"] or os.path.dirname(path)
-    marker = hashlib.sha256(repr((task_key, path, size)).encode()).hexdigest()
+    marker = _delivery_marker(task_key, path, size)
     if marker in state.get("delivered", ()):
         return False
     identity = verify_download(path, dest, uid, size, prefs["deleteOriginal"])
     # 不同下载器重复报告同一文件，以及程序重启、历史重新排序均不重复入队。
-    fingerprint = hashlib.sha256(repr(identity[1:5]).encode()).hexdigest()
+    fingerprint = _submission_fingerprint(identity)
     if fingerprint in state["submitted"]:
         return False
     if not http_server._reserve(uid, 1):
@@ -956,10 +964,10 @@ def _history_preview(uid, state, rule):
                     identity = verify_download(path, dest, uid, size, False)
                 except (ValueError, OSError, RuntimeError):
                     continue
-                marker = hashlib.sha256(repr((key, path, size)).encode()).hexdigest()
+                marker = _delivery_marker(key, path, size)
                 if marker in state.get("delivered", ()):
                     continue
-                fingerprint = hashlib.sha256(repr(identity[1:5]).encode()).hexdigest()
+                fingerprint = _submission_fingerprint(identity)
                 if fingerprint in state["submitted"]:
                     continue
                 identity_key = (provider, key, path)

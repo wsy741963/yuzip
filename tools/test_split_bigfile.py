@@ -1,5 +1,5 @@
 """分卷大文件解压回归（Bug A 合并临时文件误当产物 / Bug B tar 流用首卷）；需 YUZIP_7Z。"""
-import os, sys, tempfile, shutil, collections, subprocess, gzip, re
+import os, tempfile, shutil, collections, subprocess, gzip
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 import testlib

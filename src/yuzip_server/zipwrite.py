@@ -50,19 +50,27 @@ _MAX32 = 0xFFFFFFFE
 _LOCAL_ZIP64_THRESHOLD = _MAX32 - 16 * 1024 * 1024
 
 
-def _prepare_entries(sources):
-    """展开源路径并计算文件总字节数。"""
+def _prepare_entries_with_stats(sources):
+    """展开源路径并一次 stat 得到文件总字节数与明细。"""
     entries = _zip_entries_from_sources(sources)
     if not entries:
         raise ValueError("没有可压缩的文件")
+    stats = {}
     total_bytes = 0
     for full, _arc, is_dir in entries:
-        if is_dir:
-            continue
         try:
-            total_bytes += os.path.getsize(full)
+            st = os.stat(full)
         except OSError:
-            pass
+            st = None
+        stats[full] = st
+        if not is_dir and st is not None:
+            total_bytes += st.st_size
+    return entries, total_bytes, stats
+
+
+def _prepare_entries(sources):
+    """展开源路径并计算文件总字节数。"""
+    entries, total_bytes, _stats = _prepare_entries_with_stats(sources)
     return entries, total_bytes
 
 
@@ -173,10 +181,11 @@ def _encode_entry_name(arc, codec):
         raise ValueError("文件名「%s」含有 %s 无法表示的字符（如 emoji），请改用 UTF-8 编码" % (arc, codec))
 
 
-def _build_prepared(entries, encoder):
+def _build_prepared(entries, encoder, stats=None):
     prepared = []
+    stats = stats or {}
     for full, arc, is_dir in entries:
-        st = os.stat(full)
+        st = stats.get(full) or os.stat(full)
         dtime, ddate = _dos_datetime(st.st_mtime)
         prepared.append((full, encoder(arc), is_dir, dtime, ddate, arc))
     return prepared
@@ -201,12 +210,12 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
     if volume and volume not in ("0", "0b", "0k", "0m", "0g"):
         raise ValueError("传统编码 ZIP 不支持分卷；如需分卷请选择 UTF-8 或 7z 格式")
 
-    entries, total_bytes = _prepare_entries(sources)
+    entries, total_bytes, stats = _prepare_entries_with_stats(sources)
     level = max(1, min(9, int(level or 6)))
     _precheck_zip_output(job, out, total_bytes)
 
     try:
-        prepared = _build_prepared(entries, lambda arc: _encode_entry_name(arc, codec))
+        prepared = _build_prepared(entries, lambda arc: _encode_entry_name(arc, codec), stats)
         _native_zip_write(job, out, prepared, level, total_bytes=total_bytes)
     except Exception:
         _yz_vault._cleanup_truncated_zip(out, job)
@@ -222,12 +231,12 @@ def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
     except (UnicodeEncodeError, LookupError):
         raise ValueError("密码编码 %s 无效或无法表示输入的密码" % encoding)
 
-    entries, total_bytes = _prepare_entries(sources)
+    entries, total_bytes, stats = _prepare_entries_with_stats(sources)
     level = max(1, min(9, int(level or 6)))
     _precheck_zip_output(job, out, total_bytes)
 
     try:
-        prepared = _build_prepared(entries, lambda arc: arc.encode("utf-8"))
+        prepared = _build_prepared(entries, lambda arc: arc.encode("utf-8"), stats)
         _native_zip_write(job, out, prepared, level, password=pwbytes,
                           total_bytes=total_bytes)
     except Exception:

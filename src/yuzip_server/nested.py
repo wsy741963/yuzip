@@ -269,7 +269,7 @@ def _nested_detail(job, stats, path, depth, state, reason="", retry=False):
     # 轮询只发送有限的相对路径，重试用服务端登记的文件身份。
     details = stats["details"]
     stats["total"] += 1
-    if len(details) >= 100:
+    if len(details) >= _NESTED_LIST_CAP:
         if state == "done":
             return
         old = next((i for i, item in enumerate(details) if item["state"] == "done"), None)

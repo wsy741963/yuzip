@@ -1,5 +1,5 @@
 """功能回归共用夹具与工具：YUZIP_7Z=/path/to/7zz YUZIP_TMP=/tmp/YuZip-test python3 tools/tests-regress.py；zstd 优先 libzstd。"""
-import os, re, sys, json, shutil, subprocess, collections, tempfile, atexit
+import os, json, shutil, subprocess, collections, tempfile, atexit
 from contextlib import contextmanager
 import testlib
 

@@ -196,7 +196,13 @@ def _settings_ui_autosave_contract():
     assert re.findall(r'data-tab="([^"]+)"', html) == ["extract", "create", "tasks", "settings"]
     assert 'id="panel-vault"' not in html
     panel = html.split('id="panel-settings"', 1)[1].split('</main>', 1)[0]
-    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套", "默认压缩与解压行为", "外观"]
+    assert re.findall(r"<h2>([^<]+)</h2>", panel) == ["密码库", "授权管理", "自动解压与密码", "清理与嵌套"]
+    assert 'id="theme-toggle"' in panel and 'class="card appearance"' not in panel
+    assert "pref-default" not in html and "defaults-state" not in html
+    create_panel = html.split('id="panel-create"', 1)[1].split('id="panel-tasks"', 1)[0]
+    assert 'id="archive-fmt"' in create_panel and 'id="level"' in create_panel
+    workspace_js = open(os.path.join(ROOT_SRC, "app_modules", "12-workspace.js"), encoding="utf-8").read()
+    assert "['defaultFormat','archive-fmt'" in workspace_js and "['defaultThreads','ex-threads'" in workspace_js
     assert "pref-navStyle" not in panel and "pref-uiStyle" not in panel
     for vault_id in ("vault-pass", "vault-label", "btn-vault-add", "vault-list"):
         assert panel.count('id="%s"' % vault_id) == 1, vault_id
@@ -297,6 +303,18 @@ def _retry_extra_auto_off():
         ("当前输入", "gbk"), ("库密码", "utf-8")], both
     return "auto off still tries task current input once"
 check("retry candidates: task current input even when auto off", _retry_extra_auto_off)
+
+def _retry_password_encoding_variants():
+    uid = 3105
+    s = settings(uid=uid, autoPassword=True)
+    server.vault_remember(uid, "密码甲", "v1")
+    server.vault_remember(uid, "密码乙", "v2")
+    got = server._retry_passwords(uid, "/nonexistent/x.zip",
+                                  {"password": "中文密码", "passwordEncoding": "utf-8"}, s)
+    heads = [(c["password"], c["encoding"]) for c in got[:3]]
+    assert heads == [("中文密码", "gbk"), ("密码甲", "utf-8"), ("密码乙", "utf-8")], heads
+    return "same password encoding variants tried before other vault entries"
+check("retry candidates: same password encoding variants first", _retry_password_encoding_variants)
 
 
 def _vault_changes_keep_auto_cache():

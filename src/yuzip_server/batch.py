@@ -406,7 +406,6 @@ def do_volume_set(job, params):
             with open(path, "rb") as src, open(target, "xb") as dest:
                 # 支持写时复制的文件系统上使用独立快照，其他卷继续隔离复制。
                 try:
-                    import fcntl
                     fcntl.ioctl(dest.fileno(), 0x40049409, src.fileno())  # Linux FICLONE
                     continue
                 except (ImportError, OSError):

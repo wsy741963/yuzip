@@ -20,6 +20,25 @@ for (const id of MODAL_IDS) {
 }
 
 
+// 悬浮说明按视口夹取位置，避免靠近屏幕边缘时被裁切。
+for (const btn of document.querySelectorAll('.help')) {
+  const pop = btn.querySelector('.help-pop');
+  const place = () => {
+    pop.style.visibility = 'hidden';
+    pop.style.display = 'block';
+    const r = btn.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight, pad = 12;
+    const left = Math.max(pad, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - pad));
+    const above = r.top - h - 10;
+    const top = above >= pad ? above : Math.min(r.bottom + 10, innerHeight - h - pad);
+    pop.style.left = left + 'px';
+    pop.style.top = Math.max(pad, top) + 'px';
+    pop.style.visibility = '';
+    pop.style.display = '';
+  };
+  btn.addEventListener('mouseenter', place);
+  btn.addEventListener('focus', place);
+}
+
 try {
   const lang = (navigator.language || '').toLowerCase();
   if (!lang.startsWith('zh')) document.title = 'YuZip';

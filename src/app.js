@@ -146,17 +146,13 @@ for (const t of document.querySelectorAll('.tab')) {
 }
 
 
-// 错误按来源分开记，否则 ping 成功会清掉 jobs 的失败提示
-
-
-const statusMsgs = {};   
-function setStatus(ok, text, source) {
+let statusMsg = '';
+function setStatus(ok, text) {
   const el = $('conn-status');
   if (!el) return;
-  statusMsgs[source || 'ping'] = ok ? '' : (text || '连接失败');
-  const failed = Object.values(statusMsgs).find(Boolean);
-  el.hidden = !failed;
-  el.textContent = failed || '';
+  statusMsg = ok ? '' : (text || '连接失败');
+  el.hidden = !statusMsg;
+  el.textContent = statusMsg;
 }
 // 服务状态并入任务轮询（monitorTick）：任务页/监控期间每轮 /api/jobs 的结果已能反映连接状态，
 // 不再另跑 3s 一次的 /api/ping 定时器，避免两条轮询并存与慢网堆叠。
@@ -2020,16 +2016,15 @@ function makeTreeRow(node, depth, sel) {
   sel.checked = st === 'checked'; sel.indeterminate = st === 'partial';
   sel.onchange = () => setNodeChecked(node, sel.checked);
   row.appendChild(sel);
-  const tog = document.createElement('span'); tog.className = 'tree-toggle';
+  let tog = document.createElement('span'); tog.className = 'tree-toggle';
   if (node.children.size) {
+    tog = document.createElement('button');
+    tog.type = 'button';
+    tog.className = 'tree-toggle';
     tog.textContent = node._expanded ? '收起' : '展开';
-    tog.setAttribute('role', 'button');
-    tog.setAttribute('tabindex', '0');
     tog.setAttribute('aria-label', (node._expanded ? '折叠 ' : '展开 ') + node.name);
+    tog.setAttribute('aria-expanded', String(!!node._expanded));
     tog.onclick = () => toggleTreeNode(node);
-    tog.onkeydown = (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleTreeNode(node); }
-    };
   }
   row.appendChild(tog);
   const name = document.createElement('span');
@@ -2321,6 +2316,12 @@ function drawPage() {
 
 // —— 职责：来源列表与统计 ——
 const sourceStats = {};   
+function cacheSourceStats(items, list) {
+  items.forEach((it, i) => {
+    if (list[i] != null) sourceStats[list[i]] = it;
+    if (it.path) sourceStats[it.path] = it;
+  });
+}
 // /api/stat 单次≤200路径（core.py:67），超量400
 // 分批请求，避免超200时整批400、所有chip无大小
 const STAT_BATCH = 200;
@@ -2352,10 +2353,7 @@ async function loadSourceStats() {
     const list = sources.slice();
     const items = await statPaths(list);
     if (!srcStatGuard.isCurrent(seq)) return;
-    items.forEach((it, i) => {
-      if (list[i] != null) sourceStats[list[i]] = it;
-      if (it.path) sourceStats[it.path] = it;
-    });
+    cacheSourceStats(items, list);
     renderSources();
   } catch (e) {
     if (srcStatGuard.isCurrent(seq)) toast('无法读取文件大小：' + e.message);
@@ -2468,10 +2466,7 @@ async function loadExtractStatsNow() {
   try {
     const items = await statPaths(list);   // 分批拉，避免超200整批400
     if (!extractStatGuard.isCurrent(seq) || extractSelection().join(', ') !== key) return;
-    items.forEach((it, i) => {
-      if (i < list.length) sourceStats[list[i]] = it;
-      if (it.path) sourceStats[it.path] = it;
-    });
+    cacheSourceStats(items, list);
     // 不调用 renderExtractChips，避免递归触发本函数
     renderChips('extract-chips', extractSelection(), true, removeExtractAt);
     syncExtractMode();
@@ -3633,7 +3628,7 @@ async function refreshTasks() {
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
     if (r.downloads && !downloadBusy && revision === downloadRevision) renderDownloads(r.downloads);
     batchTotals = r.batches || {};
-    setStatus(true, '', 'jobs');
+    setStatus(true, '');
     const changed = new Map((r.jobs || []).map(j => [j.id,j]));
     const jobs = r.ids ? r.ids.map(id => changed.get(id) || historyRows.get(id)).filter(Boolean) : [...changed.values()];
     historyRows.clear();
@@ -3706,7 +3701,7 @@ async function refreshTasks() {
     firstTaskSync = false;   
     return jobs;
   } catch (e) {
-    setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
+    setStatus(false, '任务监测连接失败: ' + e.message);
     return null;   
   } finally {
     jobsInFlight = false;
@@ -3788,7 +3783,7 @@ async function monitorTick() {
     monitorKick = false;
   } catch (e) {
     idle = true;
-    setStatus(false, '任务监测连接失败: ' + e.message, 'jobs');
+    setStatus(false, '任务监测连接失败: ' + e.message);
   }
   monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);
@@ -4401,10 +4396,7 @@ $('btn-archive').onclick = async () => {
       if (unknown.length) {
         try {
           const items = await statPaths(unknown);
-          items.forEach((it, i) => {
-            sourceStats[unknown[i]] = it;
-            if (it.path) sourceStats[it.path] = it;
-          });
+          cacheSourceStats(items, unknown);
         } catch (e) {  }
       }
       const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
@@ -4920,32 +4912,24 @@ $('panel-create').addEventListener('change',packSummary);
 
 function loadDefaults() {
   const s = currentSettings();
-  for (const [key, field] of [['defaultFormat','archive-fmt'],['defaultLevel','level'],['defaultPolicy','policy'],['defaultThreads','ex-threads']]) {
-    const original = $(field);
-    const control = $('pref-' + key);
-    control.innerHTML = original.innerHTML;
-    original.value = control.value = s[key] || original.value;
-    control.onchange = () => {
-      const value = control.value;
-      $('defaults-state').textContent = '正在保存…';
+  for (const [key, id, label] of [['defaultFormat','archive-fmt','压缩格式'],['defaultLevel','level','压缩级别'],
+    ['defaultPolicy','policy','同名处理'],['defaultThreads','ex-threads','线程数']]) {
+    const el = $(id);
+    if (s[key]) el.value = s[key];
+    el.addEventListener('change', () => {
+      const value = el.value;
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {
           const r = await api('/api/settings','POST',{[key]:value});
           if (r.settings?.[key] !== value) throw Error('服务器未保存偏好设置');
           cfg.settings = r.settings;
           saveRetry(key);
-          $('defaults-state').textContent = '已保存，下次打开生效';
-        } catch(e) {
-          if (control.value === value) {
-            control.value = currentSettings()[key] || original.value;
-            retryPreference(key,control,value);
-          }
-          $('defaults-state').textContent = '保存失败，请重新选择';
+        } catch (e) {
+          if (el.value === value) saveRetry(key,label,() => { el.value = value; el.dispatchEvent(new Event('change')); });
           toast('保存失败 ' + e.message);
         }
-        updateFoldSummaries();
       });
-    };
+    });
   }
   $('ar-threads').value = $('ex-threads').value;
   syncArchiveFormatOptions({quiet:true});
@@ -4955,7 +4939,7 @@ function loadDefaults() {
 const foldControls = [];
 // 现有各栏的折叠位已持久化，新增栏使用下一个位，不随显示顺序变化。
 const settingCards = [document.querySelector('#panel-settings .card:has(#vault-list)'),
-  ...document.querySelectorAll('#panel-settings .card:not(.authorizations):not(.appearance):not(:has(#vault-list))'),
+  ...document.querySelectorAll('#panel-settings .card:not(.authorizations):not(:has(#vault-list))'),
   document.querySelector('#panel-settings .authorizations')];
 function updateFoldSummaries() {
   const s = currentSettings();
@@ -4964,12 +4948,6 @@ function updateFoldSummaries() {
     const summary = card.querySelector('.fold-summary');
     if (card.querySelector('#vault-list')) {
       summary.textContent = vaultLoaded ? vault.length + ' 条记录' : '当前账号的密码';
-    } else if (card.classList.contains('defaults')) {
-      summary.textContent = [...card.querySelectorAll('select')].map(el => {
-        const text = el.selectedOptions[0]?.textContent || '';
-        if (el.id === 'pref-defaultThreads') return '线程 ' + text;
-        return el.id === 'pref-defaultFormat' ? text.toUpperCase() : text;
-      }).filter(Boolean).join(' · ');
     } else if (card.classList.contains('authorizations')) {
       summary.textContent = $('grant-count').textContent;
     } else if (card.querySelector('#set-recursive')) {
@@ -5043,10 +5021,6 @@ function saveRetry(id,label,retry) {
   }
   area.hidden = !area.childElementCount;
 }
-function retryPreference(key,control,value) {
-  const labels = {defaultFormat:'压缩格式',defaultLevel:'压缩等级',defaultPolicy:'同名处理',defaultThreads:'线程数'};
-  saveRetry(key,labels[key],() => { control.value = value; control.onchange(); });
-}
 function restoreFolds() {
   const mask = cfg?.settings?.foldedSettings ?? 24;
   foldControls.forEach((apply,i) => apply(!(mask & (1 << i))));
@@ -5091,6 +5065,25 @@ for (const id of MODAL_IDS) {
   });
 }
 
+
+// 悬浮说明按视口夹取位置，避免靠近屏幕边缘时被裁切。
+for (const btn of document.querySelectorAll('.help')) {
+  const pop = btn.querySelector('.help-pop');
+  const place = () => {
+    pop.style.visibility = 'hidden';
+    pop.style.display = 'block';
+    const r = btn.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight, pad = 12;
+    const left = Math.max(pad, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - pad));
+    const above = r.top - h - 10;
+    const top = above >= pad ? above : Math.min(r.bottom + 10, innerHeight - h - pad);
+    pop.style.left = left + 'px';
+    pop.style.top = Math.max(pad, top) + 'px';
+    pop.style.visibility = '';
+    pop.style.display = '';
+  };
+  btn.addEventListener('mouseenter', place);
+  btn.addEventListener('focus', place);
+}
 
 try {
   const lang = (navigator.language || '').toLowerCase();

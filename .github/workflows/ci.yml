@@ -111,7 +111,7 @@ jobs:
           print('manifest/i18n 同步校验通过（含 en-US 版本号）')
           PY
 
-      # 唯一计数来源：tests-regress.py 增删用例时同步这里与 README「期望 N pass」。
+      # 用例计数来源：tests-regress.py 与 tests-features.py 增删用例时同步下方期望值。
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
@@ -145,7 +145,7 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
-          EXPECTED_FEATURES: '95'
+          EXPECTED_FEATURES: '96'
         run: |
           set -euo pipefail
           python3 tools/tests-features.py | tee /tmp/features.out

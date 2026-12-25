@@ -54,13 +54,15 @@ def _load_libzstd():
     _LIBZSTD_FAILED = True
     _LIBZSTD_FAILED_AT = time.monotonic()
     return None
-def _source_total_bytes(paths):
-    """估算源文件总字节数（目录递归累加），用于流式压缩的进度百分比。"""
+def _source_total_bytes(paths, job=None):
+    """估算源文件总字节数（目录递归累加），用于空间预算与流式压缩进度。"""
     total = 0
     for path in paths:
         try:
             if os.path.isdir(path):
                 for root, _dirs, files in os.walk(path):
+                    if job and job.get("cancelled"):
+                        raise RuntimeError("任务已取消")
                     for name in files:
                         try:
                             total += os.path.getsize(os.path.join(root, name))
@@ -309,15 +311,7 @@ def _do_archive_impl(job, params):
     # 共用同盘预算。预留源文件大小的上界估计，不依赖客户端报告的数字。
     if job.get("_slot"):
         job["_writing"] = out
-        estimate = 0
-        for source in sources:
-            if os.path.isfile(source):
-                estimate += os.stat(source).st_size
-                continue
-            for directory, _, files in os.walk(source):
-                if job.get("cancelled"):
-                    raise RuntimeError("任务已取消")
-                estimate += sum(os.lstat(os.path.join(directory, name)).st_size for name in files)
+        estimate = _source_total_bytes(sources, job=job)
         job["_source_total"] = estimate
         _yz_acl._check_free_space(out, estimate, job=job)
     # 非 zip 的自定义密码编码未实现，提前拦住说明原因。

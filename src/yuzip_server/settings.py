@@ -30,7 +30,7 @@ FEATURE_DEFAULTS = {
     "autoPasswordCacheTtl": 60,  # 缓存有效期（分钟，1-1440）
     "batchPassword": False,      # 同一批解压共用已验证密码
     "passwordOrder": "smart",    # 密码库尝试顺序：默认智能排序
-    "foldedSettings": 24,  # 默认折叠清理与嵌套、压缩解压偏好
+    "foldedSettings": 24,  # 默认折叠偏好卡片与授权管理
     "nestedBudgetMiB": 0,       # 0 表示只保留原有的单包限制
     "protectResources": False,
     "pairVolumes": False,
@@ -512,6 +512,19 @@ def _retry_passwords(uid, path, params, settings, extra=None, job=None):
             candidates.append(cached)
     if extra:
         candidates.append(extra)
+    if auto_on and password:
+        # 同一密码文本的常见字节编码优先于其他库条目，避免中文密码 UTF-8/GBK 不匹配时逐个试完整库
+        base_enc = _normalize_password_encoding(encoding)
+        for alt_enc in ("gbk", "big5", "shift_jis"):
+            if alt_enc == base_enc:
+                continue
+            try:
+                alt_raw = password.encode(alt_enc)
+            except (UnicodeEncodeError, LookupError):
+                continue
+            if alt_raw in seen:
+                continue
+            candidates.append({"password": password, "encoding": alt_enc, "source": "input"})
     if auto_on:
         candidates.extend(_yz_batch._batch_candidates(job, uid, settings))
         candidates.extend(password_candidates(uid, password, encoding, settings))

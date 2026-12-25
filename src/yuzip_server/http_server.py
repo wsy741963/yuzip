@@ -4,7 +4,6 @@ import collections
 import glob
 import gzip
 import hashlib
-import json
 import fcntl
 import functools
 import os
@@ -207,6 +206,18 @@ def _exception_as_400(fn):
     return wrapper
 
 
+def _remove_queued_jobs(jid):
+    """摘除等待队列中的指定任务（调用方须持有 PARALLEL_LOCK）；返回是否摘除成功。"""
+    removed = False
+    for queued in [item for item in _yz_core._JOB_QUEUE if item[0] == jid]:
+        try:
+            _yz_core._JOB_QUEUE.remove(queued)
+            removed = True
+        except ValueError:
+            pass
+    return removed
+
+
 def _cancel_job_procs(procs):
     """取消任务时终止子进程（terminate 等 5 秒，超时 kill）；返回是否有进程被确认停止。"""
     alive = []
@@ -259,11 +270,7 @@ def _resubmit_job(job, params, uid, **overrides):
         _yz_jobs.submit_job(new_id, route_fn, submit_params)
     except Exception:
         with _yz_core.PARALLEL_LOCK:
-            for item in [i for i in _yz_core._JOB_QUEUE if i[0] == new_id]:
-                try:
-                    _yz_core._JOB_QUEUE.remove(item)
-                except ValueError:
-                    pass
+            _remove_queued_jobs(new_id)
         with _yz_core.JOBS_LOCK:
             job = _yz_core.JOBS.get(new_id)
             if job and not job.get("done"):
@@ -551,13 +558,7 @@ def _post_cancel(handler, data, uid):
         return
     # 排队中直接摘除，并同步收尾状态，避免永久留在队列中无法回收。
     with _yz_core.PARALLEL_LOCK:
-        removed = False
-        for queued in [item for item in _yz_core._JOB_QUEUE if item[0] == jid]:
-            try:
-                _yz_core._JOB_QUEUE.remove(queued)
-                removed = True
-            except ValueError:
-                pass
+        removed = _remove_queued_jobs(jid)
         if removed:
             _yz_core._job_update(job, done=True, finished=time.time(),
                         error="任务已取消", queued=False)
@@ -730,14 +731,8 @@ def _post_job_delete(handler, data, uid):
         except Exception:
             pass
     # 排队中任务摘除队列并立即移除记录，避免留下等待中的记录。
-    removed = False
     with _yz_core.PARALLEL_LOCK:
-        for queued in [item for item in _yz_core._JOB_QUEUE if item[0] == jid]:
-            try:
-                _yz_core._JOB_QUEUE.remove(queued)
-                removed = True
-            except ValueError:
-                pass
+        removed = _remove_queued_jobs(jid)
     if removed:
         _yz_core._job_update(job, done=True, finished=time.time(),
                              error="任务已取消", queued=False)
@@ -1182,7 +1177,7 @@ class Handler(BaseHTTPRequestHandler):
         # 同一资源可能通过不同编码到达浏览器，使用弱验证器并按编码区分缓存。
         validator = "W/" + etag
         tags = {item.strip().removeprefix("W/") for item in self.headers.get("If-None-Match", "").split(",")}
-        unchanged = cache != "no-store" and (etag in tags or "*" in tags)
+        unchanged = etag in tags or "*" in tags
         self.send_response(304 if unchanged else 200)
         self.send_header("ETag", validator)
         self.send_header("Vary", "Accept-Encoding")
@@ -1242,10 +1237,8 @@ class Handler(BaseHTTPRequestHandler):
                 _yz_http_helpers.error(self, 400, "密码条目已失效，请重新选择")
                 return
             data["password"] = item["password"]
-            data["passwordEncoding"] = _yz_vault.vault_entry_encoding(item)
-        data.pop("_selection_identity", None)
-        data.pop("_download", None)
-        data.pop("_downloadSize", None)
+            if not data.get("passwordEncoding"):
+                data["passwordEncoding"] = _yz_vault.vault_entry_encoding(item)
         if path in ("/api/extract", "/api/preview"):
             try:
                 _yz_listing._resolve_selection(data, uid)
