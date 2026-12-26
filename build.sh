@@ -247,7 +247,7 @@ prepare_aes_lib() {
     elif [ -s "$dest" ] && [ -f "$stamp" ]; then
       die "yuzip-aes 源码已变更，缓存 stamp 与当前源码不一致：$dest；且未找到 cargo，请安装 Rust 工具链重编（切勿用旧内核打包）"
     elif [ -s "$dest" ]; then
-      die "yuzip-aes 旧缓存缺少 stamp（来源版本未知，不再静默复用）：$dest；请安装 cargo 重编或删除该缓存后重试"
+      die "yuzip-aes 旧缓存缺少 stamp（来源版本未知，不再静默复用）：${dest}；请安装 cargo 重编或删除该缓存后重试"
     else
       die "missing yuzip-aes native library: $dest (build rust/yuzip-aes with cargo before packaging)"
     fi

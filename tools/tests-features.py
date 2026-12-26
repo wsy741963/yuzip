@@ -838,6 +838,8 @@ class _FakeHandler:
         self.code = None
     def _path(self):
         return self.path
+    def _do_GET(self):
+        server.Handler._do_GET(self)
     def _uid(self):
         return self._uid_val
     def send_response(self, code):
@@ -1267,7 +1269,6 @@ def _batch_shared():
     uid = 6011
     settings(uid, batchPassword=True, recursiveExtract=True)
     d = Path(fresh_dir(ROOT + "/batchshared"))
-    d.mkdir()
     secret = "same-pass-987"
     inner = str(d / "inner.zip")
     server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
@@ -1327,7 +1328,6 @@ check("password order is independent from vault display", _vault_order)
 def _budget_and_protection():
     uid = 6015
     d = Path(fresh_dir(ROOT + "/budget"))
-    d.mkdir()
     small = Path(make_zip(str(d / "child.zip"), [("file.txt", b"small")])).read_bytes()
     outer = make_zip(str(d / "root.zip"), [("app/start.exe", b"MZP"), ("app/data.zip", small),
                                           ("other/data.zip", small), ("extra.zip", small)])
@@ -1354,7 +1354,6 @@ def _nested_retry():
     uid = 6016
     settings(uid, recursiveExtract=True, deleteOriginal=True)
     d = Path(fresh_dir(ROOT + "/retry"))
-    d.mkdir()
     inner = str(d / "password.zip")
     server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": inner,
                               "fmt": "zip", "password": "redo"})
@@ -1389,7 +1388,6 @@ def _batch_parts():
     # 全局关闭配对，仅本次批量任务开启；验证单次选项可覆盖全局设置。
     settings(uid, recursiveExtract=True, pairVolumes=False, deleteOriginal=True, cleanupNested=True)
     d = Path(fresh_dir(ROOT + "/batchparts"))
-    d.mkdir()
     paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True})
@@ -1423,7 +1421,6 @@ def _batch_parts_cleanup_off():
     # 全局保留原包且开启中间包清理；本次显式取消保留原包并关闭中间包清理。
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=False)
     d = Path(fresh_dir(ROOT + "/batchpartskeep"))
-    d.mkdir()
     paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
@@ -1445,7 +1442,6 @@ def _batch_parts_keep_original():
     uid = 6024
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=False, deleteOriginal=True)
     d = Path(fresh_dir(ROOT + "/batchpartskeeporig"))
-    d.mkdir()
     paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1):
         ids = _batch_post(uid, paths, options={"recursiveExtract": True, "pairVolumes": True,
@@ -1464,7 +1460,6 @@ def _batch_parts_partial_failure():
     uid = 6025
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=False, deleteOriginal=True)
     d = Path(fresh_dir(ROOT + "/batchpartspartial"))
-    d.mkdir()
     whole = Path(make_zip(str(d / "joined.zip"), [("joined.txt", b"test payload")])).read_bytes()
     paths = [
         make_zip(str(d / "part1.zip"), [("ok.zip.001", whole[:64])]),
@@ -1488,7 +1483,6 @@ def _deferred_original_cleanup_guards():
     from yuzip_server import batch as batch_mod, acl
     uid = 6026
     d = Path(fresh_dir(ROOT + "/deferred_cleanup"))
-    d.mkdir()
     a, b = d / "a.zip", d / "b.zip"
     a.write_bytes(b"a")
     b.write_bytes(b"b")
@@ -1512,7 +1506,6 @@ def _batch_parts_cleanup_failure():
     uid = 6022
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=False)
     d = Path(fresh_dir(ROOT + "/batchpartsfail"))
-    d.mkdir()
     paths = make_split_parts(d)
     with patch.object(server, "heavy_limit", return_value=1), \
             patch.object(acl, "may_remove_original", return_value=False):
@@ -1530,7 +1523,6 @@ def _encrypted_batch_parts():
     uid = 6020
     settings(uid, batchPassword=True, recursiveExtract=True, pairVolumes=True)
     d = Path(fresh_dir(ROOT + "/encparts"))
-    d.mkdir()
     password = "volume-answer"
     whole = str(d / "secure.7z")
     server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": whole,
@@ -1558,7 +1550,6 @@ def _batch_mixed_passwords():
     uid = 6018
     settings(uid, batchPassword=True)
     d = Path(fresh_dir(ROOT + "/mixedpwd"))
-    d.mkdir()
     paths = []
     answers = {}
     for i, (password, encoding) in enumerate([("密码甲", "gbk"), ("alternate", ""), ("密码甲", "gbk")]):
@@ -1580,7 +1571,6 @@ def _batch_cancel_and_origin():
     uid = 6019
     s = settings(uid, batchPassword=True, recursiveExtract=True, pairVolumes=True, deleteOriginal=True)
     d = Path(fresh_dir(ROOT + "/cancelparts"))
-    d.mkdir()
     outer = make_zip(str(d / "first.zip"), [("data.zip.001", b"PK"), ("data.zip.002", b"data")])
     with patch.object(server, "heavy_limit", return_value=0):
         ids = _batch_post(uid, [outer, str(d / "second.zip")])
@@ -1612,7 +1602,6 @@ def _batch_with_extra_volumes():
     uid = 6120
     settings(uid, recursiveExtract=True, pairVolumes=True, cleanupNested=True, deleteOriginal=True)
     root = Path(fresh_dir(ROOT + "/extra-volumes"))
-    root.mkdir()
     zip_data = make_zip(root / "base.zip", [("a.txt", b"payload")]).read_bytes()
     other = make_zip(root / "second.zip", [("other.txt", b"unrelated")]).read_bytes()
     subprocess.run([server.SEVENZ, "a", "-t7z", "base.7z", "base.zip"],
@@ -1721,7 +1710,6 @@ def _queued_cache_revocation():
     from yuzip_server import jobs
     uid = 6126
     d = Path(fresh_dir(ROOT + "/cache-revoke"))
-    d.mkdir()
     (d / "input").write_bytes(b"file")
     subprocess.run([server.SEVENZ, "a", "-t7z", "-pfixture", "-mhe=on", "secure.7z", "input"],
                    cwd=d, check=True, stdout=subprocess.DEVNULL)
@@ -1773,7 +1761,6 @@ check("only committed files recurse and overwrite errors roll back", _transactio
 
 def _preserve_changed_nested():
     base = Path(fresh_dir(ROOT + "/changed-nested"))
-    base.mkdir()
     inner = make_zip(str(base / "inner.zip"), [("payload", b"test")])
     path = make_zip(str(base / "outer.zip"), [("inner.zip", Path(inner).read_bytes())])
     settings(8140, recursiveExtract=True, cleanupNested=True, deleteOriginal=True)
@@ -1794,7 +1781,6 @@ check("changed archive before detection prevents deletion of original", _preserv
 
 def _incomplete_cleanup():
     base = Path(fresh_dir(ROOT + "/cleanup-fault"))
-    base.mkdir()
     parts = [str(base / ("a.7z.00%d" % i)) for i in (1, 2, 3)]
     for part in parts:
         Path(part).write_bytes(b"data")
@@ -1817,7 +1803,6 @@ check("partial volume cleanup and original deletion errors remain visible", _inc
 def _selection_contract():
     uid = 7011
     base = Path(fresh_dir(ROOT + "/byid"))
-    base.mkdir()
     names = ["report-%04d-" % i + "a" * 91 + ".txt" for i in range(1050)]
     path = make_zip(str(base / "large.zip"), [(n,b"1") for n in names])
     settings(uid)
@@ -2086,7 +2071,6 @@ check("concurrent extraction reserves and releases space by device", _volume_res
 
 def _failed_member():
     folder = Path(fresh_dir(os.path.join(ROOT, "failed-member")))
-    folder.mkdir()
     (folder / "bad").write_bytes(b"bad")
     error = server._inspect_7z_errors("ERROR: CRC Failed in encrypted file. Wrong password? : bad")
     assert error["has_pw_hint"] and error["failed"] == ["bad"]
@@ -2447,7 +2431,7 @@ def _delete_permissions():
             patch.object(acl, "_app_roots", return_value=([str(folder)], True)), \
             patch.object(acl, "check_acl") as access:
         for failed in ("write","delete"):
-            access.side_effect = lambda p, u, mode="read": not (p == arc and mode == failed)
+            access.side_effect = lambda p, u, mode="read", fresh=False: not (p == arc and mode == failed)
             _new_api("authorizations", dict(action="check-delete", paths=[arc]), uid, 400)
             try:
                 server.do_extract(job(), params)
@@ -2473,7 +2457,6 @@ def _split_original_cleanup():
     uid = 8127
     for fmt in ("7z", "zip"):
         base = Path(fresh_dir(ROOT + "/splitdel-" + fmt))
-        base.mkdir(parents=True)
         src = base / "data.bin"
         src.write_bytes(os.urandom(180 * 1024))
         out = str(base / ("vol." + fmt))
@@ -2505,7 +2488,6 @@ def _nested_split_cleanup():
     uid = 8128
     for fmt in ("7z", "zip"):
         base = Path(fresh_dir(ROOT + "/nestsplit-" + fmt))
-        base.mkdir(parents=True)
         src = base / "data.bin"
         src.write_bytes(os.urandom(180 * 1024))
         out = str(base / ("inner." + fmt))
@@ -2606,7 +2588,6 @@ def _auto_vault_gbk_and_vaultid():
     uid = 3302
     settings(uid, autoPassword=True, autoPasswordCache=False, recursiveExtract=False, deleteOriginal=False)
     d = fresh_dir(ROOT + "/vault_gbk_auto")
-    os.makedirs(d)
     path = d + "/gbk_pwd.zip"
     server.do_archive(job(), {"sources": [ROOT + "/src/hello.txt"], "output": path,
                               "fmt": "zip", "password": "中文密码", "passwordEncoding": "gbk"})
@@ -2664,7 +2645,6 @@ def _vault_key_protection_contract():
     """密钥损坏或缺失但库内仍有密文时拒绝静默重建（避免已存密码全部失效），无密文空库仍可初始化。"""
     uid = 7017
     base = fresh_dir(ROOT + "/vault-key")
-    os.makedirs(base, exist_ok=True)
     saved = (server.VAULT_FILE, server.VAULT_KEY_FILE, server._VAULT_KEY)
     try:
         server.VAULT_FILE = base + "/passwords.json"
