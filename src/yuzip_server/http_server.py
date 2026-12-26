@@ -312,7 +312,7 @@ def _resubmit_job(job, params, uid, **overrides):
     if route_fn is None:
         raise ValueError("该任务类型不支持重试")
     submit_params = dict(params)
-    submit_params["uid"] = uid
+    submit_params["uid"] = int(uid)
     submit_params.update(overrides)
     new_id = _yz_jobs.new_job(job["kind"], job.get("title", ""), uid, submit_params)
     if job.get("_retry_identity"):

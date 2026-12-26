@@ -270,7 +270,7 @@ _sync = _tasks_src[_tasks_src.index("if (j.done && !seenJobs.has(j.id))"):
 check("first sync still prompts pending password",
       _sync.index("if (j.needPassword && !j.ok)") < _sync.index("firstTaskSync && !jobParams.has(j.id)"))
 check("first sync still prompts pending confirm",
-      _sync.index("if (j.needConfirm && !j.ok)") < _sync.index("firstTaskSync && !jobParams.has(j.id)"))
+      _sync.index("j.needConfirm && !j.ok") < _sync.index("firstTaskSync && !jobParams.has(j.id)"))
 _tasks_src = None
 
 # 11) _resubmit_job 抛错时回滚旧任务的占位/确认状态，恢复可重试
