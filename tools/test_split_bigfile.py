@@ -1,5 +1,5 @@
 """分卷大文件解压回归（Bug A 合并临时文件误当产物 / Bug B tar 流用首卷）；需 YUZIP_7Z。"""
-import os, tempfile, shutil, collections, subprocess, gzip
+import os, atexit, tempfile, shutil, collections, subprocess, gzip
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 import testlib
@@ -9,7 +9,9 @@ _var = testlib.isolate(testlib.test_var(), os.path.join(HERE, os.pardir, "src"))
 import server
 
 SEVENZ = testlib.require_7z(server)
-ROOT = os.environ.get("YUZIP_TMP", "/tmp/e2e2")
+# 每次独立临时根并注册清理，不复用固定 /tmp 目录、不把 /tmp 放行成卷根。
+ROOT = tempfile.mkdtemp(prefix="yuzip-split-big-")
+atexit.register(shutil.rmtree, ROOT, True)
 _real = testlib.allow_test_root(server, ROOT)
 
 PASS = []

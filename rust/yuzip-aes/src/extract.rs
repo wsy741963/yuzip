@@ -1403,12 +1403,22 @@ pub unsafe extern "C" fn yuzip_aes_ctr_xor_le(
 
 #[no_mangle]
 pub unsafe extern "C" fn yuzip_crc32(data_ptr: *const u8, data_len: usize, init: u32) -> u32 {
-    let data = if data_ptr.is_null() || data_len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(data_ptr, data_len)
-    };
-    let mut hasher = Crc32Hasher::new_with_initial(init);
-    hasher.update(data);
-    hasher.finalize()
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data_ptr.is_null() && data_len > 0 {
+            // 仅非零长度配空指针为无效参数，返回 0；空切片仍走原计算路径。
+            return None;
+        }
+        let data = if data_len == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(data_ptr, data_len)
+        };
+        let mut hasher = Crc32Hasher::new_with_initial(init);
+        hasher.update(data);
+        Some(hasher.finalize())
+    }));
+    match result {
+        Ok(Some(crc)) => crc,
+        _ => 0,
+    }
 }

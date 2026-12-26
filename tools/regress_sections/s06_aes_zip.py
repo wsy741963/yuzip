@@ -314,7 +314,7 @@ def _test_native_aes_loaded_when_configured():
         from yuzip_server import extract as _extract_mod
         assert _extract_mod._native_aes_lib() is not None, 'YUZIP_AES_LIB 已配置但原生库未加载'
         return '原生 AES 库已加载'
-    return '未配置 YUZIP_AES_LIB，使用 Python 回退路径'
+    return 'skip: 未配置原生 AES 库 YUZIP_AES_LIB'
 
 
 check('native AES library status', _test_native_aes_loaded_when_configured)

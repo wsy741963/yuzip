@@ -175,7 +175,20 @@ async function openBrowser(target, startPath, multi, isDir) {
 }
 let searchTimer;
 async function renderBrowser(path, offset=0, query='') {
-  clearTimeout(searchTimer);
+  if (offset > 0) {
+    const liveQuery = ($('browse-search').value || '').trim();
+    // 防抖未落定时先按实时关键词查首屏，避免旧 offset 与旧关键词混用
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+      const currentPath = $('browse-path').value.trim() || browsePath || path;
+      return renderBrowser(currentPath, 0, liveQuery);
+    }
+    query = liveQuery;
+  } else {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
   const seq = browseGuard.next();
   if (!offset) $('browse-list').textContent = '加载中…';
   try {
@@ -187,9 +200,10 @@ async function renderBrowser(path, offset=0, query='') {
       browseRecent.length = Math.min(5, browseRecent.length);
     }
     $('browse-path').value = r.path;
+    // 分页时不回写搜索框，避免打断正在输入的内容
     $('btn-browse-current-folder').textContent =
       '选择当前文件夹：' + (r.path.split('/').pop() || r.path);
-    $('browse-search').value = query;
+    if (!offset) $('browse-search').value = query;
     const crumb = $('browse-crumb');
     crumb.replaceChildren();
     let prefix = '';
@@ -218,46 +232,44 @@ async function renderBrowser(path, offset=0, query='') {
       empty.textContent = '此目录下没有可访问的文件或文件夹'; list.appendChild(empty);
     }
     for (const e of r.entries) {
-      const b = document.createElement('button');
-      b.className = 'browse-item'; b.type = 'button';
       if (!e.dir && browseDirOnly) continue;
+      const multiFolder = e.dir && browseMulti;
+      const b = document.createElement(multiFolder ? 'div' : 'button');
+      b.className = 'browse-item';
+      if (!multiFolder) b.type = 'button';
       b.dataset.browsePath = e.path;
       b.dataset.browseName = e.name;
       if (e.dir) {
-        
         const chosen = browseMulti && browseSelection.has(e.path);
         b.classList.add('browse-folder');
         if (chosen) b.classList.add('selected');
-        b.innerHTML = '';
-        if (browseMulti) {
-          
-          const mark = document.createElement('span');
-          mark.className = 'browse-check';
-          mark.textContent = chosen ? '已选' : '未选';
-          mark.setAttribute('role', 'checkbox');
-          mark.setAttribute('tabindex', '0');
-          mark.setAttribute('aria-checked', chosen ? 'true' : 'false');
-          mark.setAttribute('aria-label', '选择 ' + e.name);
+        if (multiFolder) {
+          // 外层容器与进入、勾选两个按钮平级，避免 button 内嵌套可交互控件
           const toggle = () => {
             if (browseSelection.has(e.path)) browseSelection.delete(e.path);
             else browseSelection.add(e.path);
-            
             refreshBrowseRows();
           };
-          mark.onkeydown = (ev) => {
-            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); }
-          };
-          mark.onclick = (ev) => {
-            ev.stopPropagation();
-            toggle();
-          };
+          const mark = document.createElement('button');
+          mark.type = 'button';
+          mark.className = 'browse-check';
+          mark.textContent = chosen ? '已选' : '未选';
+          mark.setAttribute('role', 'checkbox');
+          mark.setAttribute('aria-checked', chosen ? 'true' : 'false');
+          mark.setAttribute('aria-label', '选择 ' + e.name);
+          mark.onclick = (ev) => { ev.stopPropagation(); toggle(); };
+          const openDir = document.createElement('button');
+          openDir.type = 'button';
+          openDir.className = 'browse-open';
+          openDir.textContent = e.name;
+          openDir.onclick = (ev) => { ev.stopPropagation(); renderBrowser(e.path); };
           b.appendChild(mark);
-          b.appendChild(document.createTextNode(' ' + e.name));
+          b.appendChild(openDir);
         } else {
           b.textContent = e.name;
+          // 单选进目录时清此前文件选择，避免确定时取到旧文件
+          b.onclick = () => { browseSelection.clear(); renderBrowser(e.path); };
         }
-        // 单选进目录时清此前文件选择，避免确定时取到旧文件
-        b.onclick = () => { if (!browseMulti) browseSelection.clear(); renderBrowser(e.path); };
       } else {
         const chosen = browseSelection.has(e.path);
         b.classList.add('browse-file');
@@ -282,14 +294,26 @@ async function renderBrowser(path, offset=0, query='') {
       const more = document.createElement('button');
       more.className = 'ghost browse-next';
       more.textContent = '加载更多';
-      more.onclick = () => { more.disabled = true; renderBrowser(r.path,r.next,query); };
+      more.onclick = () => {
+        more.disabled = true;
+        more.textContent = '加载中…';
+        renderBrowser(r.path, r.next, ($('browse-search').value || '').trim());
+      };
       list.appendChild(more);
     }
   } catch (err) {
     if (!browseGuard.isCurrent(seq)) return;
-    $('browse-list').innerHTML = '';
-    const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
-    $('browse-list').appendChild(p);
+    const list = $('browse-list');
+    if (!offset) {
+      list.innerHTML = '';
+      const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
+      list.appendChild(p);
+    } else {
+      // 分页失败保留已加载行与勾选态，仅恢复“加载更多”供重试
+      const more = list.querySelector('.browse-next');
+      if (more) { more.disabled = false; more.textContent = '重试加载'; }
+      toast(err.message || '加载更多失败，请重试', 'warning');
+    }
   }
 }
 $('btn-browse-current-folder').onclick = () => {
@@ -376,5 +400,8 @@ $('browse-search').oninput = () => {
   const query = $('browse-search').value.trim();
   browseGuard.invalidate();
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => renderBrowser(browsePath,0,query),220);
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    renderBrowser(browsePath,0,query);
+  },220);
 };

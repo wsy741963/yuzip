@@ -523,7 +523,7 @@ dialog::backdrop{background:var(--overlay)}
   border:1px solid var(--border);border-left:4px solid var(--info);
   background:var(--bg-card);color:var(--text-main);
   font-size:var(--fs-base);line-height:1.45;box-shadow:var(--shadow-pop);
-  z-index:90;white-space:pre-wrap;cursor:pointer;display:flex;align-items:flex-start;gap:10px;
+  z-index:100000;white-space:pre-wrap;cursor:pointer;display:flex;align-items:flex-start;gap:10px;
   animation:rise var(--dur-base) var(--ease);
 }
 .toast::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;margin-top:7px;background:var(--info)}
@@ -566,8 +566,11 @@ dialog::backdrop{background:var(--overlay)}
 .browse-up{color:var(--text-link);font-weight:var(--fw-semibold)}
 .browse-item.selected{background:var(--bg-selected);color:var(--text-link);font-weight:var(--fw-semibold)}
 .browse-folder{font-weight:var(--fw-semibold);color:var(--text-main)}
-.browse-check{display:inline-block;min-width:36px;margin-right:8px;padding:2px 4px;text-align:center;color:var(--text-link);font-size:var(--fs-xs);border:1px solid var(--border);border-radius:var(--r-xs)}
+.browse-check{display:inline-block;flex:none;min-width:36px;margin-right:8px;padding:2px 4px;text-align:center;background:transparent;color:var(--text-link);font-size:var(--fs-xs);border:1px solid var(--border);border-radius:var(--r-xs);cursor:pointer}
+button.browse-check{font-family:inherit;line-height:inherit}
 .browse-item.selected .browse-check{background:var(--bg-card);border-color:var(--primary)}
+div.browse-item{cursor:pointer}
+.browse-open{flex:1;min-width:0;padding:4px 0;border:0;background:transparent;color:inherit;font:inherit;font-weight:inherit;text-align:left;overflow-wrap:anywhere;cursor:pointer}
 .browse-current-folder{display:flex;justify-content:flex-end;padding-bottom:var(--sp-2)}
 .browse-current-folder[hidden]{display:none}
 .browse-current input{width:100%}

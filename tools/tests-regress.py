@@ -138,4 +138,6 @@ for n, e in fail:
     print(" -", n, e)
 for n, r in skipped:
     print(" s", n, r)
+testlib.check_expected_counts(len(ok), len(fail), len(skipped), "EXPECTED_REGRESS",
+                              include_skipped=True)
 sys.exit(1 if fail else 0)

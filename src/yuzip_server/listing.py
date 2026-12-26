@@ -4,6 +4,7 @@ import collections
 import hashlib
 import os
 import re
+import stat
 import struct
 import subprocess
 import tempfile
@@ -12,6 +13,11 @@ import time
 import uuid
 from . import config as _yz_config
 
+
+class UnsafeArchiveError(Exception):
+    pass
+
+
 def _pwd_arg(password):
     """7-Zip -p 载体：-p 传参与缓存键共用同一口径。"""
     return _yz_settings.sevenz_password_arg(password or "")
@@ -19,10 +25,26 @@ def _pwd_arg(password):
 
 def _zip_listing_entries(zf):
     """把 zipfile 成员转换为统一的列表条目结构。"""
-    return [{"Path": zi.filename, "Size": str(zi.file_size),
-             "Encrypted": "+" if zi.flag_bits & 1 else "-",
-             "Folder": zi.is_dir(), "Attributes": "D" if zi.is_dir() else ""}
-            for zi in zf.infolist()]
+    rows = []
+    for zi in zf.infolist():
+        mode = zi.external_attr >> 16
+        is_link = stat.S_ISLNK(mode) or bool(zi.external_attr & 0x400)
+        attrs = ("D" if zi.is_dir() else "")
+        if is_link:
+            attrs = (attrs + " L").strip()
+        row = {"Path": zi.filename, "Size": str(zi.file_size),
+               "Encrypted": "+" if zi.flag_bits & 1 else "-",
+               "Folder": zi.is_dir(), "Attributes": attrs}
+        if is_link:
+            row["Symbolic Link"] = "+"
+        rows.append(row)
+    return rows
+
+
+def _entry_is_link(entry):
+    attrs = entry.get("Attributes", "") or ""
+    return bool(entry.get("LinkTarget") or entry.get("Symbolic Link")
+                or entry.get("Hard Link") or "L" in attrs.split())
 
 class _ListingParser:
     """逐块处理 7-Zip 的 -slt 输出。保留未完的行、条目和有限错误上下文。"""
@@ -75,7 +97,7 @@ def parse_7z_listing(out):
 
 
 def _finish_listing(entries):
-    # 识别目录：-slt 的 Folder 字段在 24.x 输出 +/-，旧版输出 True/False；直接 bool("−") 会把所有文件误判为目录，导致体积守卫漏算、冲突统计为 0，故显式解析。
+    # -slt 的 Folder 在 24.x 为 +/-、旧版为 True/False，须显式解析以免误判目录。
     for e in entries:
         attrs = e.get("Attributes", "") or ""
         folder = e.get("Folder")
@@ -220,7 +242,8 @@ def list_flight(key, work):
         else:
             leader = False
     if not leader:
-        event.wait()
+        # 跟随者限时等待领队完成；超时后自行执行，避免领队异常时线程永久挂住。
+        event.wait(timeout=20)
         return work()
     try:
         return work()
@@ -249,11 +272,22 @@ def _verdict_get(key):
         _LIST_VERDICTS.move_to_end(key)
         return item[1]
 
-def _verdict_put(key, total):
-    if not key:
+def _verdict_put(key, total, entries=None):
+    if not key or not entries:
         return
+    # 只保留 check_targets 所需的轻量字段，超限则不缓存判定。
+    compact = []
+    estimate = 0
+    for e in entries:
+        row = {"Path": e.get("Path") or "", "Folder": bool(e.get("Folder"))}
+        if e.get("FixedPath"):
+            row["FixedPath"] = e["FixedPath"]
+        estimate += 96 + len(row["Path"]) * 4 + len(row.get("FixedPath") or "") * 4
+        if estimate > 32 * 1024 * 1024:
+            return
+        compact.append(row)
     with _LIST_CACHE_LOCK:
-        _LIST_VERDICTS[key] = (time.monotonic(), total)
+        _LIST_VERDICTS[key] = (time.monotonic(), {"total": total, "entries": compact})
         _LIST_VERDICTS.move_to_end(key)
         while len(_LIST_VERDICTS) > _LIST_VERDICT_MAX:
             _LIST_VERDICTS.popitem(last=False)
@@ -341,15 +375,25 @@ def _load_entries(path, job=None, password_arg="", forced_type=""):
             raise ValueError("密码不支持包含换行符或回车，请修改密码后重试")
         stdin_data = raw + b"\n"
     args += ["--", path]
-    _rc, _out, entries = _stream_listing(args, job, stdin_data)
+    rc, out, entries = _stream_listing(args, job, stdin_data)
+    if job and job.get("cancelled"):
+        raise RuntimeError("任务已取消")
+    if rc != 0:
+        # 密码缺失/错误须进入既有密码重试流程，不能当成普通列表失败放行。
+        if _yz_extract._inspect_7z_errors(out)["has_pw_hint"]:
+            raise _yz_extract._yz_http_helpers.PasswordRequired(
+                "密码错误或压缩包已损坏，请检查密码后重试" if password_arg
+                else "该压缩包需要密码才能列出内容")
+        raise RuntimeError("7-Zip 无法列出压缩包成员（退出码 %s），已拒绝解压" % rc)
     if not entries and _yz_format.is_zip(path):
         try:
             with _yz_splitstream.zip_open(path) as zf:
                 entries = _zip_listing_entries(zf)
         except Exception:
             entries = []
-    if entries:
-        _list_cache_put(key, entries)
+    if not entries:
+        raise RuntimeError("未能从压缩包中列出任何成员，已拒绝解压（归档为空或已损坏）")
+    _list_cache_put(key, entries)
     return entries
 
 def _check_archive_members(entries, total, link_getter, size_confirmed=False,
@@ -362,7 +406,7 @@ def _check_archive_members(entries, total, link_getter, size_confirmed=False,
         name = raw.replace("\\", "/")
         parts = [p for p in name.split("/") if p]
         if name.startswith("/") or ".." in parts or link_getter(e):
-            raise _yz_extract.ExtractLimitExceeded(unsafe_message)
+            raise UnsafeArchiveError(unsafe_message)
         if e.get("Folder"):
             continue
         try:
@@ -395,13 +439,14 @@ def _archive_size_guard(zpath, job=None, password=None, forced_type=None,
     """7z 主路径解压前预估总体积并做体积/路径守卫，返回 (总体积, 成员条目)。"""
     password_arg = _pwd_arg(password)
     entries = _load_entries(zpath, job, password_arg, forced_type or "")
-    # 列不出成员时不阻断，交给后续解压命令报错；用归档磁盘大小作保守体积兜底。
+    if not entries:
+        raise RuntimeError("未能从压缩包中列出任何成员，已拒绝解压")
     try:
         fallback = os.path.getsize(zpath)
     except OSError:
         fallback = 0
     total = _check_archive_members(
-        entries, 0, lambda e: bool(e.get("LinkTarget") or e.get("Symbolic Link") or e.get("Hard Link")) or "L" in (e.get("Attributes", "") or "").split(),
+        entries, 0, _entry_is_link,
         size_confirmed=size_confirmed, members=members, fallback_size=fallback)
     return total, entries
 
@@ -447,7 +492,7 @@ def _split_direct_ok(path, job, password=None):
     return ok
 
 def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, split=False):
-    """单流归档解压前的体积与链接防护；估值走 外层解压 → 7z l -ttar -si，失败不阻断。"""
+    """单流归档解压前的体积与链接防护；估值走外层解压 → 7z l -ttar -si。"""
     total = 0
     # gzip 尾 ISIZE 可快速否决；分卷首卷尾部无意义，跳过。
     if not split:
@@ -467,14 +512,22 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
 
     out = ""
     key = _list_cache_key(path)
+    # 命中缓存、判定缓存或重列前都按当前权限复检，避免缓存绕过 ACL。
+    uid = (job or {}).get("uid")
+    acl_mod = _yz_extract._yz_acl
+    if acl_mod.acl_denied(path, uid) or acl_mod.check_acl(path, uid, "read", fresh=True) is False:
+        raise ValueError("当前用户没有读取该压缩包的权限")
     entries = _list_cache_get(key)
-    # 整包解压只需安全+总体积，复用判定缓存免重解。
+    # 判定缓存命中仍返回轻量成员表，供上层执行与未命中一致的 check_targets。
     if entries is None and not members:
-        cached_total = _verdict_get(key)
-        if cached_total is not None:
-            if not size_confirmed and cached_total > _yz_core.EXTRACT_MAX_BYTES:
-                raise _yz_extract.SizeConfirmRequired(cached_total)
-            return cached_total, None
+        cached = _verdict_get(key)
+        if cached is not None:
+            cached_total = cached["total"] if isinstance(cached, dict) else cached
+            cached_entries = cached.get("entries") if isinstance(cached, dict) else None
+            if cached_entries:
+                if not size_confirmed and cached_total > _yz_core.EXTRACT_MAX_BYTES:
+                    raise _yz_extract.SizeConfirmRequired(cached_total)
+                return cached_total, [dict(e) for e in cached_entries]
     if entries is None:
         out = _tar_list_pipeline(job, path)
         entries = parse_7z_listing(out)
@@ -496,17 +549,15 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
     _ratio_guard(sum(int(float(e.get("Size", 0) or 0)) for e in entries
                       if not e.get("Folder")), packed)
     try:
-        total = _check_archive_members(entries, 0, lambda e: bool(
-            e.get("Symbolic Link") or e.get("Hard Link")
-            or "L" in (e.get("Attributes", "") or "").split()),
+        total = _check_archive_members(entries, 0, _entry_is_link,
             size_confirmed=size_confirmed, members=members, fallback_size=fallback)
     except _yz_extract.SizeConfirmRequired as exc:
         # 体积已知且安全，先记判定；用户确认后重跑不必再解一遍；仅在条目没进列表缓存时留判定，供超大归档免重复解包。
         if not members and entries and len(entries) > _LIST_CACHE_MAX_ENTRIES:
-            _verdict_put(key, exc.size_bytes)
+            _verdict_put(key, exc.size_bytes, entries)
         raise
     if not members and entries and len(entries) > _LIST_CACHE_MAX_ENTRIES:
-        _verdict_put(key, total)
+        _verdict_put(key, total, entries)
     return total, entries
 
 

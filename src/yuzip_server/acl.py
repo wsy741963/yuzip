@@ -465,9 +465,8 @@ def authorizations(uid, revoke=None, *, admin=False, shared=False):
             "sharedAvailable": live, "admin": admin}
 
 
-# 飞牛的单文件授权不进目录列表。客户端路径只用来定位文件，绝不能当作授权证明。
-# 只接受应用账号有显式读权限的普通文件（兼容旧版 POSIX ACL 与新版 trimafs/Windows ACL），
-# 绑定登录 UID 和文件身份，不授予父目录。
+# 飞牛单文件授权不进目录列表，客户端路径只用于定位、不算授权证明。
+# 仅接受显式读权限的普通文件（兼容 POSIX ACL 与 trimafs/Windows ACL），绑定 UID 与文件身份。
 _FILE_GRANTS = collections.OrderedDict()
 _FILE_LOCK = threading.Lock()
 
@@ -488,7 +487,7 @@ def _package_read_acl(path):
             raw = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
         except OSError:
             raw = b""
-        # Linux POSIX ACL xattr v2, ACL_USER = 2, ACL_READ = 4。普通 world-readable 不足以证明授权。
+        # POSIX ACL xattr v2：ACL_USER=2、ACL_READ=4；world-readable 不算授权。
         if raw[:4] == b"\x02\x00\x00\x00" and any(
                 tag == 2 and who == user and perm & 4
                 for tag, perm, who in struct.iter_unpack("<HHI", raw[4:])):

@@ -90,6 +90,7 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
   if (!r.ok || (data && data.ok === false)) {
     const err = new Error((data && data.error) || ('HTTP ' + r.status));
     err.needPassword = !!(data && data.needPassword);
+    err.errorCode = (data && data.errorCode) || '';
     throw err;
   }
   return data || {};
@@ -374,53 +375,95 @@ function createCallbackQueue(deliver) {
 
 
 const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'backup-modal', 'browse-modal', 'size-confirm-modal', 'download-history-modal'];
-let modalTrigger = null;
+const modalStack = [];
+let modalZSeq = 1000;
+function isModalElementVisible(el) {
+  if (!el || el.hidden) return false;
+  if (typeof document.contains === 'function' && !document.contains(el)) return false;
+  if (el.closest && el.closest('[hidden]')) return false;
+  return true;
+}
+function topModalEntry() {
+  for (let i = modalStack.length - 1; i >= 0; i--) {
+    if (isModalElementVisible(modalStack[i].el)) return modalStack[i];
+  }
+  return null;
+}
 function anyModalOpen() {
-  return MODAL_IDS.some(id => !$(id).hidden);
+  return !!topModalEntry();
 }
 function openModal(id, focusSelector) {
-  if (!anyModalOpen()) modalTrigger = document.activeElement;
-  $(id).hidden = false;
+  const el = $(id);
+  if (!el) return;
+  const idx = modalStack.findIndex(item => item.el === el);
+  const trigger = idx >= 0 ? modalStack[idx].trigger : document.activeElement;
+  if (idx >= 0) modalStack.splice(idx, 1);
+  modalStack.push({ id, el, trigger });
+  el.hidden = false;
+  // 单调递增 z-index 保证后开或重新置顶的弹窗始终在最上层
+  el.style.zIndex = String(++modalZSeq);
   document.body.style.overflow = 'hidden';
-  const target = (focusSelector && $(id).querySelector(focusSelector)) ||
-    $(id).querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
-  if (target) setTimeout(() => target.focus(), 0);
+  const target = (focusSelector && el.querySelector(focusSelector)) ||
+    el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+  if (target) setTimeout(() => { if (topModalEntry()?.el === el) target.focus(); }, 0);
 }
-function restoreModalFocus() {
-  if (anyModalOpen()) return;
-  document.body.style.overflow = '';
-  const trigger = modalTrigger;
-  modalTrigger = null;
-  if (!trigger || typeof trigger.focus !== 'function') return;
+function restoreModalFocus(closedEntry, wasTop) {
+  const top = topModalEntry();
+  if (!top) document.body.style.overflow = '';
+  if (!wasTop) return;
+  const trigger = closedEntry.trigger;
   // 延迟到当前按键事件结束再归还焦点，避免回车关闭弹窗后同一次回车又激活触发按钮重开弹窗。
-  setTimeout(() => { if (!anyModalOpen()) trigger.focus(); }, 0);
+  setTimeout(() => {
+    const currentTop = topModalEntry();
+    if (!currentTop) {
+      if (isModalElementVisible(trigger) && typeof trigger.focus === 'function') trigger.focus();
+      return;
+    }
+    if (isModalElementVisible(trigger) && currentTop.el.contains && currentTop.el.contains(trigger)) {
+      trigger.focus();
+      return;
+    }
+    const next = currentTop.el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+    if (next) next.focus();
+  }, 0);
 }
 function closeModal(id) {
-  $(id).hidden = true;
-  restoreModalFocus();
+  const el = $(id);
+  if (!el) return;
+  const idx = modalStack.findIndex(item => item.el === el || item.id === id);
+  const wasTop = idx >= 0 && idx === modalStack.length - 1;
+  const entry = idx >= 0 ? modalStack[idx] : { id, el, trigger: null };
+  if (idx >= 0) modalStack.splice(idx, 1);
+  el.hidden = true;
+  restoreModalFocus(entry, wasTop);
 }
 
 document.addEventListener('keydown', (e) => {
-  const open = [...document.querySelectorAll('.modal')].filter(el => !el.hidden).map(el => el.id);
-  if (!open.length) return;
-  const box = $(open[open.length - 1]).querySelector('.modal-box');
+  const entry = topModalEntry();
+  if (!entry) return;
+  const topId = entry.id;
+  const box = entry.el.querySelector('.modal-box');
   if (e.key === 'Escape') {
     e.preventDefault();
-    if (open[open.length - 1] === 'alert-modal') $('alert-ok').click();
-    else if (open[open.length - 1] === 'pwd-modal') closePrompt();
-    else if (open[open.length - 1] === 'vault-edit-modal') closeVaultEdit();
-    else if (open[open.length - 1] === 'backup-modal') $('backup-cancel').click();
-    else if (open[open.length - 1] === 'size-confirm-modal') $('size-confirm-cancel').click();
-    else if (open[open.length - 1] === 'download-history-modal') $('download-history-cancel').click();
-    else closeBrowseModal();
+    if (topId === 'alert-modal') $('alert-ok').click();
+    else if (topId === 'pwd-modal') closePrompt();
+    else if (topId === 'vault-edit-modal') closeVaultEdit();
+    else if (topId === 'backup-modal') $('backup-cancel').click();
+    else if (topId === 'size-confirm-modal') $('size-confirm-cancel').click();
+    else if (topId === 'download-history-modal') $('download-history-cancel').click();
+    else if (topId === 'browse-modal') closeBrowseModal();
+    else closeModal(topId);
     return;
   }
   if (e.key !== 'Tab' || !box) return;
   const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(el => el.offsetParent !== null);
+    .filter(el => el.offsetParent !== null && !el.hidden);
   if (!focusable.length) return;
   const first = focusable[0], last = focusable[focusable.length - 1];
-  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  if (!box.contains(document.activeElement)) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  } else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
 
@@ -2999,6 +3042,10 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
 async function refreshDownloads(request = {action:'list'}, rule) {
   if (downloadBusy) {
     if (request.action !== 'interval') toast('正在处理上一个下载操作，请稍候');
+    else {
+      $('download-interval').value = Number(downloadStatus?.checkInterval) || 3;
+      toast('正在保存中，请稍候再试', 'info');
+    }
     return;
   }
   downloadBusy = true;
@@ -3080,7 +3127,10 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       notice.textContent = e.message;
       notice.classList.add('download-error');
     }
-    if (action === 'interval') $('download-interval-status').textContent = e.message;
+    if (action === 'interval') {
+      $('download-interval-status').textContent = e.message;
+      $('download-interval').value = Number(downloadStatus?.checkInterval) || 3;
+    }
     if (action === 'connect') {
       try {
         const state = await api('/api/downloads', 'POST', {action:'list'});
@@ -3145,9 +3195,25 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     if (!document.hidden && downloadStatus) scheduleDownloadPoll(downloadStatus, 120);
   });
 }
+const DOWNLOAD_INTERVAL_MIN = 1, DOWNLOAD_INTERVAL_MAX = 3600;
 $('download-interval').onchange = () => {
-  $('download-interval-status').textContent = '';
-  refreshDownloads({action:'interval', seconds: $('download-interval').value.trim()});
+  const input = $('download-interval');
+  const status = $('download-interval-status');
+  status.textContent = '';
+  if (downloadBusy) {
+    input.value = Number(downloadStatus?.checkInterval) || 3;
+    toast('正在保存中，请稍候再试', 'info');
+    return;
+  }
+  const raw = input.value.trim();
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || n < DOWNLOAD_INTERVAL_MIN || n > DOWNLOAD_INTERVAL_MAX) {
+    input.value = Number(downloadStatus?.checkInterval) || 3;
+    status.textContent = '检查间隔需在 ' + DOWNLOAD_INTERVAL_MIN + '–' + DOWNLOAD_INTERVAL_MAX + ' 秒之间';
+    toast(status.textContent, 'warning');
+    return;
+  }
+  refreshDownloads({action:'interval', seconds: raw});
 };
 $('download-save').onclick = () => refreshDownloads({action:'save', id:editingDownload});
 $('download-auth').onclick = () => refreshDownloads({action:'authorize'});
@@ -3208,8 +3274,8 @@ function describe(j) {
   if (j.cancelled) return '已停止';
   if (j.confirmResolved === 'continued') return '已确认继续解压，任务已重新提交';
   if (j.confirmResolved === 'cancelled') return '已取消解压';
-  if (j.needConfirm && !j.ok) return j.error || '体积超限，等待确认';
-  if (j.done && !j.ok) return '失败: ' + (j.error || '未知错误');
+  if (j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') return j.error || '体积超限，等待确认';
+  if (j.done && !j.ok) return '失败: ' + (j.error || (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '未知错误'));
   if (r.dest) {
     const enc = r.filenameEncoding ? `，文件名按 ${r.filenameEncoding.toUpperCase()} 还原` : '';
     const main = `已解压 ${r.files != null ? r.files + ' 个文件' : '内容'}到 ${r.dest}${enc}`;
@@ -3237,7 +3303,7 @@ function jobStatus(j) {
   if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
   if (j.ok && (j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
   if (j.ok) return { text: '完成', cls: 'done' };
-  if (j.needConfirm) return { text: '待确认', cls: 'queued' };
+  if (j.needConfirm && j.errorCode !== 'unsafe_archive') return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
   return { text: '失败', cls: 'failed' };
 }
@@ -3490,7 +3556,7 @@ function taskRow(j, expanded) {
   };
   actions.appendChild(copy);
   if (j.done && j.needPassword && !j.ok) actions.appendChild(makeTaskAction('retry', j));
-  if (j.done && j.needConfirm && !j.ok) actions.appendChild(makeTaskAction('confirm', j));
+  if (j.done && j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') actions.appendChild(makeTaskAction('confirm', j));
   if (canRetryFailed(j)) actions.appendChild(makeTaskAction('retryFailed', j));
   if (j.queued && !j.done) {
     const first = document.createElement('button');
@@ -3540,7 +3606,7 @@ function updateTaskRow(row, j) {
     // 增量同步：按需增删按钮；重试/确认/停止插在删除记录之前，删除记录始终保留。
     for (const [kind, want] of [
       ['retry', !!(j.done && j.needPassword && !j.ok)],
-      ['confirm', !!(j.done && j.needConfirm && !j.ok)],
+      ['confirm', !!(j.done && j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive')],
       ['retryFailed', canRetryFailed(j)],
       ['stop', !j.done],
     ]) {
@@ -3706,9 +3772,12 @@ async function refreshTasks() {
       pl.disabled = cfg?.canSetParallel === false;
       pl.title = pl.disabled ? '只有飞牛管理员可以修改全局并发' : '';
     }
-    if (pl && r.max && Number(pl.value) !== r.max) {
-      // 仅下拉存在该选项时赋值，否则空串被后端当成 0
-      if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
+    if (pl && r.max) {
+      if (Number(pl.value) !== r.max) {
+        // 仅下拉存在该选项时赋值，否则空串被后端当成 0
+        if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
+      }
+      if (pl.dataset) pl.dataset.confirmedValue = String(r.max);
     }
     const list = $('task-list');
     // 后端只留 JOB_MAX 个任务，同步清理参数
@@ -3731,7 +3800,7 @@ async function refreshTasks() {
           askPassword(j.error || '重新输入该任务的密码', (pwd, encoding) => {
             submitRetryPassword(j.id, pwd, encoding);
           }, passwordModeForEndpoint(j.kind));
-        } else if (j.needConfirm && !j.ok) {
+        } else if (j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') {
           rememberJob(j.id);
           showSizeConfirm(j.id, j.error);
         } else if (firstTaskSync && !jobParams.has(j.id)) {
@@ -3739,7 +3808,7 @@ async function refreshTasks() {
           rememberJob(j.id);
         } else {
           rememberJob(j.id);
-          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
+          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : ''))));
         }
       }
     }
@@ -3867,7 +3936,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
       }, passwordModeForEndpoint(endpoint), () => toast('已取消，本次任务未提交'));
       return null;
     }
-    toast('启动失败: ' + e.message);
+    toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')));
     return null;
   }
 }
@@ -4294,6 +4363,12 @@ function selectedVolumeValue() {
   return v === '0' ? '' : v;
 }
 function volumeSelected() { return !!selectedVolumeValue(); }
+const MAX_VOLUME_BYTES = 1024 ** 4;
+function customVolumeWithinLimit(raw, unit) {
+  const factor = { k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[unit] || 1024 ** 2;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 && n * factor <= MAX_VOLUME_BYTES;
+}
 
 function applyVolumePreset() {
   const custom = $('volume').value === 'custom';
@@ -4465,6 +4540,12 @@ $('btn-archive').onclick = async () => {
       $('volume-size').focus();
       toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）', 'warning'); return;
     }
+    if (caps.volume && $('volume').value === 'custom' &&
+        !customVolumeWithinLimit(volRaw, $('volume-unit').value)) {
+      setFieldError($('volume-size'), '分卷大小超出允许上限（最大 1024 GB）');
+      $('volume-size').focus();
+      toast('分卷大小超出允许上限', 'warning'); return;
+    }
     // 校验通过才清空并入来源，失败保留输入避免重填
     sources = allSources; $('src-path').value = ''; refreshSources();
     const output = out || defaultOut();
@@ -4494,13 +4575,23 @@ $('btn-clear-tasks').onclick = async () => {
   }
   catch (e) { toast('清除失败: ' + e.message, 'error'); }
 };
+if ($('parallel-limit').dataset && !$('parallel-limit').dataset.confirmedValue)
+  $('parallel-limit').dataset.confirmedValue = $('parallel-limit').value;
 $('parallel-limit').onchange = async () => {
+  const sel = $('parallel-limit');
+  const oldValue = sel.dataset.confirmedValue || sel.value;
+  const nextValue = sel.value;
   try {
-    const n = Number($('parallel-limit').value);
+    const n = Number(nextValue);
     await api('/api/parallel', 'POST', { action: 'set', max: n });
+    sel.dataset.confirmedValue = nextValue;
     toast('并行任务数已设为 ' + n, 'success');
     refreshTasks();
-  } catch (e) { toast('设置失败: ' + e.message); }
+  } catch (e) {
+    sel.value = oldValue;
+    toast('设置失败: ' + e.message, 'error');
+    refreshTasks();
+  }
 };
 
 
@@ -4686,7 +4777,20 @@ async function openBrowser(target, startPath, multi, isDir) {
 }
 let searchTimer;
 async function renderBrowser(path, offset=0, query='') {
-  clearTimeout(searchTimer);
+  if (offset > 0) {
+    const liveQuery = ($('browse-search').value || '').trim();
+    // 防抖未落定时先按实时关键词查首屏，避免旧 offset 与旧关键词混用
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+      const currentPath = $('browse-path').value.trim() || browsePath || path;
+      return renderBrowser(currentPath, 0, liveQuery);
+    }
+    query = liveQuery;
+  } else {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
   const seq = browseGuard.next();
   if (!offset) $('browse-list').textContent = '加载中…';
   try {
@@ -4698,9 +4802,10 @@ async function renderBrowser(path, offset=0, query='') {
       browseRecent.length = Math.min(5, browseRecent.length);
     }
     $('browse-path').value = r.path;
+    // 分页时不回写搜索框，避免打断正在输入的内容
     $('btn-browse-current-folder').textContent =
       '选择当前文件夹：' + (r.path.split('/').pop() || r.path);
-    $('browse-search').value = query;
+    if (!offset) $('browse-search').value = query;
     const crumb = $('browse-crumb');
     crumb.replaceChildren();
     let prefix = '';
@@ -4729,46 +4834,44 @@ async function renderBrowser(path, offset=0, query='') {
       empty.textContent = '此目录下没有可访问的文件或文件夹'; list.appendChild(empty);
     }
     for (const e of r.entries) {
-      const b = document.createElement('button');
-      b.className = 'browse-item'; b.type = 'button';
       if (!e.dir && browseDirOnly) continue;
+      const multiFolder = e.dir && browseMulti;
+      const b = document.createElement(multiFolder ? 'div' : 'button');
+      b.className = 'browse-item';
+      if (!multiFolder) b.type = 'button';
       b.dataset.browsePath = e.path;
       b.dataset.browseName = e.name;
       if (e.dir) {
-        
         const chosen = browseMulti && browseSelection.has(e.path);
         b.classList.add('browse-folder');
         if (chosen) b.classList.add('selected');
-        b.innerHTML = '';
-        if (browseMulti) {
-          
-          const mark = document.createElement('span');
-          mark.className = 'browse-check';
-          mark.textContent = chosen ? '已选' : '未选';
-          mark.setAttribute('role', 'checkbox');
-          mark.setAttribute('tabindex', '0');
-          mark.setAttribute('aria-checked', chosen ? 'true' : 'false');
-          mark.setAttribute('aria-label', '选择 ' + e.name);
+        if (multiFolder) {
+          // 外层容器与进入、勾选两个按钮平级，避免 button 内嵌套可交互控件
           const toggle = () => {
             if (browseSelection.has(e.path)) browseSelection.delete(e.path);
             else browseSelection.add(e.path);
-            
             refreshBrowseRows();
           };
-          mark.onkeydown = (ev) => {
-            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); toggle(); }
-          };
-          mark.onclick = (ev) => {
-            ev.stopPropagation();
-            toggle();
-          };
+          const mark = document.createElement('button');
+          mark.type = 'button';
+          mark.className = 'browse-check';
+          mark.textContent = chosen ? '已选' : '未选';
+          mark.setAttribute('role', 'checkbox');
+          mark.setAttribute('aria-checked', chosen ? 'true' : 'false');
+          mark.setAttribute('aria-label', '选择 ' + e.name);
+          mark.onclick = (ev) => { ev.stopPropagation(); toggle(); };
+          const openDir = document.createElement('button');
+          openDir.type = 'button';
+          openDir.className = 'browse-open';
+          openDir.textContent = e.name;
+          openDir.onclick = (ev) => { ev.stopPropagation(); renderBrowser(e.path); };
           b.appendChild(mark);
-          b.appendChild(document.createTextNode(' ' + e.name));
+          b.appendChild(openDir);
         } else {
           b.textContent = e.name;
+          // 单选进目录时清此前文件选择，避免确定时取到旧文件
+          b.onclick = () => { browseSelection.clear(); renderBrowser(e.path); };
         }
-        // 单选进目录时清此前文件选择，避免确定时取到旧文件
-        b.onclick = () => { if (!browseMulti) browseSelection.clear(); renderBrowser(e.path); };
       } else {
         const chosen = browseSelection.has(e.path);
         b.classList.add('browse-file');
@@ -4793,14 +4896,26 @@ async function renderBrowser(path, offset=0, query='') {
       const more = document.createElement('button');
       more.className = 'ghost browse-next';
       more.textContent = '加载更多';
-      more.onclick = () => { more.disabled = true; renderBrowser(r.path,r.next,query); };
+      more.onclick = () => {
+        more.disabled = true;
+        more.textContent = '加载中…';
+        renderBrowser(r.path, r.next, ($('browse-search').value || '').trim());
+      };
       list.appendChild(more);
     }
   } catch (err) {
     if (!browseGuard.isCurrent(seq)) return;
-    $('browse-list').innerHTML = '';
-    const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
-    $('browse-list').appendChild(p);
+    const list = $('browse-list');
+    if (!offset) {
+      list.innerHTML = '';
+      const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
+      list.appendChild(p);
+    } else {
+      // 分页失败保留已加载行与勾选态，仅恢复“加载更多”供重试
+      const more = list.querySelector('.browse-next');
+      if (more) { more.disabled = false; more.textContent = '重试加载'; }
+      toast(err.message || '加载更多失败，请重试', 'warning');
+    }
   }
 }
 $('btn-browse-current-folder').onclick = () => {
@@ -4887,7 +5002,10 @@ $('browse-search').oninput = () => {
   const query = $('browse-search').value.trim();
   browseGuard.invalidate();
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => renderBrowser(browsePath,0,query),220);
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    renderBrowser(browsePath,0,query);
+  },220);
 };
 
 // —— 职责：解压任务选项、目标预览、压缩摘要与常用设置 ——

@@ -432,6 +432,10 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
 async function refreshDownloads(request = {action:'list'}, rule) {
   if (downloadBusy) {
     if (request.action !== 'interval') toast('正在处理上一个下载操作，请稍候');
+    else {
+      $('download-interval').value = Number(downloadStatus?.checkInterval) || 3;
+      toast('正在保存中，请稍候再试', 'info');
+    }
     return;
   }
   downloadBusy = true;
@@ -513,7 +517,10 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       notice.textContent = e.message;
       notice.classList.add('download-error');
     }
-    if (action === 'interval') $('download-interval-status').textContent = e.message;
+    if (action === 'interval') {
+      $('download-interval-status').textContent = e.message;
+      $('download-interval').value = Number(downloadStatus?.checkInterval) || 3;
+    }
     if (action === 'connect') {
       try {
         const state = await api('/api/downloads', 'POST', {action:'list'});
@@ -578,9 +585,25 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     if (!document.hidden && downloadStatus) scheduleDownloadPoll(downloadStatus, 120);
   });
 }
+const DOWNLOAD_INTERVAL_MIN = 1, DOWNLOAD_INTERVAL_MAX = 3600;
 $('download-interval').onchange = () => {
-  $('download-interval-status').textContent = '';
-  refreshDownloads({action:'interval', seconds: $('download-interval').value.trim()});
+  const input = $('download-interval');
+  const status = $('download-interval-status');
+  status.textContent = '';
+  if (downloadBusy) {
+    input.value = Number(downloadStatus?.checkInterval) || 3;
+    toast('正在保存中，请稍候再试', 'info');
+    return;
+  }
+  const raw = input.value.trim();
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || n < DOWNLOAD_INTERVAL_MIN || n > DOWNLOAD_INTERVAL_MAX) {
+    input.value = Number(downloadStatus?.checkInterval) || 3;
+    status.textContent = '检查间隔需在 ' + DOWNLOAD_INTERVAL_MIN + '–' + DOWNLOAD_INTERVAL_MAX + ' 秒之间';
+    toast(status.textContent, 'warning');
+    return;
+  }
+  refreshDownloads({action:'interval', seconds: raw});
 };
 $('download-save').onclick = () => refreshDownloads({action:'save', id:editingDownload});
 $('download-auth').onclick = () => refreshDownloads({action:'authorize'});

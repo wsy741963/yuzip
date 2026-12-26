@@ -19,6 +19,12 @@ workdir/extract*/
 *.pid
 src/passwords.json.key
 src/passwords.json
+src/passwords.json.key.corrupt-*
+src/passwords.json*
+src/settings*.json
+src/parallel.json
+src/downloads-*.json
+src/download-login-*
 tempfiles.journal
 
 # Python

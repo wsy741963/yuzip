@@ -31,7 +31,7 @@ import server as server  # noqa: E402
 testlib.require_7z(server, "/tmp/7zmac/7zzs")
 _real = testlib.allow_test_root(server, ROOT)
 
-ok, fail = [], []
+ok, fail, skipped = [], [], []
 
 
 def job():
@@ -45,6 +45,9 @@ def check(name, fn):
         r = fn()
         if r is False:
             raise AssertionError("布尔断言返回 False")
+        if isinstance(r, str) and r.startswith("skip:"):
+            skipped.append((name, r)); print("SKIP", name, "->", r)
+            return
         ok.append(name)
         print("PASS", name, "" if r is None else str(r)[:120])
     except Exception as exc:
@@ -2728,7 +2731,8 @@ def _preview_claim_contract():
 
 check("preview does not claim output name", _preview_claim_contract)
 
-print("\n%d pass, %d fail" % (len(ok), len(fail)))
+print("\n%d pass, %d fail, %d skip" % (len(ok), len(fail), len(skipped)))
+testlib.check_expected_counts(len(ok), len(fail), len(skipped), "EXPECTED_FEATURES")
 if fail:
     for name, err in fail:
         print(" -", name, err)

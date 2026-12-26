@@ -174,7 +174,8 @@ def test_appdest_fallback_vault_cleaned():
         touch(dest + "/passwords.json")
         touch(dest + "/parallel.json")
         touch(dest + "/settings-1000.json")
-        run(CALLBACK, wizard_uninstall_action="delete", TRIM_APPDEST=dest)
+        run(CALLBACK, wizard_uninstall_action="delete", TRIM_APPDEST=dest,
+            TRIM_PKGVAR=d(root + "/private-var"))
         assert not os.path.exists(dest + "/passwords.json"), \
             "PKGVAR 未注入时回落到 APPDEST 的密码库必须清理"
         assert not os.path.exists(dest + "/parallel.json"), "并行设置必须清理"
@@ -212,9 +213,20 @@ def test_missing_env_defaults_no_root_cleanup():
         sentinel = os.path.join(root, "keep.txt")
         with open(sentinel, "w", encoding="utf-8") as fh:
             fh.write("keep")
-        # 最小 env → 默认 keep、SELF_DIR=root；${TRIM_*} 缺 :- 默认值会在 set -u 下失败。
-        run(cb)
+        # 显式把 TRIM_* 目录指到本用例私有 tmpdir，避免默认 PKGVAR=/tmp/YuZip-var 删真实运行态文件。
+        appdest = d(os.path.join(root, "appdest"))
+        pkgvar = d(os.path.join(root, "pkgvar"))
+        pktmp = d(os.path.join(root, "pkgtmp"))
+        pkgetc = d(os.path.join(root, "pkgetc"))
+        for p in (os.path.join(pkgvar, "app.sock"), os.path.join(pkgvar, "app.pid"),
+                  os.path.join(appdest, "app.sock")):
+            touch(p)
+        # 不传 wizard_uninstall_action → 默认 keep、SELF_DIR=root；回调在 set -u 下应正常执行。
+        run(cb, TRIM_APPDEST=appdest, TRIM_PKGVAR=pkgvar,
+            TRIM_PKGTMP=pktmp, TRIM_PKGETC=pkgetc)
         assert os.path.exists(sentinel), "缺失环境变量导致误删了非应用目录内容"
+        assert not os.path.exists(os.path.join(pkgvar, "app.sock")), "私有 PKGVAR 的 app.sock 应清理"
+        assert not os.path.exists(os.path.join(pkgvar, "app.pid")), "私有 PKGVAR 的 app.pid 应清理"
     return "缺失环境变量: set -u 下不崩且不误删"
 
 

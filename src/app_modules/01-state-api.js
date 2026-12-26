@@ -90,6 +90,7 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
   if (!r.ok || (data && data.ok === false)) {
     const err = new Error((data && data.error) || ('HTTP ' + r.status));
     err.needPassword = !!(data && data.needPassword);
+    err.errorCode = (data && data.errorCode) || '';
     throw err;
   }
   return data || {};

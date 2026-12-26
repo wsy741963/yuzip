@@ -8,6 +8,8 @@ from . import config as _yz_config
 
 # 单次 7z 调用允许的最长无输出时间（停滞超时，非墙钟超时）。
 RUN7Z_TIMEOUT = int(os.environ.get("YUZIP_RUN_TIMEOUT", "3600"))
+# stdin 负载防御上限（8 MiB），避免超大 body 撑占内存。
+MAX_STDIN_DATA = 8 * 1024 * 1024
 
 class _ProgressLogAccumulator:
     """把 7-Zip -bsp1 的二进制输出解析成 job.progress 百分比 + 完整日志行（run7z 与 _pump_pipeline 共用）。"""
@@ -104,7 +106,9 @@ def _spawn_reader(stream, queue, binary=True, close=False):
                     pass
             queue.put(None)
 
-    threading.Thread(target=_reader, daemon=True).start()
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    return t
 
 
 def _watch_queue(job, queue, timeout, on_item, kill, fixed_deadline=None):
@@ -117,7 +121,7 @@ def _watch_queue(job, queue, timeout, on_item, kill, fixed_deadline=None):
         remaining = ((fixed_deadline if fixed_deadline is not None else last + timeout) - time.monotonic())
         if remaining <= 0:
             raise subprocess.TimeoutExpired("pipeline", timeout)
-        # 取消自检：/api/cancel 读进程表与这里写 job["proc"] 之间有窄竞态，轮询兜底保证 cancelled 置位后至多 0.5 秒内杀掉子进程。
+        # 兜底取消进程表写入竞态，确保 0.5 秒内杀掉子进程。
         if _cancelled(job):
             kill()
             raise RuntimeError("任务已取消")
@@ -136,19 +140,17 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     cmd = [_yz_config.SEVENZ, args[0], "-y"] + args[1:]
     _yz_http_helpers.log("7z job=%s action=%s" % ((job or {}).get("id", "preview"), args[0] if args else "-"))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
+    if stdin_data is not None and len(stdin_data) > MAX_STDIN_DATA:
+        raise ValueError("stdin 数据超过大小上限")
     # 统一二进制块读取：capture_log=False 时不解析进度、整块累积；
     # capture_log=True 时用累加器解析 -bsp1 进度并还原日志行。
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
-    if stdin_data is not None:
-        try:
-            with proc.stdin:
-                proc.stdin.write(stdin_data)
-        except (BrokenPipeError, OSError):
-            pass
-    _yz_core._job_update(job, proc=proc)
+    # 先登记句柄、启动读取，再异步写 stdin，防止子进程先写满 stdout 时写端死锁。
+    _yz_core._job_update(job, proc=proc, procs=[proc])
     queue = _queue.Queue()
-    _spawn_reader(proc.stdout, queue, binary=True, close=True)
+    writer_done = threading.Event()
+    writer_done.set()
     lines = []
     chunks = []
     live_log = bool(capture_log) and job is not None
@@ -169,7 +171,32 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
         else:
             chunks.append(chunk)
 
+    def _write_stdin():
+        try:
+            proc.stdin.write(stdin_data)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            writer_done.set()
+
     try:
+        _spawn_reader(proc.stdout, queue, binary=True, close=True)
+        if stdin_data is not None:
+            if not stdin_data:
+                proc.stdin.close()
+            else:
+                writer_done.clear()
+                threading.Thread(target=_write_stdin, daemon=True).start()
+                deadline = time.monotonic() + timeout
+                while not writer_done.wait(0.1):
+                    if _cancelled(job):
+                        raise RuntimeError("任务已取消")
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired("pipeline", timeout)
         last = _watch_queue(job, queue, timeout, _on_chunk, lambda: _kill_procs([proc]))
         if acc is not None:
             for line in acc.flush():
@@ -178,7 +205,12 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     except subprocess.TimeoutExpired:
         _kill_procs([proc])
         raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout)
+    except BaseException:
+        _kill_procs([proc])
+        raise
     finally:
+        if proc.poll() is None:
+            _kill_procs([proc])
         _yz_core._job_update(job, proc=None, procs=[])
     if _cancelled(job):
         raise RuntimeError("任务已取消")
@@ -244,7 +276,12 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     except subprocess.TimeoutExpired:
         _kill_procs(procs)
         raise RuntimeError("管道处理停滞超时（超过 %d 秒没有任何输出）" % timeout) from None
+    except BaseException:
+        _kill_procs(procs)
+        raise
     finally:
+        if any(p is not None and p.poll() is None for p in procs):
+            _kill_procs(procs)
         _yz_core._job_update(job, proc=None, procs=[])
     return "\n".join(lines)
 

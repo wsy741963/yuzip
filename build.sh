@@ -17,7 +17,7 @@ ROOT=$PWD
 VERSION=$(grep -E '^version' src/manifest | head -1 | cut -d= -f2 | tr -d ' ')
 # 第三方依赖版本/校验和统一来自 deps.lock.sh（与 CI 同一份），避免双份漂移。
 source "$ROOT/deps.lock.sh"
-# 运行时文件名用的 Python 次版本（如 3.12），从单一来源 PYSTANDALONE_VER 派生；升级 Python 只需改 deps.lock.sh。
+# 从 PYSTANDALONE_VER 派生运行时次版本（升级只改 deps.lock.sh）。
 PY_MINOR="${PYSTANDALONE_VER%.*}"
 SEVENZ_VER="${YUZIP_7Z_VER:-$SEVENZ_VER}"
 
@@ -58,29 +58,34 @@ ARCHS="${YUZIP_ARCHS:-x86 arm}"
 [[ "$ARCHS" =~ ^[[:blank:]]*(x86|arm)([[:blank:]]+(x86|arm))*[[:blank:]]*$ ]] || die "YUZIP_ARCHS expects x86 or arm"
 ARCHS=${ARCHS//$'\t'/ }
 if [ "${1:-}" = "--clean" ]; then
-  log "removing dist/"
+  log "removing dist/ and stale root fpk of this package"
   rm -f dist/com.yu.yuzip-*.fpk
+  # 只清本包名前缀在根目录的历史残留，不动其它 .fpk。
+  rm -f "$ROOT"/com.yu.yuzip-*.fpk
 fi
 mkdir -p dist "$DEPS"
+
+FPK_TMPDIR=""
+cleanup_fpk_tmp() {
+  if [ -n "$FPK_TMPDIR" ] && [ -d "$FPK_TMPDIR" ]; then
+    case "$FPK_TMPDIR" in "$DEPS"/fpk-out.*) rm -rf "$FPK_TMPDIR" ;; esac
+  fi
+}
+trap cleanup_fpk_tmp EXIT
 
 fetch_sevenz() {
   local arch=$1
   local out=$DEPS/7z-${SEVENZ_VER}-${arch}
   local tarball=$DEPS/7z-${SEVENZ_VER}-${arch}.tar.xz
+  # 覆盖 YUZIP_7Z_VER 时沿用 deps.lock.sh 对应平台的 SHA_7Z_* 做校验。
   local sha=$SHA_7Z_X64
   [ "$arch" = arm64 ] && sha=$SHA_7Z_ARM64
-  if [ "$SEVENZ_VER" != 26.06 ]; then
-    local key=YUZIP_7Z_SHA256_X64
-    [ "$arch" = arm64 ] && key=YUZIP_7Z_SHA256_ARM64
-    sha=${!key:-}
-    [[ "$sha" =~ ^[a-f0-9]{64}$ ]] || die "set $key for 7-Zip $SEVENZ_VER"
-  fi
   if [ ! -s "$tarball" ]; then
     log "downloading 7-Zip ${SEVENZ_VER} (${arch})"
     curl -fsSL --retry 3 -o "$tarball.part" \
-      "https://github.com/ip7z/7zip/releases/download/${SEVENZ_VER}/7z${SEVENZ_VER/./}-linux-${arch}.tar.xz" \
+      "https://github.com/ip7z/7zip/releases/download/${SEVENZ_VER}/7z${SEVENZ_VER//./}-linux-${arch}.tar.xz" \
       || curl -fsSL --retry 3 -o "$tarball.part" \
-        "https://www.7-zip.org/a/7z$(echo $SEVENZ_VER | tr -d .)-linux-${arch}.tar.xz"
+        "https://www.7-zip.org/a/7z${SEVENZ_VER//./}-linux-${arch}.tar.xz"
     mv "$tarball.part" "$tarball"
   fi
   verify_sha "$tarball" "$sha"
@@ -148,6 +153,9 @@ fetch_python() {
   local want="$PYSTANDALONE_VER|$PYSTANDALONE_TAG|$sha|$(file_sha tools/trim_python.py)"
   if [ ! -s "$trimmed/bin/python${PY_MINOR}" ] || [ "$(cat "$stamp" 2>/dev/null || true)" != "$want" ]; then
     rm -rf "$trimmed"
+    # 解包前先清旧解包残留，且限定为预期的 workdir 子目录。
+    [ -n "$raw" ] && [ "$raw" = "$DEPS/python/raw-$arch" ] || die "invalid python raw dir: $raw"
+    rm -rf "$raw"
     mkdir -p "$raw"
     tar -xzf "$tarball" -C "$raw" --strip-components=1
     # 进度走 stderr，免污染命令替换返回值。
@@ -175,27 +183,74 @@ sys.exit(0 if machine == expected else 1)
 PY
 }
 
+# 源码聚合哈希：target triple + 排序后的 src/**/*.rs、Cargo.toml、Cargo.lock。
+aes_source_hash() {
+  local triple=$1
+  (
+    cd "$ROOT/rust/yuzip-aes"
+    printf '%s\n' "$triple"
+    find src -type f -name '*.rs' | LC_ALL=C sort | while IFS= read -r f; do
+      printf '%s  %s\n' "$(file_sha "$f")" "$f"
+    done
+    for f in Cargo.toml Cargo.lock; do
+      [ ! -f "$f" ] || printf '%s  %s\n' "$(file_sha "$f")" "$f"
+    done
+  ) | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -d' ' -f1
+}
+
+# 仅在真正执行 cargo 构建前调用；缓存命中不做交叉工具链阻断。
+aes_cross_precheck() {
+  local triple=$1 host alt env_key linker
+  host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' | head -1)
+  if [ -z "$host" ] || [ "$host" = "$triple" ]; then return 0; fi
+  if command -v rustup >/dev/null 2>&1; then
+    rustup target list --installed 2>/dev/null | grep -Fxq "$triple" \
+      || die "缺少 Rust 交叉目标 $triple，请先执行：rustup target add $triple"
+  fi
+  alt=${triple/-unknown-/-}
+  env_key="CARGO_TARGET_$(printf '%s' "${triple//-/_}" | tr '[:lower:]' '[:upper:]')_LINKER"
+  linker=${!env_key:-}
+  if [ -z "$linker" ]; then
+    for cand in "$alt-gcc" "$triple-gcc"; do
+      if command -v "$cand" >/dev/null 2>&1; then linker=$cand; break; fi
+    done
+  fi
+  if [ -z "$linker" ] || ! command -v "${linker%% *}" >/dev/null 2>&1; then
+    local pkg=gcc-aarch64-linux-gnu
+    case "$triple" in x86_64-*) pkg=gcc-x86-64-linux-gnu ;; esac
+    die "交叉编译 $triple 缺少 C linker（需 $alt-gcc 或设置 $env_key）；Debian/Ubuntu 安装：sudo apt-get install $pkg（macOS 交叉 Linux 建议用 Linux 容器/虚拟机，并先 rustup target add $triple）"
+  fi
+}
+
 prepare_aes_lib() {
-  local arch=$1 cpu=x64 dir dest built triple
+  local arch=$1 cpu=x64 dir dest built triple stamp want
   [ "$arch" = arm ] && cpu=arm64
   [ "$cpu" = arm64 ] && triple=aarch64-unknown-linux-gnu || triple=x86_64-unknown-linux-gnu
   dir="$DEPS/yuzip-aes/lib/$cpu"
   dest="$dir/libyuzip_aes.so"
-  if [ -s "$dest" ] && ! aes_arch_ok "$dest" "$cpu"; then
-    die "existing yuzip-aes library has wrong architecture: $dest"
-  fi
-  if [ ! -s "$dest" ]; then
+  stamp="$dest.stamp"
+  want=$(aes_source_hash "$triple")
+  if [ -s "$dest" ] && [ -f "$stamp" ] \
+     && [ "$(cat "$stamp" 2>/dev/null || true)" = "$want" ] && aes_arch_ok "$dest" "$cpu"; then
+    log "reusing yuzip-aes native kernel ($cpu, stamp match)"
+  else
     mkdir -p "$dir"
     built="$ROOT/rust/yuzip-aes/target/$triple/release/libyuzip_aes.so"
     if command -v cargo >/dev/null 2>&1; then
+      aes_cross_precheck "$triple"
       log "building yuzip-aes native kernel ($cpu)"
       (cd "$ROOT/rust/yuzip-aes" && cargo build --release --locked --target "$triple") >&2 || die "yuzip-aes build failed"
       [ -s "$built" ] || die "yuzip-aes build output missing: $built"
+      aes_arch_ok "$built" "$cpu" || die "yuzip-aes library architecture mismatch: expected $cpu"
+      cp "$built" "$dest"
+      printf '%s\n' "$want" > "$stamp"
+    elif [ -s "$dest" ] && [ -f "$stamp" ]; then
+      die "yuzip-aes 源码已变更，缓存 stamp 与当前源码不一致：$dest；且未找到 cargo，请安装 Rust 工具链重编（切勿用旧内核打包）"
+    elif [ -s "$dest" ]; then
+      die "yuzip-aes 旧缓存缺少 stamp（来源版本未知，不再静默复用）：$dest；请安装 cargo 重编或删除该缓存后重试"
     else
-      die "missing yuzip-aes native library: $dest (build rust/yuzip-aes before packaging)"
+      die "missing yuzip-aes native library: $dest (build rust/yuzip-aes with cargo before packaging)"
     fi
-    aes_arch_ok "$built" "$cpu" || die "yuzip-aes library architecture mismatch: expected $cpu"
-    cp "$built" "$dest"
   fi
   if [ "$arch" = arm ]; then AES_LIB_ARM64=$dest; else AES_LIB_X64=$dest; fi
 }
@@ -281,54 +336,52 @@ make_stage() {
 case " $ARCHS " in *" x86 "*) make_stage x86 x86 "$SEVENZ_X64" "$PY_X64" ;; esac
 case " $ARCHS " in *" arm "*) make_stage arm arm "$SEVENZ_ARM64" "$PY_ARM64" ;; esac
 
-# fnpack 用已导入证书签名；无证书退回 --nosign，YUZIP_NOSIGN=1 强制未签名。
-# 判断依据：cert status 退出码非 0 表示证书不可用；但 fnpack 各版本的输出文案可能变化，
-# 故保留原有字符串匹配并扩展关键词作为兜底。两者任一命中即按未签名处理（保守，签名路径行为不变）。
-if CERT_STATUS=$("$FNPACK" cert status 2>&1); then
-  CERT_RC=0
-else
-  CERT_RC=$?
-fi
-if [ -n "${YUZIP_NOSIGN:-}" ] || [ "$CERT_RC" -ne 0 ] \
-   || printf '%s' "$CERT_STATUS" | grep -Eiq "not configured|no certificate|unsigned"; then
-  SIGN_OPT="--nosign"
-  log "building UNSIGNED packages (no developer certificate / YUZIP_NOSIGN set)"
-else
+# fnpack 用已导入证书签名；只有输出明确为“未配置证书/无证书”才退回 --nosign。
+# YUZIP_NOSIGN=1 强制未签名；YUZIP_REQUIRE_SIGN=1 禁止未配置证书时降级。
+NO_CERT_RE='((developer )?certificate|private key)( file)? (is )?not (configured|found)|no certificate'
+choose_sign_opt() {
   SIGN_OPT=""
-  log "building SIGNED packages with the imported developer certificate"
-fi
+  if [ -n "${YUZIP_NOSIGN:-}" ]; then
+    SIGN_OPT="--nosign"
+    log "building UNSIGNED packages (YUZIP_NOSIGN set)"
+    return
+  fi
+  local cert_status cert_rc
+  if cert_status=$("$FNPACK" cert status 2>&1); then
+    cert_rc=0
+  else
+    cert_rc=$?
+  fi
+  if [ "$cert_rc" -eq 0 ] && ! printf '%s' "$cert_status" | grep -Eiq "$NO_CERT_RE"; then
+    log "building SIGNED packages with the imported developer certificate"
+    return
+  fi
+  if printf '%s' "$cert_status" | grep -Eiq "$NO_CERT_RE"; then
+    [ "${YUZIP_REQUIRE_SIGN:-}" = "1" ] \
+      && die "未配置 fnpack 签名证书，且 YUZIP_REQUIRE_SIGN=1 禁止降级未签名：$cert_status"
+    SIGN_OPT="--nosign"
+    log "building UNSIGNED packages (no developer certificate)"
+    return
+  fi
+  die "fnpack cert status 异常（非无证书错误，rc=$cert_rc），拒绝静默降级：$cert_status"
+}
+choose_sign_opt
 
 build_one() {
-  local st=$1 arch=$2
-  # 只移走本次新生成的 .fpk，不误删无关文件。
-  # 用「文件名 + sha256」逐项精确比对（不能把文件名拼成字符串再 case 匹配：双引号内的
-  # \n 是字面量，且文件名含通配符/空格时会误判；同名覆盖场景靠内容变化识别）。
-  # 不用关联数组，兼容 macOS 自带 bash 3.2。
-  local f b i hit
-  local -a before_names=() before_shas=() new_pkgs=()
-  for f in ./*.fpk; do
+  local st=$1 arch=$2 f out=""
+  local st_dir="$ROOT/$st"
+  # fnpack 不支持 -o 输出目录，固定写到当前目录；每次在独立空临时目录里执行，产物唯一。
+  FPK_TMPDIR=$(mktemp -d "$DEPS/fpk-out.XXXXXX")
+  ( cd "$FPK_TMPDIR" && "$FNPACK" build -d "$st_dir" $SIGN_OPT >/dev/null )
+  for f in "$FPK_TMPDIR"/*.fpk; do
     [ -f "$f" ] || continue
-    before_names+=("$f")
-    before_shas+=("$(file_sha "$f")")
-  done
-  "$FNPACK" build -d "$st" $SIGN_OPT >/dev/null
-  for f in ./*.fpk; do
-    [ -f "$f" ] || continue
-    hit=0
-    for ((i = 0; i < ${#before_names[@]}; i++)); do
-      if [ "${before_names[$i]}" = "$f" ] && [ "${before_shas[$i]}" = "$(file_sha "$f")" ]; then
-        hit=1
-        break
-      fi
-    done
-    [ "$hit" = 1 ] || new_pkgs+=("$f")
-  done
-  local out=""
-  for f in "${new_pkgs[@]}"; do
+    if [ -n "$out" ]; then die "fnpack produced multiple packages for $arch in $FPK_TMPDIR"; fi
     out=$f
   done
   [ -n "$out" ] && [ -s "$out" ] || die "fnpack produced no package for $arch"
   mv "$out" "dist/com.yu.yuzip-${VERSION}-${arch}.fpk"
+  rm -rf "$FPK_TMPDIR"
+  FPK_TMPDIR=""
   log "built dist/com.yu.yuzip-${VERSION}-${arch}.fpk"
 }
 

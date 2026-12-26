@@ -4,8 +4,16 @@ const path = require('node:path');
 
 (async () => {
   const baseUrl = 'http://yuzip.test/index.html';
-  // 缺少 Playwright 或未安装浏览器时优雅跳过，不阻塞 CI。
-  const skip = msg => console.log('SKIP ' + msg);
+  // 缺 Playwright 或浏览器时默认判失败；仅显式 YUZIP_ALLOW_SKIP=1 才允许跳过退出 0。
+  const skip = msg => {
+    if (process.env.YUZIP_ALLOW_SKIP === '1') {
+      console.log('SKIP ' + msg);
+      return true;
+    }
+    console.error('FAIL ' + msg + '（如需允许跳过请显式设置 YUZIP_ALLOW_SKIP=1）');
+    process.exitCode = 1;
+    return false;
+  };
   let chromium, webkit;
   try {
     ({chromium, webkit} = require('playwright'));
@@ -280,8 +288,8 @@ const path = require('node:path');
       if (name === 'app.js' && url.searchParams.has('held')) await moduleGate;
       if (name === 'style.css' && url.searchParams.has('held')) await styleGate;
       if (name === 'host.html') {
-        const background = url.searchParams.has('dark') ? '#101827' :
-          url.searchParams.has('light') ? '#f2f5fb' : url.searchParams.has('clear') ? 'transparent' : '#ff0044';
+        const background = url.searchParams.has('dark') ? '#0b1428' :
+          url.searchParams.has('light') ? '#e6f0ff' : url.searchParams.has('clear') ? 'transparent' : '#ff0044';
         const overlay = url.searchParams.has('overlay') ? 'rgba(255,255,255,.65)' : 'transparent';
         const scheme = url.searchParams.has('darkScheme') ? 'dark' : 'light';
         return r.fulfill({contentType:'text/html',
@@ -478,10 +486,17 @@ const path = require('node:path');
     releaseModule();
     moduleGate = null;
     await page.frame({name:'app'}).waitForFunction(() => !!window.firstFrame);
+    // 启动底色以 index.html 内联 CSS 为准，避免主题调整后测试硬编码漂移。
+    const startupRgb = theme => {
+      const html = require('node:fs').readFileSync('src/index.html','utf8');
+      const m = html.match(new RegExp(`\\[data-theme="${theme}"\\][^{]*\\{[^}]*--startup-bg:(#[0-9a-fA-F]{6})`));
+      assert(m, 'src/index.html 缺少 ' + theme + ' 启动底色');
+      return [1,3,5].map(i => parseInt(m[1].slice(i,i+2),16));
+    };
     // 宿主与固定主题相反。分别暂停样式、主模块，核对实际画布而非只看 data-theme。
     for (const [theme, rgb, scriptFirst] of [
-      ['light',[230,240,255]], ['dark',[11,20,40]],
-      ['dark',[11,20,40],true]
+      ['light',startupRgb('light')], ['dark',startupRgb('dark')],
+      ['dark',startupRgb('dark'),true]
     ]) {
       let releaseStyle;
       styleGate = new Promise(resolve => { releaseStyle = resolve; });
@@ -1668,6 +1683,9 @@ const path = require('node:path');
     assert.deepEqual(showBox2,showBox,'显示密码按钮切换时不应位移');
     assert.equal(await page.getAttribute('#pwd-input','type'),'text');
     assert.equal(await page.getAttribute('#pwd-show','aria-pressed'),'true');
+    // 明文高亮有 120ms 颜色过渡，等过渡起步后再比较，避免抓到起始透明帧。
+    await page.waitForFunction(before =>
+      getComputedStyle(document.getElementById('pwd-show')).backgroundColor !== before,showStyleBefore);
     assert.notEqual(await page.locator('#pwd-show').evaluate(el => getComputedStyle(el).backgroundColor),showStyleBefore,
       '明文模式应有明显高亮区分');
     assert.equal(await page.textContent('#pwd-show'),'隐藏','明文模式应切换为隐藏文字');

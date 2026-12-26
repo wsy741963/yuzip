@@ -44,8 +44,8 @@ function describe(j) {
   if (j.cancelled) return '已停止';
   if (j.confirmResolved === 'continued') return '已确认继续解压，任务已重新提交';
   if (j.confirmResolved === 'cancelled') return '已取消解压';
-  if (j.needConfirm && !j.ok) return j.error || '体积超限，等待确认';
-  if (j.done && !j.ok) return '失败: ' + (j.error || '未知错误');
+  if (j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') return j.error || '体积超限，等待确认';
+  if (j.done && !j.ok) return '失败: ' + (j.error || (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '未知错误'));
   if (r.dest) {
     const enc = r.filenameEncoding ? `，文件名按 ${r.filenameEncoding.toUpperCase()} 还原` : '';
     const main = `已解压 ${r.files != null ? r.files + ' 个文件' : '内容'}到 ${r.dest}${enc}`;
@@ -73,7 +73,7 @@ function jobStatus(j) {
   if (j.confirmResolved === 'cancelled' || j.cancelled || (j.error && j.error.indexOf('已取消') >= 0)) return { text: '已停止', cls: 'cancelled' };
   if (j.ok && (j.state === 'partial' || j.result?.originalDeleteError || j.result?.nestedPartial || j.result?.partial || j.result?.skipped)) return { text: '部分完成', cls: 'partial' };
   if (j.ok) return { text: '完成', cls: 'done' };
-  if (j.needConfirm) return { text: '待确认', cls: 'queued' };
+  if (j.needConfirm && j.errorCode !== 'unsafe_archive') return { text: '待确认', cls: 'queued' };
   if (j.needPassword) return { text: '需要密码', cls: 'failed' };
   return { text: '失败', cls: 'failed' };
 }
@@ -326,7 +326,7 @@ function taskRow(j, expanded) {
   };
   actions.appendChild(copy);
   if (j.done && j.needPassword && !j.ok) actions.appendChild(makeTaskAction('retry', j));
-  if (j.done && j.needConfirm && !j.ok) actions.appendChild(makeTaskAction('confirm', j));
+  if (j.done && j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') actions.appendChild(makeTaskAction('confirm', j));
   if (canRetryFailed(j)) actions.appendChild(makeTaskAction('retryFailed', j));
   if (j.queued && !j.done) {
     const first = document.createElement('button');
@@ -376,7 +376,7 @@ function updateTaskRow(row, j) {
     // 增量同步：按需增删按钮；重试/确认/停止插在删除记录之前，删除记录始终保留。
     for (const [kind, want] of [
       ['retry', !!(j.done && j.needPassword && !j.ok)],
-      ['confirm', !!(j.done && j.needConfirm && !j.ok)],
+      ['confirm', !!(j.done && j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive')],
       ['retryFailed', canRetryFailed(j)],
       ['stop', !j.done],
     ]) {
@@ -542,9 +542,12 @@ async function refreshTasks() {
       pl.disabled = cfg?.canSetParallel === false;
       pl.title = pl.disabled ? '只有飞牛管理员可以修改全局并发' : '';
     }
-    if (pl && r.max && Number(pl.value) !== r.max) {
-      // 仅下拉存在该选项时赋值，否则空串被后端当成 0
-      if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
+    if (pl && r.max) {
+      if (Number(pl.value) !== r.max) {
+        // 仅下拉存在该选项时赋值，否则空串被后端当成 0
+        if ([...pl.options].some(o => Number(o.value) === r.max)) pl.value = String(r.max);
+      }
+      if (pl.dataset) pl.dataset.confirmedValue = String(r.max);
     }
     const list = $('task-list');
     // 后端只留 JOB_MAX 个任务，同步清理参数
@@ -567,7 +570,7 @@ async function refreshTasks() {
           askPassword(j.error || '重新输入该任务的密码', (pwd, encoding) => {
             submitRetryPassword(j.id, pwd, encoding);
           }, passwordModeForEndpoint(j.kind));
-        } else if (j.needConfirm && !j.ok) {
+        } else if (j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') {
           rememberJob(j.id);
           showSizeConfirm(j.id, j.error);
         } else if (firstTaskSync && !jobParams.has(j.id)) {
@@ -575,7 +578,7 @@ async function refreshTasks() {
           rememberJob(j.id);
         } else {
           rememberJob(j.id);
-          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || '')));
+          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : ''))));
         }
       }
     }
@@ -703,7 +706,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
       }, passwordModeForEndpoint(endpoint), () => toast('已取消，本次任务未提交'));
       return null;
     }
-    toast('启动失败: ' + e.message);
+    toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')));
     return null;
   }
 }

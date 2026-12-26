@@ -1,6 +1,7 @@
 # —— 职责：HTTP 服务：路由、UnixServer、启动清理与 main ——
 
 import collections
+import contextlib
 import glob
 import gzip
 import hashlib
@@ -11,6 +12,7 @@ import re
 import shutil
 import signal
 import socketserver
+import stat
 import sys
 import tempfile
 import threading
@@ -32,16 +34,36 @@ _REQUEST_SLOTS = threading.BoundedSemaphore(64)
 _prechecks = {}
 _precheck_lock = threading.Lock()
 
+# 单账号同时进入同步预检/列表/probe 的请求数上限，防止单用户占满全局 HEAVY_SYNC 槽位。
+_SYNC_UID_MAX = 4
+_sync_uid_counts = collections.Counter()
+_sync_uid_lock = threading.Lock()
+
+
+def _local_admin_uids():
+    uids = {"0"}
+    for name in ("YUZIP_PARALLEL_ADMINS", "YUZIP_ADMIN_UIDS"):
+        for item in re.split(r"[,\s]+", os.environ.get(name, "").strip()):
+            if item.isdigit() and len(item) <= 20:
+                uids.add(str(int(item)))
+    return uids
+
+
 def _request_is_admin(handler):
-    """飞牛管理员身份以网关注入的 X-Trim-Isadmin 头为准（服务端只监听 0600 unix socket，客户端无法伪造）。"""
-    return handler.headers.get("X-Trim-Isadmin", "").lower() == "true"
+    """管理员判定默认认网关 X-Trim-Isadmin；信任边界在网关剥头重注入与 0600 socket。
+    本地收紧可设 YUZIP_TRUST_ISADMIN_HEADER=0 关闭网关头信任，只认本地白名单或 uid 0；
+    YUZIP_PARALLEL_ADMINS/YUZIP_ADMIN_UIDS 白名单内 uid 在两种模式下均被认可。"""
+    if (os.environ.get("YUZIP_TRUST_ISADMIN_HEADER", "1") != "0"
+            and handler.headers.get("X-Trim-Isadmin", "").lower() == "true"):
+        return True
+    uid = handler.headers.get("X-Trim-Userid", "")
+    return bool(_yz_core.valid_uid(uid) and str(int(uid)) in _local_admin_uids())
 
 
 def _can_set_parallel(uid, admin=False):
     # 网关提供的 UID 与管理员头为准，不采信客户端提交的管理员标记。
-    admins = os.environ.get("YUZIP_PARALLEL_ADMINS", "")
     return (_yz_acl._dev_no_acl() or bool(admin) or str(uid) == "0" or
-            str(uid) in re.split(r"[,\s]+", admins.strip()))
+            str(uid) in _local_admin_uids())
 
 
 def _static_file(target):
@@ -169,41 +191,79 @@ def _compressed_asset(data):
     return gzip.compress(data, compresslevel=5, mtime=0)
 
 
+def _uid_eq(a, b):
+    try:
+        return int(a) == int(b)
+    except (TypeError, ValueError):
+        return a is not None and str(a) == str(b)
+
+
 def _get_owned_job(jid, uid):
     """从 JOBS 取任务并校验 owner（越权视为不存在）；须持 JOBS_LOCK。"""
     job = _yz_core.JOBS.get(jid)
-    if job and job.get("uid") is not None and str(job["uid"]) != str(uid):
+    if job and job.get("uid") is not None and not _uid_eq(job["uid"], uid):
         return None
     return job
 
 
 def _bad_request(handler, exc):
-    """把异常信息作为 400 响应返回；本次请求已写响应则跳过。"""
+    """把业务参数异常信息作为 400 响应返回；本次请求已写响应则跳过。"""
     if getattr(handler, "_yz_responded", False):
         return
     _yz_http_helpers.error(handler, 400, str(exc))
 
 
+def _fail_fixed(handler, code, exc, message="操作失败，请查看服务日志"):
+    if getattr(handler, "_yz_responded", False):
+        return
+    _yz_http_helpers.log("接口内部错误: %r" % (exc,))
+    _yz_http_helpers.error(handler, code, message)
+
+
 def _value_error_as_400(fn):
-    """未捕获的 ValueError 统一转 400。"""
+    """未捕获的参数类型/取值错误统一转 400。"""
     @functools.wraps(fn)
     def wrapper(handler, data, uid):
         try:
             return fn(handler, data, uid)
-        except ValueError as exc:
+        except (ValueError, TypeError, AttributeError) as exc:
             _bad_request(handler, exc)
+        except Exception as exc:
+            _fail_fixed(handler, 500, exc)
     return wrapper
 
 
 def _exception_as_400(fn):
-    """未捕获的任意异常统一转 400。"""
+    """业务参数错误转 400，OSError/未预期异常只记日志并回固定文案，避免泄露内部路径。"""
     @functools.wraps(fn)
     def wrapper(handler, data, uid):
         try:
             return fn(handler, data, uid)
-        except Exception as exc:
+        except (ValueError, TypeError, AttributeError) as exc:
             _bad_request(handler, exc)
+        except Exception as exc:
+            _fail_fixed(handler, 400, exc)
     return wrapper
+
+
+@contextlib.contextmanager
+def _sync_user_quota(uid):
+    key = str(uid)
+    with _sync_uid_lock:
+        if _sync_uid_counts[key] >= _SYNC_UID_MAX:
+            raise _SyncQuotaExceeded()
+        _sync_uid_counts[key] += 1
+    try:
+        yield
+    finally:
+        with _sync_uid_lock:
+            _sync_uid_counts[key] -= 1
+            if _sync_uid_counts[key] <= 0:
+                del _sync_uid_counts[key]
+
+
+class _SyncQuotaExceeded(Exception):
+    pass
 
 
 def _remove_queued_jobs(jid):
@@ -288,26 +348,48 @@ def _resubmit_after_retry(job, params, uid, **overrides):
         new_id = _resubmit_job(job, params, uid, **overrides)
     except Exception:
         with _yz_core.JOBS_LOCK:
-            job.pop("_retrying", None)
+            _clear_job_retry_claim(job)
         raise
     with _yz_core.JOBS_LOCK:
         _yz_core.JOBS.pop(old_id, None)
     return new_id
 
 
+class _RetryInProgress(ValueError):
+    pass
+
+
+def _claim_job_retry(job):
+    """须持 JOBS_LOCK：统一重试认领，两个入口共用 _retrying 与 passwordRetried 防并发双提。"""
+    if job.get("_retrying") or job.get("passwordRetried"):
+        raise _RetryInProgress("该任务正在重新提交，请稍候")
+    job["_retrying"] = True
+    job["passwordRetried"] = True
+
+
+def _clear_job_retry_claim(job):
+    if job is not None:
+        job.pop("_retrying", None)
+        job.pop("passwordRetried", None)
+
+
 def retry_job_with_password(jid, uid, password, encoding):
     """为缺密码任务补密码并重提，返回新任务 id；旧记录在重提成功后移除。"""
     if not isinstance(password, str) or not password:
         raise ValueError("密码必须是非空字符串")
+    busy = False
     with _yz_core.JOBS_LOCK:
         job = _get_owned_job(jid, uid)
         params = _yz_jobs._unseal_job_params(job.get("params")) if job else None
         if not job or job.get("ok") or not job.get("needPassword") or params is None:
             job = None
-        elif job.get("_retrying"):
-            job = None
         else:
-            job["_retrying"] = True
+            try:
+                _claim_job_retry(job)
+            except _RetryInProgress:
+                job, busy = None, True
+    if busy:
+        raise _RetryInProgress("该任务正在重新提交，请稍候")
     if job is None:
         raise ValueError("该任务当前不接受密码重试")
     return _resubmit_after_retry(job, params, uid, password=password,
@@ -316,6 +398,7 @@ def retry_job_with_password(jid, uid, password, encoding):
 
 def retry_failed_job(jid, uid):
     """重试已失败且保留参数的任务（磁盘空间不足、权限、冲突等处理后直接重提）。"""
+    busy = False
     with _yz_core.JOBS_LOCK:
         job = _get_owned_job(jid, uid)
         if job is not None and job.get("needPassword"):
@@ -323,11 +406,15 @@ def retry_failed_job(jid, uid):
         if job is not None and job.get("needConfirm"):
             raise ValueError("该任务需要先确认体积超限")
         params = _yz_jobs._unseal_job_params(job.get("params")) if job else None
-        if (not job or not params or not _yz_jobs._failed_retryable(job)
-                or job.get("_retrying")):
+        if not job or not params or not _yz_jobs._failed_retryable(job):
             job = None
         else:
-            job["_retrying"] = True
+            try:
+                _claim_job_retry(job)
+            except _RetryInProgress:
+                job, busy = None, True
+    if busy:
+        raise _RetryInProgress("该任务正在重新提交，请稍候")
     if job is None:
         raise ValueError("该任务当前不能重试")
     return _resubmit_after_retry(job, params, uid)
@@ -373,10 +460,14 @@ def _post_settings(handler, data, uid):
     _yz_http_helpers.json_response(handler, 200, {"ok": True, "settings": updated})
     return
 
-def _post_job_password(handler, data, uid):
+def _post_job_password(handler, data, uid):  # 路由异常由 do_POST 统一兜底为 500 JSON 固定文案
     # 内层包等待用户输入密码：提交密码继续或跳过该包；校验 promptId 防止过期提交。
     jid = data.get("id", "")
-    action = (data.get("action") or "ok").strip().lower()
+    raw_action = data.get("action") or "ok"
+    if not isinstance(raw_action, str):
+        _yz_http_helpers.error(handler, 400, "无效的 action")
+        return
+    action = raw_action.strip().lower()
     pwd = data.get("password")
     enc = data.get("passwordEncoding")
     err = None
@@ -416,7 +507,7 @@ def _post_jobs_clear(handler, data, uid):
         _yz_http_helpers.error(handler, 400, "无效的任务列表")
         return
     with _yz_core.JOBS_LOCK:
-        ids = [j for j, v in _yz_core.JOBS.items() if _yz_jobs._clearable(v) and str(v.get("uid")) == str(uid)
+        ids = [j for j, v in _yz_core.JOBS.items() if _yz_jobs._clearable(v) and _uid_eq(v.get("uid"), uid)
                and (selected is None or j in selected)]
         if not data.get("preview"):
             for jid in ids:
@@ -443,7 +534,6 @@ def _post_parallel(handler, data, uid):
     _yz_http_helpers.json_response(handler, 200, {"ok": True, **_yz_jobs.job_queue_info()})
     return
 
-@_exception_as_400
 def _post_batch_precheck(handler, data, uid):
     paths = data.get("paths")
     if not isinstance(paths, list) or not paths:
@@ -457,13 +547,20 @@ def _post_batch_precheck(handler, data, uid):
             return
         _prechecks[key] = event
     try:
-        # precheck_batch 逐包占用 HEAVY_SYNC，避免外层重复占槽。
-        result = _yz_extract.precheck_batch(
-            paths, password=data.get("password") or "",
-            password_encoding=data.get("passwordEncoding") or "",
-            codepage=data.get("codepage") or "", uid=uid, cancel=event)
-    except Exception as exc:
+        with _sync_user_quota(uid):
+            # precheck_batch 逐包占用 HEAVY_SYNC，避免外层重复占槽。
+            result = _yz_extract.precheck_batch(
+                paths, password=data.get("password") or "",
+                password_encoding=data.get("passwordEncoding") or "",
+                codepage=data.get("codepage") or "", uid=uid, cancel=event)
+    except _SyncQuotaExceeded:
+        _yz_http_helpers.error(handler, 429, "当前账号同步预检请求过多，请稍后重试")
+        return
+    except ValueError as exc:
         _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    except Exception as exc:
+        _fail_fixed(handler, 400, exc, "预检失败，请查看服务日志")
         return
     finally:
         with _precheck_lock:
@@ -574,7 +671,7 @@ def _post_cancel(handler, data, uid):
 
 @_value_error_as_400
 def _post_resolve_confirm(handler, data, uid):
-    # 体积超限任务的处置：continue=带 sizeConfirmed 重提原任务，cancel=标记已取消；参数取自服务端 job["params"]，前端刷新后仍可处理。
+    # continue 带 sizeConfirmed 重提，cancel 标记取消；参数取服务端快照，刷新后仍可处理。
     jid = data.get("id", "")
     action = data.get("action") or "continue"
     with _yz_core.JOBS_LOCK:
@@ -620,11 +717,15 @@ def _post_job_retry(handler, data, uid):
     # 服务端保留任务参数：缺密码任务补密码重提，其他失败任务直接按原参数重提。
     jid = data.get("id", "")
     password = data.get("password")
-    if isinstance(password, str) and password:
-        new_id = retry_job_with_password(jid, uid, password,
-                                         data.get("passwordEncoding") or "")
-    else:
-        new_id = retry_failed_job(jid, uid)
+    try:
+        if isinstance(password, str) and password:
+            new_id = retry_job_with_password(jid, uid, password,
+                                             data.get("passwordEncoding") or "")
+        else:
+            new_id = retry_failed_job(jid, uid)
+    except _RetryInProgress as exc:
+        _yz_http_helpers.error(handler, 409, str(exc))
+        return
     _yz_http_helpers.json_response(handler, 200, {"ok": True, "id": new_id})
     return
 
@@ -644,17 +745,22 @@ def _post_retry_password(handler, data, uid):
     if not isinstance(pwd_encoding, str):
         _yz_http_helpers.error(handler, 400, "密码编码必须是字符串")
         return
+    busy = False
     with _yz_core.JOBS_LOCK:
         job = _get_owned_job(jid, uid)
         claimable = bool(job and job.get("done") and job.get("needPassword")
-                         and not job.get("ok") and not job.get("cancelled")
-                         and not job.get("passwordRetried"))
+                         and not job.get("ok") and not job.get("cancelled"))
         raw_params = dict(job.get("params") or {}) if claimable else None
         retry_kind = job.get("kind", "") if claimable else ""
         retry_title = job.get("title", "") if claimable else ""
         if claimable:
-            # 幂等占位：并发两个提交只有一个能通过上面的检查。
-            job["passwordRetried"] = True
+            try:
+                _claim_job_retry(job)
+            except _RetryInProgress:
+                claimable, busy = False, True
+    if busy:
+        _yz_http_helpers.error(handler, 409, "该任务正在重新提交，请稍候")
+        return
     if not claimable:
         _yz_http_helpers.error(handler, 400, "该任务当前不接受重新输入密码")
         return
@@ -663,7 +769,7 @@ def _post_retry_password(handler, data, uid):
         kind = kind[4:]
     if kind not in ("extract", "archive"):
         with _yz_core.JOBS_LOCK:
-            job.pop("passwordRetried", None)
+            _clear_job_retry_claim(job)
         _yz_http_helpers.error(handler, 400, "该任务类型不支持重新输入密码")
         return
     try:
@@ -672,20 +778,22 @@ def _post_retry_password(handler, data, uid):
         params = None
     if params is None:
         with _yz_core.JOBS_LOCK:
-            job.pop("passwordRetried", None)
+            _clear_job_retry_claim(job)
         _yz_http_helpers.error(handler, 400, "该任务缺少可重试的提交参数")
         return
     params = dict(params)
     # 旧任务已按单包 id 定位，不能再携带批量 paths 导致一次重提整批包。
     params.pop("paths", None)
     try:
-        new_id = _resubmit_job(job, params, int(uid), password=pwd,
+        new_id = _resubmit_job(job, params, uid, password=pwd,
                                passwordEncoding=pwd_encoding)
     except Exception as exc:
         with _yz_core.JOBS_LOCK:
-            job.pop("passwordRetried", None)
-        _yz_http_helpers.error(handler, 400 if isinstance(exc, ValueError) else 500,
-                               "重新提交密码失败: %s" % exc)
+            _clear_job_retry_claim(job)
+        if isinstance(exc, ValueError):
+            _yz_http_helpers.error(handler, 400, "重新提交密码失败: %s" % exc)
+        else:
+            _fail_fixed(handler, 500, exc, "重新提交密码失败，请查看服务日志")
         return
     with _yz_core.JOBS_LOCK:
         if _yz_core.JOBS.get(jid) is job:
@@ -767,19 +875,29 @@ def _post_list(handler, data, uid):
     # 列目录很快，直接返回结果而非任务 ID。
     job = _yz_jobs.ephemeral_job("list")
     try:
-        def _work():
-            with _yz_jobs.sync_slot():
-                result, _auto_src = _yz_settings.auto_list_with_password(job, data)
-                if handler._path() == "/api/preview":
-                    return _yz_extract.preview_overwrite(data, result["entries"], uid)
-                _yz_listing._compact_listing(result, uid, data.get("paged"))
-                return result
-        result = _yz_listing.list_flight(_list_flight_key(data), _work)
+        with _sync_user_quota(uid):
+            def _work():
+                with _yz_jobs.sync_slot(timeout=15):
+                    result, _auto_src = _yz_settings.auto_list_with_password(job, data)
+                    if handler._path() == "/api/preview":
+                        return _yz_extract.preview_overwrite(data, result["entries"], uid)
+                    _yz_listing._compact_listing(result, uid, data.get("paged"))
+                    return result
+            result = _yz_listing.list_flight(_list_flight_key(data), _work)
+    except _SyncQuotaExceeded:
+        _yz_http_helpers.error(handler, 429, "当前账号同步请求过多，请稍后重试")
+        return
     except _yz_http_helpers.PasswordRequired as exc:
         _yz_http_helpers.error(handler, 401, str(exc), needPassword=True)
         return
-    except Exception as exc:
+    except TimeoutError:
+        _yz_http_helpers.error(handler, 503, "服务繁忙，请稍后重试")
+        return
+    except ValueError as exc:
         _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    except Exception as exc:
+        _fail_fixed(handler, 400, exc)
         return
     finally:
         # /api/list 不经过 worker()，临时 SFX 切片在这里清理。
@@ -788,13 +906,23 @@ def _post_list(handler, data, uid):
     _yz_http_helpers.json_response(handler, 200, result)
     return
 
-@_exception_as_400
+
 def _post_probe(handler, data, uid):
     try:
-        with _yz_jobs.sync_slot():
-            result = _yz_extract.probe_archive(data.get("path"), uid)
-    except Exception as exc:
+        with _sync_user_quota(uid):
+            with _yz_jobs.sync_slot(timeout=15):
+                result = _yz_extract.probe_archive(data.get("path"), uid)
+    except _SyncQuotaExceeded:
+        _yz_http_helpers.error(handler, 429, "当前账号同步请求过多，请稍后重试")
+        return
+    except TimeoutError:
+        _yz_http_helpers.error(handler, 503, "服务繁忙，请稍后重试")
+        return
+    except ValueError as exc:
         _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    except Exception as exc:
+        _fail_fixed(handler, 400, exc)
         return
     result["ok"] = True
     _yz_http_helpers.json_response(handler, 200, result)
@@ -806,8 +934,11 @@ def _post_browse(handler, data, uid):
         result = _yz_pathutil.browse_dirs(data.get("path") or "", uid, offset=data.get("offset", 0),
                              limit=data.get("limit", 0), query=str(data.get("query") or ""),
                              dirs_only=bool(data.get("dirsOnly")))
-    except Exception as exc:
+    except ValueError as exc:
         _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    except Exception as exc:
+        _fail_fixed(handler, 400, exc)
         return
     result["ok"] = True
     _yz_http_helpers.json_response(handler, 200, result)
@@ -905,8 +1036,11 @@ def _post_vault(handler, data, uid):
         else:
             _yz_http_helpers.error(handler, 400, "未知操作: %s" % action)
             return
+    except ValueError as exc:
+        _yz_http_helpers.error(handler, 400, str(exc))
+        return
     except Exception as exc:
-        _yz_http_helpers.error(handler, 400 if isinstance(exc, ValueError) else 500, "密码库操作失败: %s" % exc)
+        _fail_fixed(handler, 500, exc, "密码库操作失败，请查看服务日志")
         return
     safe = [{"id": it.get("id"), "label": it.get("label"),
              "encoding": _yz_vault.vault_entry_encoding(it)} for it in items]
@@ -918,8 +1052,10 @@ def _post_recover(handler, data, uid):
     try:
         restored = _yz_commit.restore(uid, data.get("id", ""))
         _yz_http_helpers.json_response(handler, 200, {"ok": True, "paths": restored})
-    except (ValueError, OSError, RuntimeError) as exc:
+    except ValueError as exc:
         _yz_http_helpers.error(handler, 400, "恢复未完成，请核对恢复目录：" + str(exc))
+    except Exception as exc:
+        _fail_fixed(handler, 400, exc, "恢复未完成，请核对恢复目录")
     return
 
 
@@ -935,8 +1071,8 @@ def _post_cancel_precheck(handler, data, uid):
 def _post_prioritize(handler, data, uid):
     jid = data.get("id")
     with _yz_core.JOBS_LOCK:
-        job = _yz_core.JOBS.get(jid) if isinstance(jid, str) else None
-        own = job and job.get("uid") == str(uid)
+        job = _get_owned_job(jid, uid) if isinstance(jid, str) else None
+        own = bool(job)
     moved = False
     if own:
         with _yz_core.PARALLEL_LOCK:
@@ -952,8 +1088,11 @@ def _post_prioritize(handler, data, uid):
 def _post_retry_nested(handler, data, uid):
     try:
         jid = _yz_nested.retry_nested(data.get("id"), data.get("token"), uid)
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         _yz_http_helpers.error(handler, 400, str(exc))
+        return
+    except Exception as exc:
+        _fail_fixed(handler, 400, exc)
         return
     _yz_http_helpers.json_response(handler, 200, {"ok": True, "id": jid})
     return
@@ -966,8 +1105,10 @@ def _post_list_page(handler, data, uid):
             raise ValueError("没有归档读取权限")
         result = _yz_listing.list_page(data, uid)
         _yz_http_helpers.json_response(handler, 200, {"ok": True, **result})
-    except (TypeError, ValueError, KeyError, OSError) as exc:
+    except (TypeError, ValueError, KeyError) as exc:
         _yz_http_helpers.error(handler, 400, str(exc))
+    except Exception as exc:
+        _fail_fixed(handler, 400, exc)
     return
 
 
@@ -1008,9 +1149,8 @@ def _post_authorizations(handler, data, uid):
     _yz_http_helpers.json_response(handler, 200, result)
 
 
-# do_POST 路由表：path → 处理函数(handler, data, uid)。
-# 公共部分（/api/ 前缀、JSON 解析、网关校验、未知接口 404）在 do_POST 统一处理，
-# 各处理函数只负责参数校验与业务；/api/extract、/api/archive 留在末尾。
+# do_POST 路由表：path → (handler, data, uid)；公共鉴权与 404 在 do_POST 统一处理，
+# /api/extract、/api/archive 留在末尾。
 _POST_ROUTES = {
     "/api/list-page": _post_list_page,
     "/api/retry-nested": _post_retry_nested,
@@ -1040,6 +1180,8 @@ _POST_ROUTES = {
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # 空闲 keep-alive 与慢速请求体限时断开，防止 64 个请求槽被长挂连接耗尽。
+    timeout = 15
 
     def log_message(self, fmt, *args):
         # UnixStreamServer 的 client_address 是字符串，address_string() 不能用。
@@ -1059,9 +1201,26 @@ class Handler(BaseHTTPRequestHandler):
         # 仅本地开发关 ACL 时补默认 uid；有 token 时忽略开发开关。
         if not uid and _yz_acl._dev_no_acl():
             return "1000"
+        if _yz_core.valid_uid(uid):
+            return str(int(uid))
         return uid
 
     def do_GET(self):
+        self._yz_responded = False
+        try:
+            self._do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as exc:
+            self.close_connection = True
+            _yz_http_helpers.log("GET 请求未处理异常 %s: %s" % (self.path, exc))
+            if not getattr(self, "_yz_responded", False):
+                try:
+                    _yz_http_helpers.error(self, 500, "服务器内部错误")
+                except OSError:
+                    pass
+
+    def _do_GET(self):
         path = self._path()
         if path == "/api/ping":
             # 界面探活用，不起子进程，可频繁调用。
@@ -1193,11 +1352,43 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _drain_body(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.close_connection = True
+            return
+        if length > _yz_core.MAX_BODY:
+            self.close_connection = True
+            return
+        remaining = max(0, length)
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def do_POST(self):
         self._yz_responded = False  # 每次请求重置，供 _bad_request 判断是否已开始写响应
         path = self._path()
         if not path.startswith("/api/"):
             _yz_http_helpers.error(self, 404, "未知接口")
+            return
+        media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        # 早退前排空请求体，避免客户端未发完即 RST，以及 keep-alive 把残留 body 当新请求解析。
+        if media_type != "application/json":
+            self._drain_body()
+            _yz_http_helpers.error(self, 415, "请求必须使用 application/json")
+            return
+        sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_site == "cross-site":
+            self._drain_body()
+            _yz_http_helpers.error(self, 403, "拒绝跨站请求")
+            return
+        origin = self.headers.get("Origin", "").strip()
+        if not sec_site and origin and not _origin_matches_host(origin, self.headers.get("Host", "")):
+            self._drain_body()
+            _yz_http_helpers.error(self, 403, "请求来源不被允许")
             return
         try:
             data = _yz_http_helpers.read_json(self)
@@ -1217,17 +1408,28 @@ class Handler(BaseHTTPRequestHandler):
         data["uid"] = int(uid)
         # 禁止客户端提供内部的身份、临时文件或重试标记。
         data = {k: v for k, v in data.items() if not k.startswith("_")}
-        if path not in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
-            return Handler._dispatch(self, path, data, uid)
-        paths = data.get("paths")
-        count = len(paths) if path == "/api/batch-extract" and isinstance(paths, list) else 1
-        if not _reserve(uid, count):
-            _yz_http_helpers.error(self, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
-            return
         try:
-            return Handler._dispatch(self, path, data, uid)
-        finally:
-            _release_admission(uid, count)
+            if path not in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
+                return Handler._dispatch(self, path, data, uid)
+            paths = data.get("paths")
+            count = len(paths) if path == "/api/batch-extract" and isinstance(paths, list) else 1
+            if not _reserve(uid, count):
+                _yz_http_helpers.error(self, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
+                return
+            try:
+                return Handler._dispatch(self, path, data, uid)
+            finally:
+                _release_admission(uid, count)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as exc:
+            self.close_connection = True
+            _yz_http_helpers.log("POST 请求未处理异常 %s: %s" % (path, exc))
+            if not getattr(self, "_yz_responded", False):
+                try:
+                    _yz_http_helpers.error(self, 500, "服务器内部错误")
+                except OSError:
+                    pass
 
     def _dispatch(self, path, data, uid):
         if isinstance(data.get("password"), dict):
@@ -1242,8 +1444,11 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/extract", "/api/preview"):
             try:
                 _yz_listing._resolve_selection(data, uid)
-            except (OSError, TypeError, KeyError, ValueError) as exc:
+            except (TypeError, KeyError, ValueError) as exc:
                 _yz_http_helpers.error(self, 400, str(exc))
+                return
+            except Exception as exc:
+                _fail_fixed(self, 400, exc)
                 return
 
         if path in ("/api/batch-precheck", "/api/batch-extract") and isinstance(data.get("paths"), list) and len(data["paths"]) > 200:
@@ -1265,16 +1470,53 @@ class Handler(BaseHTTPRequestHandler):
         _yz_jobs.submit_job(jid, fn, data)
         _yz_http_helpers.json_response(self, 202, {"ok": True, "id": jid})
 
+def _origin_matches_host(origin, host_header):
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        return False
+    try:
+        oport = parsed.port
+    except ValueError:
+        return False
+    default_port = 443 if parsed.scheme == "https" else 80
+    oport = default_port if oport is None else oport
+    h = host_header.strip().lower()
+    try:
+        if h.startswith("["):
+            hhost, _, hrest = h[1:].partition("]")
+            hport = int(hrest[1:]) if hrest.startswith(":") else default_port
+        else:
+            hhost, sep, hrest = h.partition(":")
+            hport = int(hrest) if sep else default_port
+    except ValueError:
+        return False
+    return bool(hhost) and parsed.hostname.lower() == hhost and oport == hport
+
+
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 128
 
     def process_request(self, request, client_address):
         if not _REQUEST_SLOTS.acquire(blocking=False):
+            # 槽位耗尽时明确返回 503，而不是无响应直接断开连接。
+            body = b'{"ok":false,"error":"server busy, retry later"}'
             try:
-                request.close()
+                request.settimeout(2)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                    b"Connection: close\r\nContent-Length: " + str(len(body)).encode() +
+                    b"\r\n\r\n" + body)
             except OSError:
                 pass
+            finally:
+                try:
+                    request.close()
+                except OSError:
+                    pass
             return
         try:
             super().process_request(request, client_address)
@@ -1294,6 +1536,63 @@ STALE_TEMP_SECONDS = 3600
 # 保留旧前缀清扫（新版不再生成，但旧版本残留仍需清理）。
 _STALE_TEMP_PREFIXES = ("YuZip-split-", "YuZip-tar-", "YuZip-sfx-", ".YuZip-stream-",
                         ".YuZip-bak-", ".YuZip-over-", ".YuZip-aes-")
+# journal 只允许记录应用自建临时前缀，防御日志被篡改后借清理流程删除任意目录。
+_JOURNAL_TEMP_PREFIXES = _STALE_TEMP_PREFIXES + (
+    "YuZip-split-", "YuZip-members-", ".yuzip-stage-", ".yuzip-restore-",
+)
+
+
+def _allowed_temp_roots():
+    roots = [tempfile.gettempdir(), "/tmp", "/var/tmp", os.environ.get("TRIM_PKGVAR") or ""]
+    out = set()
+    for root in roots:
+        if root and os.path.isdir(root):
+            out.add(os.path.realpath(root))
+    return out
+
+
+def _journal_target_ok(path):
+    """仅允许临时根目录下、本人所有且非软链的白名单前缀临时产物；返回 lstat 或 None。"""
+    if not path or not os.path.isabs(path):
+        return None
+    base = os.path.basename(path.rstrip(os.sep))
+    if not base or not any(base.startswith(p) for p in _JOURNAL_TEMP_PREFIXES):
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid():
+        return None
+    real = os.path.realpath(path)
+    parent_real = os.path.realpath(os.path.dirname(path.rstrip(os.sep)) or "/")
+    roots = _allowed_temp_roots()
+    for root in roots:
+        if (os.path.commonpath((real, root)) == root and real != root
+                and os.path.commonpath((parent_real, root)) == root):
+            return st
+    return None
+
+
+def _rewrite_journal_lines(lines):
+    directory = os.path.dirname(_yz_vault.TEMP_JOURNAL)
+    if directory:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".YuZip-journal-", dir=directory or None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, _yz_vault.TEMP_JOURNAL)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
 
 def sweep_stale_tempfiles():
     """删除上次异常退出遗留且超时的临时归档/暂存目录。"""
@@ -1302,9 +1601,10 @@ def sweep_stale_tempfiles():
     for prefix in _STALE_TEMP_PREFIXES:
         for path in glob.glob(os.path.join(tmpdir, prefix + "*")):
             try:
-                if os.stat(path).st_mtime >= cutoff:
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mtime >= cutoff:
                     continue
-                if os.path.isdir(path):
+                if stat.S_ISDIR(st.st_mode):
                     shutil.rmtree(path, ignore_errors=True)
                 else:
                     os.unlink(path)
@@ -1312,9 +1612,12 @@ def sweep_stale_tempfiles():
                 pass
     _sweep_journal(cutoff)
 
+
 def _sweep_journal(cutoff):
-    """处理日志里的用户目录临时产物；.YuZip-bak- 不入日志，留给用户人工检查。"""
+    """处理日志里的临时产物；严格校验前缀白名单、非软链、属主和临时根目录后再删。"""
     try:
+        if stat.S_ISLNK(os.lstat(_yz_vault.TEMP_JOURNAL).st_mode):
+            return
         with _yz_vault._TEMP_JOURNAL_LOCK, open(_yz_vault.TEMP_JOURNAL, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
     except OSError:
@@ -1324,29 +1627,30 @@ def _sweep_journal(cutoff):
     for line in lines:
         path = line.rstrip("\n")
         if not path:
+            changed = True
             continue
-        try:
-            mtime = os.stat(path).st_mtime
-        except OSError:
-            changed = True   # 已不存在：正常清理过但日志未及删除，丢掉该行
+        st = _journal_target_ok(path)
+        if st is None:
+            changed = True
             continue
-        if mtime >= cutoff:
+        if st.st_mtime >= cutoff:
             kept.append(line)
             continue
         changed = True
-        if os.path.isdir(path):
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            try:
+        try:
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
                 os.unlink(path)
-            except OSError:
-                pass
+        except OSError:
+            if os.path.lexists(path):
+                kept.append(line)
     if changed:
         try:
-            with _yz_vault._TEMP_JOURNAL_LOCK, open(_yz_vault.TEMP_JOURNAL, "w", encoding="utf-8") as fh:
-                fh.writelines(kept)
-        except OSError:
-            pass
+            with _yz_vault._TEMP_JOURNAL_LOCK:
+                _rewrite_journal_lines(kept)
+        except OSError as exc:
+            _yz_http_helpers.log("重写临时文件日志失败: %s" % exc)
 
 def _terminate_job_procs():
     """停机时终结仍在运行的 7z 子进程，避免遗留孤儿进程继续写盘。"""
@@ -1366,7 +1670,8 @@ def main():
     if _yz_acl._dev_no_acl():
         _yz_http_helpers.log("WARNING: YUZIP_DEV_NO_ACL 已开启且无 TRIM_API_TOKEN —— ACL 已禁用、请求将使用默认 uid，切勿用于生产")
     sweep_stale_tempfiles()
-    os.makedirs(os.path.dirname(_yz_config.SOCKET_PATH), exist_ok=True)
+    sock_dir = os.path.dirname(_yz_config.SOCKET_PATH)
+    os.makedirs(sock_dir, exist_ok=True, mode=0o700)
     # 单实例锁：防止重复启动时第二个进程删掉正在运行实例的 Unix socket 文件。
     lock_fd = os.open(_yz_config.SOCKET_PATH + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -1375,14 +1680,25 @@ def main():
         os.close(lock_fd)
         _yz_http_helpers.log("ERROR: another yuzip server is already running")
         sys.exit(1)
-    if os.path.exists(_yz_config.SOCKET_PATH):
+    if os.path.lexists(_yz_config.SOCKET_PATH):
+        # 只清理真正的 socket 文件，避免跟随/误删预置的普通文件或符号链接。
+        if not stat.S_ISSOCK(os.lstat(_yz_config.SOCKET_PATH).st_mode):
+            os.close(lock_fd)
+            _yz_http_helpers.log("ERROR: socket path is occupied by a non-socket file")
+            sys.exit(1)
         os.unlink(_yz_config.SOCKET_PATH)
-    server = UnixServer(_yz_config.SOCKET_PATH, Handler)
+    # 收紧 umask 并在恢复任务前立即 chmod，消除 bind 到 chmod 之间的 0755 窗口；禁掉 other 位。
+    socket_mode = _yz_config.SOCKET_MODE & 0o770
+    old_umask = os.umask(0o077)
+    try:
+        server = UnixServer(_yz_config.SOCKET_PATH, Handler)
+        os.chmod(_yz_config.SOCKET_PATH, socket_mode)
+    finally:
+        os.umask(old_umask)
     _yz_jobs._restore_interrupted()
     _yz_jobs.start_activity_writer()
     threading.Thread(target=_yz_jobs._history_maintenance, daemon=True).start()
-    os.chmod(_yz_config.SOCKET_PATH, _yz_config.SOCKET_MODE)
-    _yz_http_helpers.log("serving %s on %s (www=%s, socket mode=%o)" % (_yz_config.GATEWAY_PREFIX, _yz_config.SOCKET_PATH, _yz_config.WWW_DIR, _yz_config.SOCKET_MODE))
+    _yz_http_helpers.log("serving %s on %s (www=%s, socket mode=%o)" % (_yz_config.GATEWAY_PREFIX, _yz_config.SOCKET_PATH, _yz_config.WWW_DIR, socket_mode))
     # SIGTERM 转 KeyboardInterrupt 走优雅退出，给任务几秒收尾。
     def _on_sigterm(signum, frame):
         raise KeyboardInterrupt

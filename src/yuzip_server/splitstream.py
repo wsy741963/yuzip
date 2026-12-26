@@ -93,9 +93,8 @@ def _zip_prefix_offset_uncached(path):
                 eocd_abs = size - tail + idx
                 cd_size, cd_off = struct.unpack_from("<II", data, idx + 12)
                 candidates = []
-                # ZIP64：EOCD 前紧邻 locator 时，用 ZIP64 结束记录里的 64 位值
-                # 反推起点；目录偏移可能是 0xFFFFFFFF 哨兵，也可能计数溢出而
-                # 目录字段仍是 32 位值，所以不能只看哨兵，也不能按 EOCD 算。
+                # ZIP64：EOCD 前紧邻 locator 时用结束记录 64 位值反推起点；
+                # 目录偏移可能是哨兵或仅计数溢出，不能只看哨兵或按 EOCD 算。
                 loc = idx - 20
                 if loc >= 0 and data[loc:loc + 4] == b"PK\x06\x07":
                     z = data.rfind(b"PK\x06\x06", 0, loc)
@@ -363,7 +362,8 @@ def materialize_split_archive(path, job, preferred_dir=None):
     last_pct = -1
     ext = os.path.splitext(path[:-4])[1] or ""
     first_dir = os.path.dirname(parts[0]) or "."
-    # 去重复候选：目标盘 > 分卷目录 > 系统临时目录（None）。
+    uid = job.get("uid")
+    # 去重复候选：目标盘 > 分卷目录 > 系统临时目录（None），逐个过滤网关写 ACL 拒绝项。
     candidates = []
     for d in (preferred_dir, first_dir):
         if d and os.path.isdir(d) and d not in candidates:
@@ -371,11 +371,22 @@ def materialize_split_archive(path, job, preferred_dir=None):
     candidates.append(None)  # None = 系统临时目录
     tmp = None
     last_err = None
+    writable_found = False
     for directory in candidates:
         reserve = None
         keep_held = False
         try:
             parent = directory if directory is not None else tempfile.gettempdir()
+            if _yz_acl.acl_denied(parent, uid, "write"):
+                _yz_http_helpers.log("跳过分卷合并候选目录（无网关写权限）：%s" % parent)
+                continue
+            writable_found = True
+            # 每个候选目录独立重置累计进度，避免上次失败残留字节数污染配额与进度。
+            merged_bytes = 0
+            last_pct = -1
+            for part in parts:
+                if _yz_acl.acl_denied(part, uid, "read"):
+                    raise ValueError("当前用户没有读取分卷的权限：%s" % part)
             fd, tmp = tempfile.mkstemp(prefix="YuZip-split-", suffix=ext, dir=parent)
             os.close(fd)
             reserve = {"_slot": "merge", "_writing": tmp, "log": []}
@@ -425,6 +436,8 @@ def materialize_split_archive(path, job, preferred_dir=None):
             if keep_held:
                 # 合并后的临时归档在删除前继续占用磁盘预算，避免各分支的空间检查漏算它。
                 _yz_acl._hold_space(tmp, total_bytes or merged_bytes)
+    if not writable_found:
+        raise PermissionError("合并分卷失败：目标目录、分卷目录和系统临时目录均未通过网关写权限校验，已拒绝写入")
     raise _yz_extract.ExtractLimitExceeded(
         "合并分卷失败：目标目录、分卷所在目录和系统临时目录空间都不足或不可写（系统提示 %s）。"
         "请先清理磁盘或更换输出目录后重试。" % (last_err or "无法创建临时文件")) from None

@@ -2,6 +2,11 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const read = name => fs.readFileSync('src/' + name, 'utf8');
+const startupColor = theme => {
+  const m = read('index.html').match(new RegExp(`\\[data-theme="${theme}"\\][^{]*\\{[^}]*--startup-bg:(#[0-9a-fA-F]{6})`));
+  assert(m, 'index.html 缺少 ' + theme + ' 启动底色');
+  return 'rgb(' + [1,3,5].map(i => parseInt(m[1].slice(i,i+2),16)).join(', ') + ')';
+};
 
 module.exports = async function mobileStartup(browser) {
   const sdk = 'vendor/trimjs.js?v=mobile-test';
@@ -70,7 +75,7 @@ module.exports = async function mobileStartup(browser) {
         fixed ? 1 : 2, {polling:25});
       assert.equal(await page.getAttribute('html','data-starting'),modern ? 'mobile' : 'window');
       const color = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
-      assert.equal(color,modern ? 'rgba(0, 0, 0, 0)' : fixed === 'light' ? 'rgb(230, 240, 255)' : 'rgb(11, 20, 40)');
+      assert.equal(color,modern ? 'rgba(0, 0, 0, 0)' : startupColor(fixed === 'light' ? 'light' : 'dark'));
       release();
       await page.waitForFunction(() => !!window.firstTheme);
       assert.equal(await page.evaluate(() => window.firstTheme),

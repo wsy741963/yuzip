@@ -70,53 +70,95 @@ function createCallbackQueue(deliver) {
 
 
 const MODAL_IDS = ['alert-modal', 'pwd-modal', 'vault-edit-modal', 'backup-modal', 'browse-modal', 'size-confirm-modal', 'download-history-modal'];
-let modalTrigger = null;
+const modalStack = [];
+let modalZSeq = 1000;
+function isModalElementVisible(el) {
+  if (!el || el.hidden) return false;
+  if (typeof document.contains === 'function' && !document.contains(el)) return false;
+  if (el.closest && el.closest('[hidden]')) return false;
+  return true;
+}
+function topModalEntry() {
+  for (let i = modalStack.length - 1; i >= 0; i--) {
+    if (isModalElementVisible(modalStack[i].el)) return modalStack[i];
+  }
+  return null;
+}
 function anyModalOpen() {
-  return MODAL_IDS.some(id => !$(id).hidden);
+  return !!topModalEntry();
 }
 function openModal(id, focusSelector) {
-  if (!anyModalOpen()) modalTrigger = document.activeElement;
-  $(id).hidden = false;
+  const el = $(id);
+  if (!el) return;
+  const idx = modalStack.findIndex(item => item.el === el);
+  const trigger = idx >= 0 ? modalStack[idx].trigger : document.activeElement;
+  if (idx >= 0) modalStack.splice(idx, 1);
+  modalStack.push({ id, el, trigger });
+  el.hidden = false;
+  // 单调递增 z-index 保证后开或重新置顶的弹窗始终在最上层
+  el.style.zIndex = String(++modalZSeq);
   document.body.style.overflow = 'hidden';
-  const target = (focusSelector && $(id).querySelector(focusSelector)) ||
-    $(id).querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
-  if (target) setTimeout(() => target.focus(), 0);
+  const target = (focusSelector && el.querySelector(focusSelector)) ||
+    el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+  if (target) setTimeout(() => { if (topModalEntry()?.el === el) target.focus(); }, 0);
 }
-function restoreModalFocus() {
-  if (anyModalOpen()) return;
-  document.body.style.overflow = '';
-  const trigger = modalTrigger;
-  modalTrigger = null;
-  if (!trigger || typeof trigger.focus !== 'function') return;
+function restoreModalFocus(closedEntry, wasTop) {
+  const top = topModalEntry();
+  if (!top) document.body.style.overflow = '';
+  if (!wasTop) return;
+  const trigger = closedEntry.trigger;
   // 延迟到当前按键事件结束再归还焦点，避免回车关闭弹窗后同一次回车又激活触发按钮重开弹窗。
-  setTimeout(() => { if (!anyModalOpen()) trigger.focus(); }, 0);
+  setTimeout(() => {
+    const currentTop = topModalEntry();
+    if (!currentTop) {
+      if (isModalElementVisible(trigger) && typeof trigger.focus === 'function') trigger.focus();
+      return;
+    }
+    if (isModalElementVisible(trigger) && currentTop.el.contains && currentTop.el.contains(trigger)) {
+      trigger.focus();
+      return;
+    }
+    const next = currentTop.el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+    if (next) next.focus();
+  }, 0);
 }
 function closeModal(id) {
-  $(id).hidden = true;
-  restoreModalFocus();
+  const el = $(id);
+  if (!el) return;
+  const idx = modalStack.findIndex(item => item.el === el || item.id === id);
+  const wasTop = idx >= 0 && idx === modalStack.length - 1;
+  const entry = idx >= 0 ? modalStack[idx] : { id, el, trigger: null };
+  if (idx >= 0) modalStack.splice(idx, 1);
+  el.hidden = true;
+  restoreModalFocus(entry, wasTop);
 }
 
 document.addEventListener('keydown', (e) => {
-  const open = [...document.querySelectorAll('.modal')].filter(el => !el.hidden).map(el => el.id);
-  if (!open.length) return;
-  const box = $(open[open.length - 1]).querySelector('.modal-box');
+  const entry = topModalEntry();
+  if (!entry) return;
+  const topId = entry.id;
+  const box = entry.el.querySelector('.modal-box');
   if (e.key === 'Escape') {
     e.preventDefault();
-    if (open[open.length - 1] === 'alert-modal') $('alert-ok').click();
-    else if (open[open.length - 1] === 'pwd-modal') closePrompt();
-    else if (open[open.length - 1] === 'vault-edit-modal') closeVaultEdit();
-    else if (open[open.length - 1] === 'backup-modal') $('backup-cancel').click();
-    else if (open[open.length - 1] === 'size-confirm-modal') $('size-confirm-cancel').click();
-    else if (open[open.length - 1] === 'download-history-modal') $('download-history-cancel').click();
-    else closeBrowseModal();
+    if (topId === 'alert-modal') $('alert-ok').click();
+    else if (topId === 'pwd-modal') closePrompt();
+    else if (topId === 'vault-edit-modal') closeVaultEdit();
+    else if (topId === 'backup-modal') $('backup-cancel').click();
+    else if (topId === 'size-confirm-modal') $('size-confirm-cancel').click();
+    else if (topId === 'download-history-modal') $('download-history-cancel').click();
+    else if (topId === 'browse-modal') closeBrowseModal();
+    else closeModal(topId);
     return;
   }
   if (e.key !== 'Tab' || !box) return;
   const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(el => el.offsetParent !== null);
+    .filter(el => el.offsetParent !== null && !el.hidden);
   if (!focusable.length) return;
   const first = focusable[0], last = focusable[focusable.length - 1];
-  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  if (!box.contains(document.activeElement)) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  } else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
 

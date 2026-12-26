@@ -250,6 +250,23 @@ def do_archive(job, params):
         _yz_acl._release_space(job)
         _release_claim(job.pop("_claim", None))
 
+_MAX_VOLUME_BYTES = 1024 ** 4  # 自定义分卷单卷上限 1 TiB（1024 GiB）
+
+
+def _validate_volume_size(volume):
+    """校验自定义分卷大小（如 100m、4g），非法或超过 1 TiB 在提交前拒绝。"""
+    if not volume or volume in ("0", "0b", "0k", "0m", "0g"):
+        return volume
+    m = re.fullmatch(r"(\d{1,10})([kmg])", volume, re.IGNORECASE) if len(volume) <= 16 else None
+    if not m:
+        raise ValueError("分卷大小格式无效：%s（应为正整数加单位 k/m/g，如 100m）" % volume)
+    multipliers = {"k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+    size_bytes = int(m.group(1)) * multipliers[m.group(2).lower()]
+    if size_bytes <= 0 or size_bytes > _MAX_VOLUME_BYTES:
+        raise ValueError("分卷大小超出上限：单卷不能超过 1024 GB（1 TiB）：%s" % volume)
+    return volume
+
+
 def _do_archive_impl(job, params):
     sources = params.get("sources") or []
     if not isinstance(sources, list) or not sources:
@@ -327,6 +344,7 @@ def _do_archive_impl(job, params):
     level = max(1, min(9, level))
     threads = _yz_core.parse_threads(params.get("threads"))
     volume = (params.get("volume") or "").strip()
+    volume = _validate_volume_size(volume)
     password = params.get("password") or ""
     # 密码编码仅自研 AES ZIP 写入器支持，-p 固定按 UTF-8。
     pwd_encoding = (params.get("passwordEncoding") or "").strip()
@@ -394,7 +412,7 @@ def _do_archive_impl(job, params):
 
     def _spawn_tar_stream(srcs, dummy):
         # -so 时首参仅为归档名，用 /dev/null 占位不落盘。
-        return subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-y", "-bb0", dummy] + srcs,
+        return subprocess.Popen([_yz_config.SEVENZ, "a", "-ttar", "-so", "-snl", "-y", "-bb0", dummy] + srcs,
                                 cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
@@ -636,7 +654,7 @@ def _do_archive_impl(job, params):
     type_map = {"gz": "gzip", "bz2": "bzip2", "xz": "xz", "7z": "7z", "zip": "zip", "tar": "tar"}
     ztype = type_map.get(base_fmt, base_fmt)
     # 非终端下 7z 默认无进度，强制 -bsp1 避免被停滞超时误杀。
-    args = ["a", "-t%s" % ztype, "-bsp1"] + common + vol_args + ["--", out] + sources
+    args = ["a", "-t%s" % ztype, "-bsp1"] + common + vol_args + ["-snl", "--", out] + sources
     try:
         rc, out_log = _yz_runner.run7z(args, job=job, stdin_data=pwd_stdin)
     except Exception:

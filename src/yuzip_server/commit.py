@@ -211,10 +211,17 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             journal.close()
         if record:
             record.close()
+        # 先清备份再销索引：清理失败保留恢复索引（keep=True）并记日志，避免无索引孤儿目录。
+        if backup and not keep:
+            try:
+                shutil.rmtree(backup)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                keep = True
+                _yz_http_helpers.log("覆盖备份目录清理失败，保留恢复索引供查询与重试清理：%s（%s）" % (backup, exc))
         if recovery:
             _end_recovery(recovery, keep)
-        if backup and not keep:
-            shutil.rmtree(backup, ignore_errors=True)
 
 
 def _commit_stage(layout, stage, job=None, overwrite=False):

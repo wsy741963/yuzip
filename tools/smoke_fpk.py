@@ -1,4 +1,5 @@
 """在 Linux 隔离目录中验证本次构建的未签名 x86 FPK。"""
+import ctypes
 import gzip
 import hashlib
 import re
@@ -23,7 +24,8 @@ def smoke(package):
         app = root / "app"
         with tarfile.open(root / "app.tgz") as inner:
             inner.extractall(app, filter="data")
-        assert (app / "www/app.js").read_bytes() == Path("src/app.js").read_bytes()
+        repo_root = Path(__file__).resolve().parents[1]
+        assert (app / "www/app.js").read_bytes() == (repo_root / "src/app.js").read_bytes()
         entries = json.loads((app / "ui/config").read_text(encoding="utf-8"))[".url"]
         for name in ("com.yu.yuzip.Application", "com.yu.yuzip.Open"):
             assert entries[name]["feature"]["app"]["backgroundColor"] == "auto"
@@ -109,6 +111,29 @@ def smoke(package):
 
         subprocess.run([app / "bin/fnos-cli", "--version"], check=True)
         subprocess.run([app / "bin/7zzs", "i"], check=True, stdout=subprocess.DEVNULL)
+        # 先直接 CDLL 抓出 GLIBC 等加载期 OSError，再用包内 Python 走服务端原生加载自检与轻量自测。
+        so_path = app / "bin/libyuzip_aes.so"
+        try:
+            if not so_path.is_file():
+                raise OSError(f"missing native library: {so_path}")
+            ctypes.CDLL(str(so_path))
+            py_bins = sorted(
+                p for p in (app / "runtime/bin").glob("python3.*")
+                if p.is_file() and os.access(p, os.X_OK) and re.fullmatch(r"python3\.\d+", p.name)
+            )
+            if not py_bins:
+                raise OSError("packaged python runtime binary not found")
+            native_env = dict(env, PYTHONPATH=str(app), YUZIP_AES_LIB=str(so_path))
+            subprocess.run([
+                str(py_bins[0]), "-c",
+                "from yuzip_server import extract; lib = extract._native_aes_lib(); "
+                "assert lib is not None, 'extract._native_aes_lib() returned None'; "
+                "assert lib.yuzip_crc32(b'123456789', 9, 0) == 0xcbf43926, 'crc32 self-test failed'; "
+                "print('PASS packaged native AES kernel loaded and crc32 self-test ok')",
+            ], cwd=root, env=native_env, check=True, timeout=30)
+        except Exception as exc:
+            print(f"FAIL packaged native AES kernel check: {exc}", file=sys.stderr)
+            raise SystemExit(1)
         try:
             service("start")
         except subprocess.CalledProcessError:

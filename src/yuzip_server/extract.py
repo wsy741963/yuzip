@@ -12,6 +12,7 @@ import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from . import config as _yz_config
+from .listing import UnsafeArchiveError
 
 def probe_archive(path, uid=None):
     """按文件头探测能否作为压缩包打开，失败返回中文提示；与列目录一致做读权限校验。"""
@@ -61,7 +62,7 @@ def do_list(job, params):
     pwd_encoding = (params.get("passwordEncoding") or "").strip()
     # 保留原始编码的缓存键，密码通过标准输入传递。
     pwd_arg = _yz_settings.sevenz_password_arg(lpassword, pwd_encoding)
-    # AES ZIP 按指定编码派生密钥，7z -p 固定 UTF-8 会误报密码错；WinZip AES 文件名头是明文，可用 zipfile 直接列目录（具体构建需实测）。
+    # 7z -p 固定 UTF-8 会误报非 UTF-8 密码；AES 文件名头明文，用 zipfile 列目录。
     aes_entries = None
     special = bool(lpassword and _yz_settings.sevenz_password_stdin(lpassword, pwd_encoding) is None)
     if (lpassword and (special or _yz_codec.is_legacy_encoding(pwd_encoding))
@@ -149,7 +150,7 @@ def do_list(job, params):
         if rc and aes_entries is None and _inspect_7z_errors(out)["has_pw_hint"]:
             raise _yz_http_helpers.PasswordRequired("密码错误或压缩包已损坏，请检查密码后重试" if lpassword else
                                    "该压缩包已加密（含文件名），需要密码才能列出内容")
-        # 非 UTF-8 密码的 AES ZIP：7z 按 UTF-8 解释 -p 会误报密码错，而 aes_entries 已由 zipfile 无密码列出，故用自研派生实测 verifier 定夺，别冤枉正确密码也别放过错的。
+        # 用自研派生实测 verifier 验证非 UTF-8 密码，避免 7z -p 的 UTF-8 误判。
         if (aes_entries is not None and lpassword and pwd_encoding
                 and _yz_codec.is_legacy_encoding(pwd_encoding)):
             verdict = verify_aes_zip_password(job, path, lpassword, pwd_encoding)
@@ -939,10 +940,15 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                 name = nb.decode("utf-8")
             except UnicodeDecodeError:
                 name = _yz_codec.fix_name(nb.decode("cp437"), name_codec)
-            if wanted and not (zi.filename in wanted or name in wanted
-                               or name.replace("\\", "/") in wanted):
+            # 落盘与勾选只认中央目录名，局部头名规范化后必须与之完全一致。
+            norm_local = os.path.normpath(name.replace("\\", "/")).rstrip("/")
+            norm_central = os.path.normpath(zi.filename.replace("\\", "/")).rstrip("/")
+            if norm_local != norm_central:
+                raise RuntimeError("成员 %s 的局部头文件名与中央目录不一致，已拒绝解压" % zi.filename)
+            if wanted and not (zi.filename in wanted
+                               or zi.filename.replace("\\", "/") in wanted):
                 return None
-            target = str(idx) if verify_only else _yz_pathutil.safe_join(dest, name)
+            target = str(idx) if verify_only else _yz_pathutil.safe_join(dest, zi.filename)
             if zi.is_dir():
                 if not verify_only:
                     os.makedirs(target, exist_ok=True)
@@ -1353,18 +1359,18 @@ def _inspect_7z_errors(out):
     """解析 7-Zip 错误输出，区分数据损坏与密码错误；加密文件解密后 CRC 不过会同时出现 data error 与 wrong password，此时是数据坏不能弹密码框；返回各标志、失败成员名与坏文件数。"""
     text = out or ""
     lowered = text.lower()
-    # 只有明确的数据错误文案才算损坏；"sub items errors"/"archives with errors" 是汇总行，密码错与损坏都会出现，据此判定会把真密码错误当损坏。
+    # 仅明确数据错误算损坏；汇总行在密码错时也会出现，不可据此判定。
     data_error = ("data error" in lowered or "crc failed" in lowered
                   or "crc error" in lowered)
     has_pw_hint = any(hint in lowered for hint in (
         "wrong password", "enter password", "cannot open encrypted archive",
         "password is incorrect", "password required"))
-    # "Data Error in encrypted file. Wrong password?" 是「密码已解开但解密后 CRC 失败」即数据坏；只有无数据错误文案时的密码提示才是真密码错。
+    # 同时出现数据错误与 Wrong password 属解密后 CRC 损坏，否则才是密码错。
     wrong_password = has_pw_hint and not data_error
     no_space = ("no space left" in lowered or "not enough space" in lowered
                 or "there is not enough space" in lowered)
     not_archive = "is not archive" in lowered
-    # 7-Zip 26.x 普通 CRC 失败只打印 "ERROR: CRC Failed : big.bin"，Data Error 与 CRC Failed 两类都要收集冒号后的成员名。
+    # 26.x 的 CRC Failed 也带成员名，两类错误都要收集。
     failed = []
     for line in text.splitlines():
         low = line.lower()
@@ -2044,11 +2050,43 @@ def _zip_has_aes_entries(path):
         return False
 
 
+def _source_file_identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _recheck_source_archive(zpath, uid, expected=None, check_acl=True):
+    """预检与解压前后复核源文件未被换链/换 inode，且仍有新鲜读取 ACL。"""
+    if os.path.islink(zpath):
+        raise ValueError("源压缩包路径已变为符号链接，已拒绝解压: %s" % zpath)
+    st = os.lstat(zpath)
+    if not os.path.isfile(zpath):
+        raise ValueError("源压缩包不是普通文件，已拒绝解压: %s" % zpath)
+    ident = _source_file_identity(st)
+    if expected is not None and ident != expected:
+        raise RuntimeError("源压缩包在预检后已被替换或修改（文件标识不一致），请重试: %s" % zpath)
+    if check_acl:
+        _yz_pathutil.recheck_path(zpath)
+        if not _yz_config.VOL_RE.match(os.path.realpath(zpath)):
+            raise ValueError("源压缩包已不在允许的存储区域，已拒绝解压")
+        if _yz_acl.acl_denied(zpath, uid, "read") or _yz_acl.check_acl(zpath, uid, "read", fresh=True) is False:
+            raise ValueError("当前用户没有读取该压缩包的权限")
+    return ident
+
+
+def _recheck_ctx_sources(ctx):
+    path = ctx["path"]
+    zpath = ctx["zpath"]
+    _recheck_source_archive(path, ctx.get("uid"), ctx.get("source_identity"))
+    _recheck_source_archive(zpath, ctx.get("uid"), ctx.get("zpath_identity"),
+                            check_acl=(zpath == path))
+
+
 def _extract_context(job, params):
     path = _yz_pathutil.safe_path(params.get("path"), must_exist=True)
     uid = params.get("uid")
     if _yz_acl.acl_denied(path, uid):
         raise ValueError("当前用户没有读取该压缩包的权限")
+    source_ident = _recheck_source_archive(path, uid)
     archive_fmt, from_suffix = _archive_format_or_raise(path)
     mismatch = _yz_splitstream.detect_mislabeled(path)
     if mismatch:
@@ -2075,12 +2113,12 @@ def _extract_context(job, params):
     pwd_encoding = (params.get("passwordEncoding") or "").strip()
     # 缓存键和体积检查使用同一份密码字节。
     pwd_arg = _yz_settings.sevenz_password_arg(password, pwd_encoding)
-    # 智能解压：容器只代表「解压到哪一层」，最终文件夹由归档顶层布局决定。
-    # 分卷大包：合并前先用首卷列目录做一次体积检查，超限立刻弹确认，
-    # 避免把十几 GB 分卷拼完（耗时很久）才提示超限。
-    # 已确认的任务跳过（用户点继续后的重跑），避免重复弹框。
+    # 智能解压：容器定「解压到哪一层」，最终文件夹由顶层布局决定。
+    # 分卷大包合并前先用首卷列目录预检体积，超限立刻弹确认；已确认重跑跳过。
     if not bool(params.get("sizeConfirmed")):
+        _recheck_source_archive(path, uid, source_ident)
         _yz_listing._premerge_size_check(path, job, password=pwd_arg)
+    _recheck_source_archive(path, uid, source_ident)
     layout_entries, zpath = _smart_entries(path, params, job)
     job["_encrypted_input"] = not params.get("members") and any(
         e.get("Encrypted") == "+" and not e.get("Folder") and str(e.get("Size")) != "0"
@@ -2100,7 +2138,7 @@ def _extract_context(job, params):
     if layout.get("note"):
         # 说明先记在任务上：暂存/整文件夹改名只在部分分支发生，但「另存为 X_1」属结果的一部分，任何分支都要带出去。
         job["_smart_note"] = layout["note"]
-    # 真正写入的文件夹若已存在必须它本身可写：只校验容器会放过「容器有权限、子文件夹无单独授权」的解压（文件会绕过网关 ACL 被进程权限写进去）；新建文件夹只需容器可写。
+    # 已存在的目标文件夹须自身可写，只校验容器会绕过网关 ACL。
     if os.path.isdir(final_dest) and _yz_acl.acl_denied(final_dest, uid, "write"):
         raise ValueError("当前用户没有写入目标文件夹的权限：%s" % final_dest)
     codec = params.get("codepage") or ""
@@ -2140,9 +2178,12 @@ def _extract_context(job, params):
         else:
             zpath = path
     pwd_stdin = _yz_settings.sevenz_password_stdin(password, pwd_encoding) if password else None
+    z_ident = _recheck_source_archive(
+        zpath, uid, source_ident if zpath == path else None, check_acl=(zpath == path))
     return {
         "path": path, "uid": uid, "archive_fmt": archive_fmt, "from_suffix": from_suffix,
         "zpath": zpath, "forced_type": forced_type, "container": container,
+        "source_identity": source_ident, "zpath_identity": z_ident,
         "password": password, "pwd_encoding": pwd_encoding, "pwd_arg": pwd_arg, "pwd_stdin": pwd_stdin,
         "layout": layout, "final_dest": final_dest, "target_before": target_before,
         "dest": dest, "codec": codec, "size_confirmed": size_confirmed, "overwrite": overwrite,
@@ -2209,7 +2250,8 @@ def _extract_tar_branch(job, ctx):
     password = ctx["password"]
     codec = ctx["codec"]
     auto_rename = False
-    # 直读分卷首卷时 zpath 是 .001、尾部为分片字节、ISIZE 无意义，传 split=True 让体积守卫跳过 gzip 尾快速否决、改用管道精确估值。
+    _recheck_ctx_sources(ctx)
+    # 分卷首卷无有效 gzip 尾，split=True 让体积守卫改用管道精确估值。
     tar_result = extract_tar_stream(job, zpath, dest, members, overwrite, threads,
                                     password, codec, None, auto_rename,
                                     size_confirmed,
@@ -2248,6 +2290,7 @@ def _extract_7z_branch(job, ctx):
     pwd_arg = ctx["pwd_arg"]
     merged_for_progress = ctx["merged_for_progress"]
     auto_rename = False
+    _recheck_ctx_sources(ctx)
     args = ["x", "-snl", "-snh", "-bsp1", "-mmt=%d" % (threads or _auto_threads()), "-o%s" % dest]
     pwd_stdin = _yz_settings.sevenz_password_stdin(password, pwd_encoding) if password else None
     if password and pwd_stdin is None:
@@ -2280,6 +2323,7 @@ def _extract_7z_branch(job, ctx):
     _set_stage(job, "正在解压", progress=20 if merged_for_progress else 0)
     # 暂存目录是本轮新建的空目录：解压前先拍一张快照，供坏文件清理与「本次写出好文件」判定复用（键为字节路径）。
     before_state = _snapshot_entries(dest)
+    _recheck_ctx_sources(ctx)
     rc, out = _yz_runner.run7z(args, job=job, stdin_data=pwd_stdin,
                     progress_base=20 if merged_for_progress else 0,
                     progress_span=80 if merged_for_progress else 100)
@@ -2288,9 +2332,8 @@ def _extract_7z_branch(job, ctx):
     # 再统计剩余好文件；否则单个坏文件会被误当成「写出了好文件」，坏数据被静默留在结果里。
     if rc and err["data_error"] and err["failed"]:
         _discard_corrupt_outputs(dest, err["failed"], before_state[0])
-    # 加密数据损坏时 7-Zip 会同时打印 Data Error 与 Wrong password?，但真密码错（头不加密）
-    # 话术完全相同、只是零文件解出；故用「本次是否写出好文件」区分：>0 为部分损坏保留好文件，
-    # ==0 仍按密码错弹框。dest 是本轮新建的空暂存目录，直接按快照差量统计好文件数。
+    # 加密损坏与真密码错的 7-Zip 话术相同，按解出的好文件数区分：
+    # >0 为部分损坏保留好文件，==0 按密码错弹框（dest 是本轮空暂存目录）。
     if rc and err["data_error"]:
         written_now = _count_new_files(dest, before_state)
     else:

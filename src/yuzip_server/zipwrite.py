@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import stat
 import time
 
 def _dos_datetime(ts):
@@ -19,6 +20,8 @@ def _zip_entries_from_sources(sources):
     """把待压缩路径展开为 (源路径, 成员名, 是否目录) 列表。"""
     entries = []
     for src in sources:
+        if os.path.islink(src):
+            raise ValueError("压缩源不能是符号链接：" + os.path.basename(src))
         if os.path.isdir(src):
             base = os.path.basename(os.path.normpath(src))
             for root, dirs, files in os.walk(src):
@@ -40,6 +43,8 @@ def _zip_entries_from_sources(sources):
                     rel = os.path.relpath(full, src).replace(os.sep, "/")
                     entries.append((full, (base + "/" + rel) if base else rel, False))
         else:
+            if not stat.S_ISREG(os.lstat(src).st_mode):
+                raise ValueError("压缩源不是普通文件：" + src)
             entries.append((src, os.path.basename(src), False))
     return entries
 
@@ -59,13 +64,35 @@ def _prepare_entries_with_stats(sources):
     total_bytes = 0
     for full, _arc, is_dir in entries:
         try:
-            st = os.stat(full)
+            st = os.lstat(full)
         except OSError:
             st = None
+        if not is_dir and st is not None and stat.S_ISLNK(st.st_mode):
+            raise ValueError("压缩源不能是符号链接：" + full)
         stats[full] = st
         if not is_dir and st is not None:
             total_bytes += st.st_size
     return entries, total_bytes, stats
+
+
+def _verify_sources_unchanged(entries, stats):
+    """原生压缩前用 O_NOFOLLOW 打开并核对 (dev, ino)，拦截遍历后被换成软链的文件。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    for full, _arc, is_dir in entries:
+        if is_dir:
+            continue
+        expected = stats.get(full)
+        try:
+            fd = os.open(full, flags)
+        except OSError as exc:
+            raise ValueError("源文件已变化或是符号链接，已中止压缩：%s" % full) from exc
+        try:
+            fst = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if (expected is None or not stat.S_ISREG(fst.st_mode)
+                or (fst.st_dev, fst.st_ino) != (expected.st_dev, expected.st_ino)):
+            raise ValueError("源文件在压缩前被替换，已中止压缩：%s" % full)
 
 
 def _prepare_entries(sources):
@@ -185,13 +212,19 @@ def _build_prepared(entries, encoder, stats=None):
     prepared = []
     stats = stats or {}
     for full, arc, is_dir in entries:
-        st = stats.get(full) or os.stat(full)
+        st = stats.get(full)
+        if st is None:
+            if os.path.islink(full):
+                raise ValueError("压缩源不能是符号链接：" + full)
+            st = os.lstat(full)
         dtime, ddate = _dos_datetime(st.st_mtime)
         prepared.append((full, encoder(arc), is_dir, dtime, ddate, arc))
     return prepared
 
 
 def _precheck_zip_output(job, out, total_bytes):
+    if os.path.islink(out):
+        raise ValueError("输出归档目标不能是符号链接")
     uid = job.get("uid") if job else None
     if _yz_acl.acl_denied(out, uid, "write"):
         raise ValueError("当前用户没有写入目标目录的权限")
@@ -215,6 +248,7 @@ def zip_archive_with_codec(job, sources, out, codec, level=6, volume=None):
     _precheck_zip_output(job, out, total_bytes)
 
     try:
+        _verify_sources_unchanged(entries, stats)
         prepared = _build_prepared(entries, lambda arc: _encode_entry_name(arc, codec), stats)
         _native_zip_write(job, out, prepared, level, total_bytes=total_bytes)
     except Exception:
@@ -236,6 +270,7 @@ def zip_archive_aes(job, sources, out, password, encoding="gbk", level=6):
     _precheck_zip_output(job, out, total_bytes)
 
     try:
+        _verify_sources_unchanged(entries, stats)
         prepared = _build_prepared(entries, lambda arc: arc.encode("utf-8"), stats)
         _native_zip_write(job, out, prepared, level, password=pwbytes,
                           total_bytes=total_bytes)

@@ -6,6 +6,7 @@ import argparse
 import collections
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -38,11 +39,11 @@ def _job():
 def _make_samples(size_mb):
     src = os.path.join(ROOT, "src")
     os.makedirs(src, exist_ok=True)
-    block = os.urandom(1 << 20)  # 1 MiB 随机数据，避免触发高压缩比守卫
+    # 每个 MiB 块独立生成随机数据：重复同一块会人为拉高压缩率并虚增页缓存命中。
     big = os.path.join(src, "big.bin")
     with open(big, "wb") as f:
         for _ in range(size_mb):
-            f.write(block)
+            f.write(os.urandom(1 << 20))
     samples = {}
 
     def archive(name, fmt, sources, extra=None):
@@ -60,7 +61,7 @@ def _make_samples(size_mb):
     aes_src = os.path.join(src, "aes.bin")
     with open(aes_src, "wb") as f:
         for _ in range(max(1, size_mb // 8)):
-            f.write(block)
+            f.write(os.urandom(1 << 20))
     aes_out = os.path.join(ROOT, "aes.zip")
     server.zip_archive_aes(_job(), [aes_src], aes_out, "bench-pw", encoding="utf-8")
     samples["zip-aes"] = {"path": aes_out,
@@ -75,6 +76,62 @@ def _make_samples(size_mb):
             f.write(data)
     samples["zip-many"] = archive("many.zip", "zip", small)
     return samples
+
+
+MIN_ABS_CPU = 0.05  # CPU 比较的最小绝对容差（秒），避免基线接近 0 时阈值过严
+_METRICS = ("seconds", "cpu", "child_cpu")
+
+
+def _bench_meta(size_mb):
+    return {"platform": platform.platform(), "machine": platform.machine(), "size_mb": size_mb}
+
+
+def _split_baseline(doc):
+    """兼容新格式 {meta, samples} 与旧格式平铺 {sample: {...}}；返回 (meta, samples, 是否新格式)。"""
+    if not isinstance(doc, dict):
+        return {}, {}, False
+    if isinstance(doc.get("samples"), dict):
+        return doc.get("meta") or {}, doc["samples"], True
+    if doc and all(isinstance(v, dict) and "seconds" in v for v in doc.values()):
+        return {}, doc, False
+    return {}, {}, False
+
+
+def _baseline_payload(results, size_mb):
+    return {"meta": _bench_meta(size_mb),
+            "samples": {k: {m: v[m] for m in _METRICS} for k, v in results.items()}}
+
+
+def evaluate_baseline(doc, results, size_mb, max_regress, max_cpu_regress):
+    """返回 (回归消息列表, 需重建写回的基线文档或 None, 提示列表)。环境/元数据不符或缺样本时重建。"""
+    meta, base_samples, is_new = _split_baseline(doc)
+    cur_meta = _bench_meta(size_mb)
+    meta_match = (is_new and meta.get("size_mb") == size_mb
+                  and meta.get("platform") == cur_meta["platform"]
+                  and meta.get("machine") == cur_meta["machine"])
+    missing = sorted(n for n in results if n not in base_samples)
+    if not meta_match or missing:
+        reason = []
+        if not meta_match:
+            reason.append("基线缺平台/size_mb 元数据或与当前环境/尺寸不匹配")
+        if missing:
+            reason.append("基线缺样本: %s" % ", ".join(missing))
+        if results:
+            return [], _baseline_payload(results, size_mb), reason + ["已按本次结果重建基线"]
+        return [], None, reason + ["本次结果为空，未重建基线"]
+
+    regressions = []
+    for name, cur in results.items():
+        checks = [("seconds", max_regress, 0.0)]
+        for key in ("cpu", "child_cpu"):
+            if key in base_samples[name] and base_samples[name][key] > 0:
+                checks.append((key, max_cpu_regress, MIN_ABS_CPU))
+        for key, maxr, min_abs in checks:
+            limit = max(base_samples[name][key] * (1 + maxr), min_abs)
+            if cur[key] > limit:
+                regressions.append("REGRESSION %-12s %s %.3f > %.3f (baseline %.3f, max-regress %s)"
+                                   % (name, key, cur[key], limit, base_samples[name][key], maxr))
+    return regressions, None, []
 
 
 def main():
@@ -153,27 +210,21 @@ def main():
         status = 1
     if args.save_baseline:
         with open(args.save_baseline, "w", encoding="utf-8") as fh:
-            json.dump({k: {m: v[m] for m in ("seconds", "cpu", "child_cpu")}
-                       for k, v in results.items()}, fh, indent=2, sort_keys=True)
+            json.dump(_baseline_payload(results, args.size_mb), fh, indent=2, sort_keys=True)
     if args.baseline:
         with open(args.baseline, encoding="utf-8") as fh:
             base = json.load(fh)
-        for name, cur in results.items():
-            if name not in base:
-                continue
-            # wall-clock 受共享 runner 抖动影响，放宽阈值只拦数量级退化；
-            # CPU 时间（Python 自身 + 7z 子进程）不受 IO/调度抖动影响，作为更严的守卫。
-            # 旧基线可能只有 seconds，缺字段时跳过该项，保持向后兼容。
-            checks = [("seconds", args.max_regress)]
-            for key in ("cpu", "child_cpu"):
-                if key in base[name] and base[name][key] > 0:
-                    checks.append((key, args.max_cpu_regress))
-            for key, maxr in checks:
-                limit = base[name][key] * (1 + maxr)
-                if cur[key] > limit:
-                    print("REGRESSION %-12s %s %.3f > %.3f (baseline %.3f, max-regress %s)"
-                          % (name, key, cur[key], limit, base[name][key], maxr), file=sys.stderr)
-                    status = 1
+        regressions, rebuild, notes = evaluate_baseline(
+            base, results, args.size_mb, args.max_regress, args.max_cpu_regress)
+        for note in notes:
+            print("BASELINE NOTE: " + note, file=sys.stderr)
+        if rebuild is not None:
+            with open(args.baseline, "w", encoding="utf-8") as fh:
+                json.dump(rebuild, fh, indent=2, sort_keys=True)
+        for msg in regressions:
+            print(msg, file=sys.stderr)
+        if regressions:
+            status = 1
     return status
 
 

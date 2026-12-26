@@ -8,9 +8,9 @@ import testlib
 _var = testlib.isolate(testlib.test_var(), os.path.join(HERE, os.pardir, "src"))
 import server as server
 
-# ACL mock 环境。
+# ACL mock 环境：开发旁路 _dev_no_acl 仅在无 TRIM_API_TOKEN 且显式开 YUZIP_DEV_NO_ACL 时生效。
 os.environ["YUZIP_DEV_NO_ACL"] = "1"
-os.environ.setdefault("TRIM_API_TOKEN", "__keep__")
+os.environ.pop("TRIM_API_TOKEN", None)
 
 PASS = []
 def check(name, cond, detail=""):
@@ -28,7 +28,8 @@ class FakeHandler:
         self._uid_val = uid
         self.code = None
         self.body = None
-        self.headers = {"Content-Length": str(len(json.dumps(data).encode()))}
+        self.headers = {"Content-Length": str(len(json.dumps(data).encode())),
+                        "Content-Type": "application/json"}
         self.rfile = _FakeRFile(json.dumps(data).encode())
         self.wfile = _FakeWFile()
 
@@ -271,5 +272,37 @@ check("first sync still prompts pending password",
 check("first sync still prompts pending confirm",
       _sync.index("if (j.needConfirm && !j.ok)") < _sync.index("firstTaskSync && !jobParams.has(j.id)"))
 _tasks_src = None
+
+# 11) _resubmit_job 抛错时回滚旧任务的占位/确认状态，恢复可重试
+import sys as _sys
+_http = _sys.modules[server.Handler.__module__]
+_orig_resubmit = _http._resubmit_job
+try:
+    jid_c = new_pending_job({"path": "/vol1/resubmit-fail.zip"})
+    def _boom_confirm(*a, **kw):
+        raise ValueError("模拟重提失败")
+    _http._resubmit_job = _boom_confirm
+    hc = post("/api/resolve-confirm", {"id": jid_c, "action": "continued"})
+    check("resolve-confirm resubmit failure returns 400", hc.code == 400, hc.code)
+    with server.JOBS_LOCK:
+        jc = server.JOBS[jid_c]
+    check("resolve-confirm resubmit failure restores needConfirm",
+          jc.get("needConfirm") is True and not jc.get("confirmResolved"), jc)
+
+    jid_p = new_waiting_password({"path": "/vol1/retry-fail.zip", "password": "wrong"})
+    _http._resubmit_job = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("submit down"))
+    hp = post("/api/retry-password", {"id": jid_p, "password": "right"})
+    check("retry-password resubmit failure returns 500", hp.code == 500, hp.code)
+    with server.JOBS_LOCK:
+        jp = server.JOBS.get(jid_p)
+    check("retry-password resubmit failure releases passwordRetried",
+          jp is not None and not jp.get("passwordRetried"), jp)
+
+    _http._resubmit_job = lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad route"))
+    hp2 = post("/api/retry-password", {"id": jid_p, "password": "right"})
+    check("retry-password ValueError resubmit failure returns 400 and releases flag",
+          hp2.code == 400 and not server.JOBS[jid_p].get("passwordRetried"), hp2.code)
+finally:
+    _http._resubmit_job = _orig_resubmit
 
 print("\n%d checks passed" % len(PASS))

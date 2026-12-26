@@ -380,6 +380,12 @@ function selectedVolumeValue() {
   return v === '0' ? '' : v;
 }
 function volumeSelected() { return !!selectedVolumeValue(); }
+const MAX_VOLUME_BYTES = 1024 ** 4;
+function customVolumeWithinLimit(raw, unit) {
+  const factor = { k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[unit] || 1024 ** 2;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 && n * factor <= MAX_VOLUME_BYTES;
+}
 
 function applyVolumePreset() {
   const custom = $('volume').value === 'custom';
@@ -551,6 +557,12 @@ $('btn-archive').onclick = async () => {
       $('volume-size').focus();
       toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）', 'warning'); return;
     }
+    if (caps.volume && $('volume').value === 'custom' &&
+        !customVolumeWithinLimit(volRaw, $('volume-unit').value)) {
+      setFieldError($('volume-size'), '分卷大小超出允许上限（最大 1024 GB）');
+      $('volume-size').focus();
+      toast('分卷大小超出允许上限', 'warning'); return;
+    }
     // 校验通过才清空并入来源，失败保留输入避免重填
     sources = allSources; $('src-path').value = ''; refreshSources();
     const output = out || defaultOut();
@@ -580,13 +592,23 @@ $('btn-clear-tasks').onclick = async () => {
   }
   catch (e) { toast('清除失败: ' + e.message, 'error'); }
 };
+if ($('parallel-limit').dataset && !$('parallel-limit').dataset.confirmedValue)
+  $('parallel-limit').dataset.confirmedValue = $('parallel-limit').value;
 $('parallel-limit').onchange = async () => {
+  const sel = $('parallel-limit');
+  const oldValue = sel.dataset.confirmedValue || sel.value;
+  const nextValue = sel.value;
   try {
-    const n = Number($('parallel-limit').value);
+    const n = Number(nextValue);
     await api('/api/parallel', 'POST', { action: 'set', max: n });
+    sel.dataset.confirmedValue = nextValue;
     toast('并行任务数已设为 ' + n, 'success');
     refreshTasks();
-  } catch (e) { toast('设置失败: ' + e.message); }
+  } catch (e) {
+    sel.value = oldValue;
+    toast('设置失败: ' + e.message, 'error');
+    refreshTasks();
+  }
 };
 
 

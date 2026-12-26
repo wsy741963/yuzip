@@ -4,6 +4,8 @@
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::slice;
 
@@ -371,6 +373,18 @@ where
     Ok((crc.finalize(), plain_total, compressed_total))
 }
 
+#[cfg(unix)]
+fn nofollow_open_flag() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100 // macOS O_NOFOLLOW
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0o400000 // Linux O_NOFOLLOW (131072)
+    }
+}
+
 fn write_archive(
     out_path: &Path,
     entries: &[OwnedEntry],
@@ -378,10 +392,16 @@ fn write_archive(
     callback: Option<WriteCallback>,
     ctx: *mut c_void,
 ) -> Result<(), Failure> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
+    if let Ok(meta) = std::fs::symlink_metadata(out_path) {
+        if meta.file_type().is_symlink() {
+            return Err(Failure::new(CODE_IO, "输出归档目标不能是符号链接"));
+        }
+    }
+    let mut out_options = OpenOptions::new();
+    out_options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    out_options.custom_flags(nofollow_open_flag());
+    let mut file = out_options
         .open(out_path)
         .map_err(|err| io_failure("创建输出归档失败", err))?;
     let mut records: Vec<CentralRecord> = Vec::with_capacity(entries.len());
@@ -420,6 +440,27 @@ fn write_archive(
             notify(callback, ctx, 1, index, 0)?;
             continue;
         }
+        #[cfg(unix)]
+        let mut source = {
+            let before = std::fs::symlink_metadata(&entry.path)
+                .map_err(|err| io_failure("读取源文件信息失败", err))?;
+            if before.file_type().is_symlink() || !before.is_file() {
+                return Err(Failure::new(CODE_IO, "拒绝压缩符号链接或非普通文件"));
+            }
+            let opened = OpenOptions::new()
+                .read(true)
+                .custom_flags(nofollow_open_flag())
+                .open(&entry.path)
+                .map_err(|err| io_failure("打开源文件失败", err))?;
+            let after = opened
+                .metadata()
+                .map_err(|err| io_failure("读取源文件信息失败", err))?;
+            if before.dev() != after.dev() || before.ino() != after.ino() {
+                return Err(Failure::new(CODE_IO, "源文件在压缩前被替换，已中止压缩"));
+            }
+            opened
+        };
+        #[cfg(not(unix))]
         let mut source = File::open(&entry.path)
             .map_err(|err| io_failure("打开源文件失败", err))?;
         let source_size = source

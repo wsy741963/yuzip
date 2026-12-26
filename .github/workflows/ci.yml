@@ -5,15 +5,18 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: 设置 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -41,8 +44,10 @@ jobs:
             . "$HOME/.cargo/env"
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
-          cargo build --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
-          echo "YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/release/libyuzip_aes.so" >> "$GITHUB_ENV"
+          # 与 build.sh 相同的 --target 目录预编：build.sh 后续 cargo build 直接命中缓存并统一写 .stamp。
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --manifest-path rust/yuzip-aes/Cargo.toml
+          cargo test --release --locked --target x86_64-unknown-linux-gnu --manifest-path rust/yuzip-aes/Cargo.toml
+          echo "YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/x86_64-unknown-linux-gnu/release/libyuzip_aes.so" >> "$GITHUB_ENV"
 
       - name: 语法检查（Python）
         run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/*.py tools/regress_sections/*.py
@@ -134,7 +139,7 @@ jobs:
           # 跳过必须显式列明细且设上限，防止关键用例因环境缺依赖长期静默跳过而 CI 全绿。
           if [ "$skip" -gt 0 ]; then
             echo "=== 跳过明细（${skip} 项）==="
-            grep '^SKIP ' /tmp/regress.out || true
+            grep '^ s ' /tmp/regress.out || true
             [ "$skip" -le "$SKIP_MAX" ] || { echo "跳过 ${skip} 项超过上限 ${SKIP_MAX}"; exit 1; }
           fi
 
@@ -160,14 +165,16 @@ jobs:
 
       # 基线在 Apple Silicon 上采集；跨平台/共享 runner 波动较大，放宽到 10 倍只拦数量级退化。
       # 基线含 cpu/child_cpu 字段时另行断言 CPU 时间（不受 IO/调度抖动影响）；结果上传 artifact 供趋势追踪。
+      # 元数据不匹配时脚本会重写基线，故用临时副本，避免弄脏仓库中的基线文件。
       - name: 解压性能基准（对比基线）
         run: |
           set -euo pipefail
-          python3 tools/bench-extract.py --baseline tools/bench-baseline.json \
+          cp tools/bench-baseline.json "$RUNNER_TEMP/bench-baseline.json"
+          python3 tools/bench-extract.py --baseline "$RUNNER_TEMP/bench-baseline.json" \
             --size-mb 64 --runs 3 --max-regress 9 | tee "$RUNNER_TEMP/bench.out"
 
       - name: 上传性能基准结果
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-${{ github.run_id }}
           path: ${{ runner.temp }}/bench.out
@@ -184,6 +191,7 @@ jobs:
           python3 tools/test_split_bigfile.py
           python3 tools/tests-uninstall.py
           python3 tools/test_trim_python.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/test_http_security.py
 
       - name: x86 FPK 构建与包内服务启动验证
         env:
@@ -198,11 +206,23 @@ jobs:
           bash build.sh
           python3 tools/smoke_fpk.py dist/*-x86.fpk
 
+      # manifest 仅有 os_min_version 无 glibc 数值：默认打印并告警（>2.34），YUZIP_GLIBC_STRICT=1 可升级为阻断。
+      - name: 检查原生库 GLIBC 依赖版本
+        run: |
+          set -euo pipefail
+          so="$PWD/workdir/deps/yuzip-aes/lib/x64/libyuzip_aes.so"
+          max_glibc=$(readelf -V "$so" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -1 || true)
+          echo "libyuzip_aes.so 最高 GLIBC 需求: ${max_glibc:-unknown}"
+          if [ -n "$max_glibc" ] && [ "$(printf '2.34\n%s\n' "$max_glibc" | sort -V | tail -1)" != "2.34" ]; then
+            echo "::warning::libyuzip_aes.so 引用 GLIBC_${max_glibc}，高于 2.34，请确认目标 fnOS 的 glibc 基线"
+            if [ "${YUZIP_GLIBC_STRICT:-}" = "1" ]; then exit 1; fi
+          fi
+
   browser:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: 验证主题、文件选择、移动端操作与大目录反选
@@ -223,8 +243,8 @@ jobs:
   macos:
     runs-on: macos-26-intel
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -238,6 +258,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
           cargo build --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
+          cargo test --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
           echo "YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/release/libyuzip_aes.dylib" >> "$GITHUB_ENV"
 
       - name: 下载并校验 7-Zip (macOS x64)
@@ -259,6 +280,10 @@ jobs:
       - name: 回归与功能测试（macOS 路径）
         env:
           YUZIP_DEV_NO_ACL: '1'
+          # 总数与平台无关；macOS 可能额外跳过 rar 等用例，SKIP_MAX 放宽到 8（Python 侧自检非空 env）。
+          EXPECTED_REGRESS: '241'
+          SKIP_MAX: '8'
+          EXPECTED_FEATURES: '96'
         run: |
           set -euo pipefail
           python3 tools/tests-regress.py
@@ -285,8 +310,8 @@ jobs:
   arm64:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -301,7 +326,7 @@ jobs:
               | sh -s -- -y --profile minimal --default-toolchain stable
             . "$HOME/.cargo/env"
           fi
-          cargo build --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
+          # 不在此预编到 target/release：统一由 build.sh 按 triple 编译一次并写缓存 stamp。
           export FNPACK="$RUNNER_TEMP/fnpack"
           curl -fsSL --retry 3 -o "$FNPACK" https://static2.fnnas.com/fnpack/fnpack-1.3.3-linux-arm
           echo "213c05a3df07ff881110d9f227926cd2d19601fc4f621815e673bd9ec0ff9373  $FNPACK" | sha256sum -c -

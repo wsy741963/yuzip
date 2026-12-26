@@ -6,7 +6,8 @@ set -u
 TRIM_APPDEST="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)}"
 TRIM_PKGVAR="${TRIM_PKGVAR:-/tmp/YuZip-var}"
 export TRIM_APPDEST TRIM_PKGVAR
-mkdir -p "$TRIM_PKGVAR" 2>/dev/null
+mkdir -p -m 700 "$TRIM_PKGVAR" 2>/dev/null
+[ -O "$TRIM_PKGVAR" ] && chmod 700 "$TRIM_PKGVAR" 2>/dev/null
 
 LOG_FILE="${TRIM_PKGVAR}/info.log"
 PID_FILE="${TRIM_PKGVAR}/app.pid"
@@ -14,11 +15,27 @@ LOG_MAX_BYTES=$((10 * 1024 * 1024))   # 超 10 MB 轮转，防撑满数据分区
 
 PID=""
 if [ -f "$PID_FILE" ]; then
-  PID=$(cat "$PID_FILE" 2>/dev/null)
+  PID=$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null)
 fi
 
+# 防 PID 复用或损坏文件（如 -1）误杀无关进程：须为正整数且命令行含本服务入口。
 running() {
-  [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null
+  case "$PID" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$PID" -gt 1 ] 2>/dev/null || return 1
+  kill -0 "$PID" 2>/dev/null || return 1
+  local cmdline
+  if [ -r "/proc/$PID/cmdline" ]; then
+    cmdline=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null) || return 1
+  else
+    # ps 不可执行（如受限沙箱）时退回 kill -0 判活，可用时必须核对命令行。
+    cmdline=$(ps -o command= -p "$PID" 2>/dev/null) || return 0
+  fi
+  case "$cmdline" in
+    *"$TRIM_APPDEST/server.py"*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 start() {

@@ -1,11 +1,13 @@
 # —— 职责：密码库与临时产物：密钥重建、加解密、落盘与日志清理 ——
 import base64
 import copy
+import glob
 import hashlib
 import hmac
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -139,16 +141,107 @@ class VaultKeyError(RuntimeError):
     """密码库仍有加密条目，但密钥文件缺失/损坏：拒绝静默重建以免历史条目失效。"""
 
 
-def _backup_corrupt_key():
-    """密钥文件损坏时留一份备份，便于用户找回或排查。"""
-    if not os.path.exists(VAULT_KEY_FILE):
+def _ensure_vault_dir(directory):
+    """创建私有密码库目录；仅对 TRIM_PKGVAR 内的私有目录收紧 0700，不动共享父目录。"""
+    if not directory:
         return
-    backup = "%s.corrupt-%d" % (VAULT_KEY_FILE, int(time.time()))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    pkgvar = os.environ.get("TRIM_PKGVAR")
+    if not pkgvar:
+        return
     try:
-        os.replace(VAULT_KEY_FILE, backup)
-        _yz_http_helpers.log("密码库密钥文件已损坏，已备份到 %s" % backup)
+        real_dir, real_pkg = os.path.realpath(directory), os.path.realpath(pkgvar)
+        if os.path.commonpath((real_dir, real_pkg)) != real_pkg:
+            return
+        st = os.lstat(directory)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+            os.chmod(directory, 0o700)
     except OSError:
         pass
+
+
+def _fsync_dir(directory):
+    try:
+        fd = os.open(directory or ".", os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _backup_corrupt_key():
+    """密钥文件损坏时留一份 0600 备份，便于用户找回或排查，并只保留最新 5 份。"""
+    try:
+        st = os.lstat(VAULT_KEY_FILE)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    backup = "%s.corrupt-%d" % (VAULT_KEY_FILE, int(time.time()))
+    seq = 0
+    while os.path.lexists(backup):
+        seq += 1
+        backup = "%s.corrupt-%d-%d" % (VAULT_KEY_FILE, int(time.time()), seq)
+    try:
+        try:
+            os.chmod(VAULT_KEY_FILE, 0o600)
+        except OSError:
+            pass
+        os.replace(VAULT_KEY_FILE, backup)
+        os.chmod(backup, 0o600)
+        _yz_http_helpers.log("密码库密钥文件已损坏，已备份到 %s" % backup)
+    except OSError:
+        return
+
+    def _backup_mtime(p):
+        try:
+            return os.lstat(p).st_mtime
+        except OSError:
+            return 0
+    try:
+        backups = sorted(glob.glob(VAULT_KEY_FILE + ".corrupt-*"),
+                         key=lambda p: (_backup_mtime(p), p))
+        for old in backups[:-5]:
+            try:
+                st = os.lstat(old)
+                if not stat.S_ISLNK(st.st_mode) and st.st_uid == os.geteuid():
+                    os.unlink(old)
+            except OSError as exc:
+                _yz_http_helpers.log("清理旧密钥备份失败: %s" % exc)
+    except OSError:
+        pass
+
+
+def _read_vault_key_file():
+    """读取已存在的 .key：拒绝软链/非普通文件/非本人文件，权限宽于 0600 时自动收紧。"""
+    st = os.lstat(VAULT_KEY_FILE)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+        raise VaultKeyError("密码库密钥文件类型或属主异常，已拒绝加载")
+    perm = stat.S_IMODE(st.st_mode)
+    if perm != 0o600:
+        try:
+            os.chmod(VAULT_KEY_FILE, 0o600)
+        except OSError:
+            if perm & 0o077:
+                raise VaultKeyError("密码库密钥文件权限过宽且无法收紧为 0600，已拒绝加载")
+    fd = os.open(VAULT_KEY_FILE, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        chunks = []
+        total = 0
+        while total < 32:
+            buf = os.read(fd, 32 - total)
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+    finally:
+        os.close(fd)
+    key = b"".join(chunks)
+    if len(key) < 32:
+        raise ValueError("短密钥")
+    return key
 
 
 def _vault_key_bytes():
@@ -161,10 +254,9 @@ def _vault_key_bytes():
         if _VAULT_KEY is not None:   # 双重检查，避免并发重建
             return _VAULT_KEY
         try:
-            with open(VAULT_KEY_FILE, "rb") as fh:
-                key = fh.read(32)
-            if len(key) < 32:
-                raise ValueError("短密钥")
+            key = _read_vault_key_file()
+        except VaultKeyError:
+            raise
         except (OSError, ValueError):
             if _vault_has_encrypted_entries():
                 _yz_http_helpers.log("密码库密钥文件缺失或损坏且仍有加密条目，拒绝重建密钥")
@@ -176,31 +268,46 @@ def _vault_key_bytes():
             _backup_corrupt_key()
             key = os.urandom(32)
             directory = os.path.dirname(VAULT_KEY_FILE)
-            if directory:
-                os.makedirs(directory, exist_ok=True)
+            _ensure_vault_dir(directory)
             try:
                 os.unlink(VAULT_KEY_FILE)
             except FileNotFoundError:
                 pass
             fd = os.open(VAULT_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                os.write(fd, key)
-            finally:
-                os.close(fd)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(key)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _fsync_dir(directory)
         _VAULT_KEY = key
     return key
 
 # 用户目录临时产物日志：.YuZip-over-/.YuZip-aes- 建在输出/解压目录，/tmp 扫不到；
-# 崩溃时 tempfiles 随进程消失，故落日志按 mtime 兜底删除。
+# 崩溃时 tempfiles 随进程消失，故落日志按 mtime 兜底删除。默认放私有目录避免 /tmp 预置攻击。
 TEMP_JOURNAL = os.environ.get("YUZIP_TEMP_JOURNAL", os.path.join(
-    os.environ.get("TRIM_PKGVAR") or tempfile.gettempdir(),
+    os.environ.get("TRIM_PKGVAR") or _yz_config.APPDEST,
     "tempfiles.journal"))
 _TEMP_JOURNAL_LOCK = threading.Lock()
 
 def _temp_journal_add(path):
     try:
-        with _TEMP_JOURNAL_LOCK, open(TEMP_JOURNAL, "a", encoding="utf-8") as fh:
-            fh.write(path + "\n")
+        with _TEMP_JOURNAL_LOCK:
+            directory = os.path.dirname(TEMP_JOURNAL)
+            if directory:
+                os.makedirs(directory, mode=0o700, exist_ok=True)
+            if os.path.lexists(TEMP_JOURNAL):
+                st = os.lstat(TEMP_JOURNAL)
+                if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid():
+                    return
+            fd = os.open(TEMP_JOURNAL, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+                    return
+                os.fchmod(fd, 0o600)
+                os.write(fd, (path + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
     except OSError:
         pass
 
@@ -331,8 +438,7 @@ def _vault_load():
 def _vault_save(data):
     """落盘前把密码加密，磁盘上不保留明文。"""
     directory = os.path.dirname(VAULT_FILE)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
+    _ensure_vault_dir(directory)
     stored = {}
     for key, items in data.items():
         if not isinstance(items, list):
@@ -501,8 +607,21 @@ def _temp_journal_remove_many(paths):
             rest = [ln for ln in lines if ln.rstrip("\n") not in targets]
             if len(rest) == len(lines):
                 return
-            with open(TEMP_JOURNAL, "w", encoding="utf-8") as fh:
-                fh.writelines(rest)
+            directory = os.path.dirname(TEMP_JOURNAL)
+            fd, tmp = tempfile.mkstemp(prefix=".YuZip-journal-", dir=directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.writelines(rest)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, TEMP_JOURNAL)
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
     except OSError:
         pass
 

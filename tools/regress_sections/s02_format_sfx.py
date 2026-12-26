@@ -90,9 +90,8 @@ def _plain_mp4():
 check("plain mp4 not detected as zip", _plain_mp4)
 
 
-# 大前缀 + ZIP64 结束记录：真实隐写包常在几百 MB 媒体数据后追加 ZIP64 归档。
-# EOCD 的目录偏移可能是 ZIP64 哨兵，也可能仅条目计数溢出，目录偏移仍为 32 位值；
-# 旧逻辑要么直接跳 ZIP64，要么把 EOCD 当作目录末尾反推，结果错开 ZIP64 记录长度。
+# 大前缀 + ZIP64：EOCD 目录偏移可能是哨兵，也可能仅计数溢出；
+# 旧逻辑跳 ZIP64 或按 EOCD 反推都会错开记录长度。
 def _zip64_blobs():
     import io as _io, zipfile as _zipfile
     limit = _zipfile.ZIP_FILECOUNT_LIMIT

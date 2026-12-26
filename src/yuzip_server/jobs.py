@@ -78,8 +78,19 @@ def _write_checkpoint(rows):
         fd, tmp = tempfile.mkstemp(dir=folder)
         with os.fdopen(fd, "w") as stream:
             json.dump(rows, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp, _active_file)
         tmp = None
+        # 目录项落盘；不支持目录 fsync 的平台忽略。
+        try:
+            dfd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
     except OSError:
         _yz_http_helpers.log("未能保存活动任务摘要")
     finally:
@@ -91,6 +102,18 @@ def _restore_interrupted():
     try:
         with open(_active_file) as stream:
             rows = json.load(stream)
+    except FileNotFoundError:
+        return
+    except (OSError, TypeError, ValueError) as exc:
+        _yz_http_helpers.log("活动任务摘要损坏，已保留现场: %s" % exc)
+        try:
+            if os.path.exists(_active_file):
+                corrupt = _active_file + ".corrupt-" + time.strftime("%Y%m%d-%H%M%S")
+                os.replace(_active_file, corrupt)
+        except OSError as rename_exc:
+            _yz_http_helpers.log("备份损坏的活动任务摘要失败: %s" % rename_exc)
+        return
+    try:
         for uid, jid, kind, started in rows:
             if not _yz_core.valid_uid(uid) or kind not in ("extract", "archive", "test"):
                 continue
@@ -100,8 +123,8 @@ def _restore_interrupted():
                         started=float(started), finished=time.time(),
                         error="服务重启前任务未结束。请检查输出目录，确认后手动重新提交。")
         _checkpoint()
-    except (OSError, TypeError, ValueError):
-        return
+    except (OSError, TypeError, ValueError) as exc:
+        _yz_http_helpers.log("恢复中断任务记录失败: %s" % exc)
 
 
 def _activity_writer():
@@ -342,6 +365,7 @@ def worker(jid, fn, params):
         else:
             msg = "%s: %s" % (type(exc).__name__, exc)
         code = ("cancelled" if job.get("cancelled") else
+                "unsafe_archive" if isinstance(exc, getattr(_yz_extract, "UnsafeArchiveError", None) or ()) else
                 "space" if isinstance(exc, _yz_extract.ExtractLimitExceeded) else
                 "permission" if isinstance(exc, PermissionError) or "权限" in msg else
                 "conflict" if "冲突" in msg or "路径重复" in msg else
@@ -361,6 +385,15 @@ def worker(jid, fn, params):
             _yz_core._job_pop(job, "params")
         _yz_core._job_pop(job, "_partial_cleanup")
         _yz_batch._finish_batch_job(job)
+        # 兜底回收异常路径遗留的子进程，再清空句柄。
+        leftover = [p for p in ([job.get("proc")] + list(job.get("procs") or [])) if p is not None]
+        for p in leftover:
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+            except Exception:
+                pass
         _yz_core._job_update(job, done=True, finished=time.time(), proc=None, procs=[])
         _yz_archive._release_claim(_yz_core._job_pop(job, "_claim"))
         _yz_vault._unlink_many_quiet(_yz_core._job_pop(job, "tempfiles", []))
@@ -376,6 +409,39 @@ _waiting_by_uid = collections.Counter()
 _sync_active = 0
 _sync_pending = 0
 _resuming = collections.Counter()
+_spawn_retry_timer = None
+_spawn_fail_count = 0
+_SPAWN_BACKOFFS = (1, 2, 5, 10)
+_SPAWN_MAX_FAILURES = 5
+
+
+def _schedule_spawn_retry_locked():
+    """在 PARALLEL_LOCK 下登记去重退避 Timer，连续失败超限则丢弃队首并标记失败。"""
+    global _spawn_retry_timer, _spawn_fail_count
+    _spawn_fail_count += 1
+    if _spawn_fail_count > _SPAWN_MAX_FAILURES and _yz_core._JOB_QUEUE:
+        item = _yz_core._JOB_QUEUE.popleft()
+        job = _yz_core.JOBS.get(item[0])
+        if job is not None:
+            _yz_core._job_update(job, error="系统资源不足，任务启动失败", errorCode="resource",
+                                 queued=False, done=True, ok=False, finished=time.time())
+        _spawn_fail_count = 0
+        _activity.set()
+    if _spawn_retry_timer is None and _yz_core._JOB_QUEUE:
+        delay = _SPAWN_BACKOFFS[min(max(0, _spawn_fail_count - 1), len(_SPAWN_BACKOFFS) - 1)]
+        t = threading.Timer(delay, _spawn_retry_tick)
+        t.daemon = True
+        _spawn_retry_timer = t
+        t.start()
+    _slot_changed.notify_all()
+
+
+def _spawn_retry_tick():
+    global _spawn_retry_timer
+    # Timer 在独立线程触发，重新获取锁不会与调度方持有的锁死锁。
+    with _yz_core.PARALLEL_LOCK:
+        _spawn_retry_timer = None
+        pump_jobs_locked()
 
 
 @contextlib.contextmanager
@@ -452,6 +518,7 @@ def _next_queued(kind):
 
 def pump_jobs_locked():
     """调用方持有 PARALLEL_LOCK。交互等待上限绝不阻塞普通任务。"""
+    global _spawn_fail_count
     while _yz_core._JOB_QUEUE:
         running = _yz_core._RUNNING + _sync_active
         item = None
@@ -468,31 +535,40 @@ def pump_jobs_locked():
         _yz_core._JOB_QUEUE.remove(item)
         try:
             _spawn_worker(*item)
+            _spawn_fail_count = 0
         except Exception:
             if item[3] == "heavy":
                 _yz_core._RUNNING -= 1
             else:
                 _yz_core._RUNNING_LIGHT -= 1
             _yz_core._JOB_QUEUE.appendleft(item)
-            _slot_changed.notify_all()
+            _schedule_spawn_retry_locked()
             break
 
 
 @contextlib.contextmanager
-def sync_slot(cancel=None):
-    """同步探测和预检与重任务共享内存预算，不占用任务线程。"""
+def sync_slot(cancel=None, timeout=None):
+    """同步探测和预检与重任务共享内存预算；HTTP 请求须传 timeout 防止客户端离开后永久占槽。"""
     global _sync_pending, _sync_active
-    while not _yz_core.HEAVY_SYNC.acquire(timeout=.25):
+    deadline = time.monotonic() + timeout if timeout is not None else None
+
+    def _abort():
         if cancel and cancel.is_set():
             raise RuntimeError("预检已取消")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("同步请求等待并发槽位超时，请稍后重试")
+
+    while not _yz_core.HEAVY_SYNC.acquire(timeout=.25):
+        _abort()
     try:
+        _abort()
         with _slot_changed:
             _sync_pending += 1
             try:
                 while _yz_core._RUNNING + _sync_active >= _yz_core.heavy_limit() or _resuming["heavy"]:
-                    if cancel and cancel.is_set():
-                        raise RuntimeError("预检已取消")
+                    _abort()
                     _slot_changed.wait(.25)
+                _abort()
                 _sync_active += 1
             finally:
                 _sync_pending -= 1

@@ -1,6 +1,5 @@
-# YuZip 第三方依赖版本与校验和的单一来源。
-# 由 build.sh 与 .github/workflows/ci.yml 共同 source；修改依赖时只改这里。
-# 说明：SEVENZ_VER 可在 build.sh 中用 YUZIP_7Z_VER 覆盖，此时须同时提供 YUZIP_7Z_SHA256_X64/ARM64。
+# YuZip 第三方依赖版本与校验和单一来源，由 build.sh 与 ci.yml 共同 source。
+# 用 YUZIP_7Z_VER 覆盖版本时须同时提供对应 SHA256。
 SEVENZ_VER=26.06
 SHA_7Z_X64=2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e
 SHA_7Z_ARM64=edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627

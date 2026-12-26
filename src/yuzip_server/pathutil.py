@@ -21,7 +21,6 @@ def safe_path(path, must_exist=False):
     """校验用户（前端）提供的 /volN/... 路径。"""
     if not isinstance(path, str) or not path.strip():
         raise ValueError("路径不能为空")
-    path = path.strip()
     if not path.startswith("/"):
         raise ValueError("路径必须是 /volN/... 开头的绝对路径")
     norm = os.path.normpath(path)
@@ -169,7 +168,9 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
 
 def safe_join(base, member, base_real=None):
     """把成员名拼接到 base 下，拒绝目录穿越/绝对路径；base_real 可由调用方预传入。"""
-    member = member.replace("\\", "/").lstrip("/")
+    member = member.replace("\\", "/")
+    if member.startswith("/") or (len(member) >= 2 and member[0].isalpha() and member[1] == ":"):
+        raise ValueError("压缩包包含绝对路径: %s" % member)
     parts = []
     for part in member.split("/"):
         if part in ("", ".", ".."):
