@@ -14,7 +14,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, os.pardir, "src")
 import testlib
-ROOT = testlib.make_root("yuzip-bench-", ("YUZIP_TMP",))
+ROOT = os.environ.get("YUZIP_BENCH_ROOT") or testlib.make_root("yuzip-bench-", ("YUZIP_TMP",))
+if os.environ.get("YUZIP_BENCH_ROOT"):
+    os.makedirs(ROOT, exist_ok=True)
 _VAR_DIR = os.path.join(ROOT, "_var")
 os.environ.setdefault("TRIM_PKGVAR", _VAR_DIR)
 os.environ.setdefault("YUZIP_TEMP_JOURNAL", os.path.join(_VAR_DIR, "tempfiles.journal"))
