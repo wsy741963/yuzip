@@ -19,7 +19,7 @@ function invalidateListing() {
 
 async function doList(password, passwordEncoding) {
   const path = currentExtractPath();
-  if (!path) { toast('请先填写压缩包路径'); return; }
+  if (!path) { setFieldError($('open-path'), '请输入或选择压缩包文件路径'); $('open-path').focus(); toast('请先填写压缩包路径', 'warning'); return; }
   // 换包只清已绑定其它包的密码；未绑定的保留试用（先设密码后开包）
   if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== path) clearSessionPassword();
   const cached = cachedPasswordFor(path);

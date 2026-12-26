@@ -25,32 +25,20 @@ class El {
   get className() { return this._className; }
   set className(v) { this._setClasses(new Set(String(v).split(/\s+/).filter(Boolean))); }
   setAttribute(k, v) { this.attrs[k] = String(v); }
-  addEventListener() {}
   append(...nodes) { for (const node of nodes) this.appendChild(node); }
   appendChild(node) {
     if (node && node.isFragment) { for (const c of [...node.children]) this.appendChild(c); return node; }
     if (node) { node.parentEl = this; this.children.push(node); }
     return node;
   }
-  insertBefore(node, next) {
-    const nodes = node && node.isFragment ? [...node.children] : [node];
-    let idx = this.children.indexOf(next); if (idx < 0) idx = this.children.length;
-    for (const n of nodes) { if (n.parentEl) n.parentEl._remove(n); n.parentEl = this; this.children.splice(idx++, 0, n); }
-    return node;
-  }
-  _remove(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); n.parentEl = null; }
-  remove() { if (this.parentEl) this.parentEl._remove(this); }
-  contains(n) { for (let p = n; p; p = p.parentEl) if (p === this) return true; return false; }
   replaceChildren(...nodes) { for (const c of this.children) c.parentEl = null; this.children = []; for (const n of nodes) this.appendChild(n); }
   set innerHTML(v) { if (!v) { for (const c of this.children) c.parentEl = null; this.children = []; } }
   get innerHTML() { return ''; }
-  get nextElementSibling() { if (!this.parentEl) return null; const i = this.parentEl.children.indexOf(this); return i >= 0 ? this.parentEl.children[i + 1] || null : null; }
   querySelectorAll(sel) {
     const out = []; const cls = sel.replace(/^\./, '');
     const walk = el => { for (const c of el.children) { if (c._classes().has(cls)) out.push(c); walk(c); } };
     walk(this); return out;
   }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   scrollIntoView() {}
 }
 
@@ -59,13 +47,12 @@ function setup() {
   const doc = {
     createElement: tag => new El(tag, doc),
     createDocumentFragment: () => { const f = new El('#fragment', doc); f.isFragment = true; return f; },
-    querySelectorAll: () => [], addEventListener() {},
   };
   const filelist = new El('div', doc); filelist.id = 'filelist'; els.filelist = filelist;
   const mk = (id, extra = {}) => { const e = new El('div', doc); e.id = id; Object.assign(e, extra); els[id] = e; return e; };
   mk('codepage'); mk('sel-all'); mk('sel-count'); mk('list-card', { hidden: false }); mk('list-summary');
   const ctx = vm.createContext({
-    document: doc, window: { addEventListener() {} }, Intl, console, setTimeout, clearTimeout,
+    document: doc, window: {}, Intl, setTimeout, clearTimeout,
     requestAnimationFrame: cb => setTimeout(cb, 0),
     $: id => els[id] || mk(id),
     listing: null, treeRoot: null, treeNodes: new Map(),

@@ -232,6 +232,7 @@ const pwdQueue = createCallbackQueue((item) => {
   if (clearBtn) clearBtn.hidden = true;
   const prefill = archiveMode ? (archivePwd || '') : ((opts && opts.prefill) || '');
   $('pwd-input').value = typeof prefill === 'string' ? prefill : '';
+  clearFieldError($('pwd-input'));
   $('pwd-saved').value = '';
   pwdClearAllowed = !!(archiveMode || (opts && opts.canClear));
   syncPwdClear();
@@ -371,7 +372,12 @@ $('pwd-ok').onclick = async () => {
     const pwd = ref ? { vaultId: ref } : $('pwd-input').value;
     const canEmpty = current._mode === 'archive'
       || !!(current._opts && current._opts.canClear);
-    if (!pwd && !canEmpty) { toast('请输入密码'); return; }
+    if (!pwd && !canEmpty) {
+      setFieldError($('pwd-input'), '该压缩包已加密，请输入解压密码，或从下方密码库选择一项');
+      $('pwd-input').focus();
+      toast('请输入密码', 'error');
+      return;
+    }
     const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
     const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
     const vaultLabel = saveToVault
@@ -392,7 +398,7 @@ $('pwd-ok').onclick = async () => {
         // 密码库只存文本（UTF-8），弹窗里的压缩包编码不随条目保存。
         savePassword(pwd, vaultLabel).then((r) => {
           if (r && r.existed) toast('该密码已在密码库中');
-          else if (r && r.ok) toast('已存入密码库');
+          else if (r && r.ok) toast('已存入密码库', 'success');
         });
       }
     } finally {

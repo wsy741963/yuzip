@@ -1,10 +1,44 @@
 // —— 职责：toast、弹窗焦点陷阱与文本复制 ——
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, type = 'info') {
   const el = $('toast');
-  el.textContent = msg; el.hidden = false;
+  const kind = ['info', 'success', 'warning', 'error'].includes(type) ? type : 'info';
+  el.textContent = msg;
+  el.dataset.type = kind;
+  el.setAttribute('role', kind === 'error' || kind === 'warning' ? 'alert' : 'status');
+  el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+  const delay = kind === 'error' ? 6000 : kind === 'warning' ? 5000 : 3600;
+  toastTimer = setTimeout(() => { el.hidden = true; }, delay);
+}
+$('toast').addEventListener('click', () => {
+  clearTimeout(toastTimer);
+  $('toast').hidden = true;
+});
+function setFieldError(input, message) {
+  if (!input) return;
+  clearFieldError(input);
+  input.setAttribute('aria-invalid', 'true');
+  const err = document.createElement('p');
+  err.className = 'field-error';
+  err.id = (input.id || 'field') + '-error';
+  err.textContent = message;
+  const anchor = input.closest('.pwd-field') || input;
+  anchor.insertAdjacentElement('afterend', err);
+  input.setAttribute('aria-describedby', err.id);
+  if (!input.dataset.fieldErrorBound) {
+    input.addEventListener('input', () => clearFieldError(input));
+    input.dataset.fieldErrorBound = '1';
+  }
+}
+function clearFieldError(input) {
+  if (!input) return;
+  const id = (input.id || 'field') + '-error';
+  input.removeAttribute('aria-invalid');
+  if (input.getAttribute('aria-describedby') === id) input.removeAttribute('aria-describedby');
+  const anchor = input.closest('.pwd-field') || input;
+  const next = anchor.nextElementSibling;
+  if (next && next.classList.contains('field-error')) next.remove();
 }
 
 // 弹窗回调队列：同一时刻只处理一项，结束后再取下一项

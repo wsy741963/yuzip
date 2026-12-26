@@ -507,7 +507,12 @@ $('btn-archive').onclick = async () => {
     const out = $('archive-out').value.trim();
     const typed = normalizePathList($('src-path').value);
     const allSources = mergePaths(sources, typed);
-    if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
+    if (!allSources.length) {
+      setFieldError($('src-path'), '请输入源文件或文件夹路径，或点击上方“选文件 / 选文件夹”添加');
+      $('src-path').focus();
+      toast('请先添加要压缩的文件或文件夹', 'warning');
+      return;
+    }
     if (cfg?.canRequestAccess) {
       const first = allSources[0];
       const destination = out || parentPath(first) + '/';
@@ -542,7 +547,9 @@ $('btn-archive').onclick = async () => {
   
     const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
     if (caps.volume && $('volume').value === 'custom' && !/^[1-9]\d*$/.test(volRaw)) {
-      toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
+      setFieldError($('volume-size'), '请输入正整数分卷大小，例如 50、1024');
+      $('volume-size').focus();
+      toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）', 'warning'); return;
     }
     // 校验通过才清空并入来源，失败保留输入避免重填
     sources = allSources; $('src-path').value = ''; refreshSources();
@@ -567,17 +574,17 @@ $('btn-clear-tasks').onclick = async () => {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
     if (!ids?.length) { toast('没有可清除的已结束任务'); return; }
     if (!(await confirmDialog('清除 ' + ids.length + ' 条已结束任务记录？待处理任务和磁盘文件将保留。',
-      { title: '清除已结束任务', action: '清除' }))) return;
+      { title: '清除已结束任务', action: '清除', danger: true }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
-    refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录');
+    refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录', 'success');
   }
-  catch (e) { toast('清除失败: ' + e.message); }
+  catch (e) { toast('清除失败: ' + e.message, 'error'); }
 };
 $('parallel-limit').onchange = async () => {
   try {
     const n = Number($('parallel-limit').value);
     await api('/api/parallel', 'POST', { action: 'set', max: n });
-    toast('并行任务数已设为 ' + n);
+    toast('并行任务数已设为 ' + n, 'success');
     refreshTasks();
   } catch (e) { toast('设置失败: ' + e.message); }
 };

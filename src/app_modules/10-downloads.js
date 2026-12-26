@@ -177,7 +177,8 @@ function downloadConfig() {
   for (const field of $('download-custom').querySelectorAll('[data-dl]')) {
     if (field.type === 'number' && !field.validity.valid) {
       if (followGlobal || !$('download-nested').checked) continue;
-      field.reportValidity();
+      setFieldError(field, '请输入有效的数值（' + (field.min !== '' ? '不小于 ' + field.min : '符合范围') + (field.max !== '' ? '，且不大于 ' + field.max : '') + '）');
+      field.focus();
       throw Error('请检查嵌套解压的层数、数量和总大小上限');
     }
     options[field.dataset.dl] = field.type === 'checkbox' ? field.checked :
@@ -408,7 +409,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       }
       if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
       add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
-        () => run('remove'), { title: '移除监控', action: '移除' }));
+        () => run('remove'), { title: '移除监控', action: '移除', danger: true }));
     }
     rows.push(entry.row);
   }
@@ -586,9 +587,10 @@ $('download-auth').onclick = () => refreshDownloads({action:'authorize'});
 $('download-cancel-auth').onclick = hideDownloadLogin;
 $('download-connect').onclick = () => {
   const code = $('download-code').value.trim();
-  if (!code) return toast('请先粘贴一次性授权码');
+  if (!code) { setFieldError($('download-code'), '请先粘贴授权页给出的一次性授权码'); $('download-code').focus(); return toast('请先粘贴一次性授权码', 'error'); }
+  clearFieldError($('download-code'));
   $('download-code').value = '';
   refreshDownloads({action:'connect',code});
 };
 $('download-logout').onclick = () => showConfirm('断开后停止查询下载器，保留监控配置；可在飞牛授权管理中撤销设备授权。',
-  () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开' });
+  () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开', danger: true });

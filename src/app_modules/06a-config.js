@@ -118,18 +118,21 @@ $('alert-ok').onclick = () => {
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
   $('size-confirm-title').textContent = item.title;
-  $('size-confirm-ok').textContent = item.action;
+  const ok = $('size-confirm-ok');
+  ok.textContent = item.action;
+  ok.classList.toggle('primary', !item.danger);
+  ok.classList.toggle('primary-danger', !!item.danger);
   $('size-confirm-cancel').textContent = item.cancel;
   $('size-confirm-message').textContent = item.message;
   const hint = $('size-confirm-hint');
   hint.textContent = item.hint;
   hint.hidden = !item.hint;
-  openModal('size-confirm-modal', '#size-confirm-ok');
+  openModal('size-confirm-modal', item.danger ? '#size-confirm-cancel' : '#size-confirm-ok');
 });
 function showConfirm(message, onOk, {
-  title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null
+  title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null, danger = false
 } = {}) {
-  confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel });
+  confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel, danger });
 }
 // 需要顺序流程时 await 的确认框；确认返回 true，取消/关闭返回 false。
 function confirmDialog(message, opts = {}) {

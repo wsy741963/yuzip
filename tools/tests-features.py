@@ -20,11 +20,10 @@ from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT_SRC = os.path.join(HERE, os.pardir, "src")
-ROOT_APP = os.path.join(HERE, os.pardir)
 import testlib
 ROOT = testlib.make_root("YuZip-feat-", ("YUZIP_FEATURE_TMP", "YUZIP_TMP"))
 testlib.fresh_dir(ROOT)
-_VAR = testlib.isolate(os.path.join(ROOT, "var"), ROOT_SRC)
+testlib.isolate(os.path.join(ROOT, "var"), ROOT_SRC)
 if not os.environ.get("TRIM_API_TOKEN"):
     os.environ["YUZIP_DEV_NO_ACL"] = "1"
 import server as server  # noqa: E402

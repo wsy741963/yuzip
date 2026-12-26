@@ -65,11 +65,11 @@ function renderVault() {
     edit.className = 'ghost'; edit.textContent = '修改'; edit.title = '修改';
     edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
-    del.className = 'ghost'; del.textContent = '删除'; del.title = '删除';
+    del.className = 'ghost danger'; del.textContent = '删除'; del.title = '删除';
     del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
-      try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
-      catch (e) { toast('删除失败: ' + e.message); }
-    }, { title: '删除密码', action: '删除' });
+      try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除', 'success'); }
+      catch (e) { toast('删除失败: ' + e.message, 'error'); }
+    }, { title: '删除密码', action: '删除', danger: true });
     const main = document.createElement('div');
     main.className = 'vault-main';
     const enc = passwordEncodingValue(v.encoding);
@@ -104,7 +104,7 @@ async function savePassword(password, label, encoding = '') {
     await reloadVault();
     return r;
   } catch (e) {
-    toast('保存密码失败: ' + e.message);
+    toast('保存密码失败: ' + e.message, 'error');
     return null;
   }
 }
@@ -133,7 +133,7 @@ function closeVaultEdit() {
 $('vault-edit-cancel').onclick = closeVaultEdit;
 $('vault-edit-save').onclick = async () => {
   const password = $('vault-edit-pass').value;
-  if (!password) { toast('请输入密码'); return; }
+  if (!password) { setFieldError($('vault-edit-pass'), '请输入密码'); $('vault-edit-pass').focus(); toast('请输入密码', 'error'); return; }
   try {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
       password, label: $('vault-edit-label').value.trim() });

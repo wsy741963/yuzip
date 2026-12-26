@@ -60,7 +60,6 @@ def main():
     seen = {}
     for name in EXPECTED_MODULES:
         p = os.path.join(pkg_dir, name)
-        check("模块存在：" + name, os.path.isfile(p))
         mod_src = open(p, encoding="utf-8").read()
         try:
             ast.parse(mod_src)

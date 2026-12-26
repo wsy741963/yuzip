@@ -304,11 +304,45 @@ document.addEventListener('visibilitychange', refreshHostTheme);
 
 // —— 职责：toast、弹窗焦点陷阱与文本复制 ——
 let toastTimer = null;
-function toast(msg) {
+function toast(msg, type = 'info') {
   const el = $('toast');
-  el.textContent = msg; el.hidden = false;
+  const kind = ['info', 'success', 'warning', 'error'].includes(type) ? type : 'info';
+  el.textContent = msg;
+  el.dataset.type = kind;
+  el.setAttribute('role', kind === 'error' || kind === 'warning' ? 'alert' : 'status');
+  el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 4200);
+  const delay = kind === 'error' ? 6000 : kind === 'warning' ? 5000 : 3600;
+  toastTimer = setTimeout(() => { el.hidden = true; }, delay);
+}
+$('toast').addEventListener('click', () => {
+  clearTimeout(toastTimer);
+  $('toast').hidden = true;
+});
+function setFieldError(input, message) {
+  if (!input) return;
+  clearFieldError(input);
+  input.setAttribute('aria-invalid', 'true');
+  const err = document.createElement('p');
+  err.className = 'field-error';
+  err.id = (input.id || 'field') + '-error';
+  err.textContent = message;
+  const anchor = input.closest('.pwd-field') || input;
+  anchor.insertAdjacentElement('afterend', err);
+  input.setAttribute('aria-describedby', err.id);
+  if (!input.dataset.fieldErrorBound) {
+    input.addEventListener('input', () => clearFieldError(input));
+    input.dataset.fieldErrorBound = '1';
+  }
+}
+function clearFieldError(input) {
+  if (!input) return;
+  const id = (input.id || 'field') + '-error';
+  input.removeAttribute('aria-invalid');
+  if (input.getAttribute('aria-describedby') === id) input.removeAttribute('aria-describedby');
+  const anchor = input.closest('.pwd-field') || input;
+  const next = anchor.nextElementSibling;
+  if (next && next.classList.contains('field-error')) next.remove();
 }
 
 // 弹窗回调队列：同一时刻只处理一项，结束后再取下一项
@@ -645,6 +679,7 @@ const pwdQueue = createCallbackQueue((item) => {
   if (clearBtn) clearBtn.hidden = true;
   const prefill = archiveMode ? (archivePwd || '') : ((opts && opts.prefill) || '');
   $('pwd-input').value = typeof prefill === 'string' ? prefill : '';
+  clearFieldError($('pwd-input'));
   $('pwd-saved').value = '';
   pwdClearAllowed = !!(archiveMode || (opts && opts.canClear));
   syncPwdClear();
@@ -784,7 +819,12 @@ $('pwd-ok').onclick = async () => {
     const pwd = ref ? { vaultId: ref } : $('pwd-input').value;
     const canEmpty = current._mode === 'archive'
       || !!(current._opts && current._opts.canClear);
-    if (!pwd && !canEmpty) { toast('请输入密码'); return; }
+    if (!pwd && !canEmpty) {
+      setFieldError($('pwd-input'), '该压缩包已加密，请输入解压密码，或从下方密码库选择一项');
+      $('pwd-input').focus();
+      toast('请输入密码', 'error');
+      return;
+    }
     const encoding = $('pwd-encoding') ? $('pwd-encoding').value : '';
     const saveToVault = !!($('pwd-save-wrap') && !$('pwd-save-wrap').hidden && $('pwd-save').checked);
     const vaultLabel = saveToVault
@@ -805,7 +845,7 @@ $('pwd-ok').onclick = async () => {
         // 密码库只存文本（UTF-8），弹窗里的压缩包编码不随条目保存。
         savePassword(pwd, vaultLabel).then((r) => {
           if (r && r.existed) toast('该密码已在密码库中');
-          else if (r && r.ok) toast('已存入密码库');
+          else if (r && r.ok) toast('已存入密码库', 'success');
         });
       }
     } finally {
@@ -883,11 +923,11 @@ function renderVault() {
     edit.className = 'ghost'; edit.textContent = '修改'; edit.title = '修改';
     edit.onclick = () => openVaultEdit(v);
     const del = document.createElement('button');
-    del.className = 'ghost'; del.textContent = '删除'; del.title = '删除';
+    del.className = 'ghost danger'; del.textContent = '删除'; del.title = '删除';
     del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
-      try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除'); }
-      catch (e) { toast('删除失败: ' + e.message); }
-    }, { title: '删除密码', action: '删除' });
+      try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除', 'success'); }
+      catch (e) { toast('删除失败: ' + e.message, 'error'); }
+    }, { title: '删除密码', action: '删除', danger: true });
     const main = document.createElement('div');
     main.className = 'vault-main';
     const enc = passwordEncodingValue(v.encoding);
@@ -922,7 +962,7 @@ async function savePassword(password, label, encoding = '') {
     await reloadVault();
     return r;
   } catch (e) {
-    toast('保存密码失败: ' + e.message);
+    toast('保存密码失败: ' + e.message, 'error');
     return null;
   }
 }
@@ -951,7 +991,7 @@ function closeVaultEdit() {
 $('vault-edit-cancel').onclick = closeVaultEdit;
 $('vault-edit-save').onclick = async () => {
   const password = $('vault-edit-pass').value;
-  if (!password) { toast('请输入密码'); return; }
+  if (!password) { setFieldError($('vault-edit-pass'), '请输入密码'); $('vault-edit-pass').focus(); toast('请输入密码', 'error'); return; }
   try {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
       password, label: $('vault-edit-label').value.trim() });
@@ -1191,18 +1231,21 @@ $('alert-ok').onclick = () => {
 // 按到达顺序排队，避免后到者覆盖回调导致串任务
 const confirmQueue = createCallbackQueue((item) => {
   $('size-confirm-title').textContent = item.title;
-  $('size-confirm-ok').textContent = item.action;
+  const ok = $('size-confirm-ok');
+  ok.textContent = item.action;
+  ok.classList.toggle('primary', !item.danger);
+  ok.classList.toggle('primary-danger', !!item.danger);
   $('size-confirm-cancel').textContent = item.cancel;
   $('size-confirm-message').textContent = item.message;
   const hint = $('size-confirm-hint');
   hint.textContent = item.hint;
   hint.hidden = !item.hint;
-  openModal('size-confirm-modal', '#size-confirm-ok');
+  openModal('size-confirm-modal', item.danger ? '#size-confirm-cancel' : '#size-confirm-ok');
 });
 function showConfirm(message, onOk, {
-  title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null
+  title = '确认操作', action = '确认', cancel = '取消', hint = '', onCancel = null, danger = false
 } = {}) {
-  confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel });
+  confirmQueue.push({ title, action, cancel, hint, message: message || '', onOk, onCancel, danger });
 }
 // 需要顺序流程时 await 的确认框；确认返回 true，取消/关闭返回 false。
 function confirmDialog(message, opts = {}) {
@@ -1471,7 +1514,7 @@ function renderAuthorizations(result) {
         (personal ? '撤销这项个人授权？若上级目录或应用仍有授权，此目录仍可访问。' :
           '撤销这项共享授权将影响所有使用雨压缩的账号。') + '不会删除文件。\n' + path,
         () => withGrantControls(() => readAuthorizations(path, !personal)),
-        { title: personal ? '撤销个人授权' : '撤销共享授权', action: '撤销授权' });
+        { title: personal ? '撤销个人授权' : '撤销共享授权', action: '撤销授权', danger: true });
       row.append(button);
     }
     list.append(row);
@@ -1723,7 +1766,7 @@ function invalidateListing() {
 
 async function doList(password, passwordEncoding) {
   const path = currentExtractPath();
-  if (!path) { toast('请先填写压缩包路径'); return; }
+  if (!path) { setFieldError($('open-path'), '请输入或选择压缩包文件路径'); $('open-path').focus(); toast('请先填写压缩包路径', 'warning'); return; }
   // 换包只清已绑定其它包的密码；未绑定的保留试用（先设密码后开包）
   if (sessionPassword && sessionPasswordPath && sessionPasswordPath !== path) clearSessionPassword();
   const cached = cachedPasswordFor(path);
@@ -2701,7 +2744,8 @@ function downloadConfig() {
   for (const field of $('download-custom').querySelectorAll('[data-dl]')) {
     if (field.type === 'number' && !field.validity.valid) {
       if (followGlobal || !$('download-nested').checked) continue;
-      field.reportValidity();
+      setFieldError(field, '请输入有效的数值（' + (field.min !== '' ? '不小于 ' + field.min : '符合范围') + (field.max !== '' ? '，且不大于 ' + field.max : '') + '）');
+      field.focus();
       throw Error('请检查嵌套解压的层数、数量和总大小上限');
     }
     options[field.dataset.dl] = field.type === 'checkbox' ? field.checked :
@@ -2932,7 +2976,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       }
       if (connected || rule.enabled) add(rule.enabled ? '暂停' : '启用', () => run(rule.enabled ? 'pause' : 'resume'));
       add('移除', () => showConfirm('移除对' + scopeText + '的监控？已提交的任务和文件不受影响。',
-        () => run('remove'), { title: '移除监控', action: '移除' }));
+        () => run('remove'), { title: '移除监控', action: '移除', danger: true }));
     }
     rows.push(entry.row);
   }
@@ -3110,12 +3154,13 @@ $('download-auth').onclick = () => refreshDownloads({action:'authorize'});
 $('download-cancel-auth').onclick = hideDownloadLogin;
 $('download-connect').onclick = () => {
   const code = $('download-code').value.trim();
-  if (!code) return toast('请先粘贴一次性授权码');
+  if (!code) { setFieldError($('download-code'), '请先粘贴授权页给出的一次性授权码'); $('download-code').focus(); return toast('请先粘贴一次性授权码', 'error'); }
+  clearFieldError($('download-code'));
   $('download-code').value = '';
   refreshDownloads({action:'connect',code});
 };
 $('download-logout').onclick = () => showConfirm('断开后停止查询下载器，保留监控配置；可在飞牛授权管理中撤销设备授权。',
-  () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开' });
+  () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开', danger: true });
 
 // —— 职责：任务轮询、任务行渲染、启动任务 ——
 function rememberJob(id) {
@@ -3322,7 +3367,7 @@ const TASK_ACTIONS = {
       if (!j.done) {
         // 进行中的任务：先确认，删除记录会同时停止任务。
         const ok = await confirmDialog('任务尚未结束，删除记录将停止该任务，是否继续？',
-          { title: '删除任务记录', action: '停止并删除' });
+          { title: '删除任务记录', action: '停止并删除', danger: true });
         if (!ok) { if (btn) btn.disabled = false; return; }
       }
       try {
@@ -3580,7 +3625,7 @@ function drawTaskList(list, jobs) {
         stop.textContent = '停止本组 ' + pending.length + ' 项';
         stop.onclick = async () => {
           if (!(await confirmDialog('停止当前组的 ' + pending.length + ' 个未结束任务？',
-            { title: '停止任务', action: '停止' }))) return;
+            { title: '停止任务', action: '停止', danger: true }))) return;
           stop.disabled = true;
           let failed = 0;
           for (const j of pending) {
@@ -4376,7 +4421,12 @@ $('btn-archive').onclick = async () => {
     const out = $('archive-out').value.trim();
     const typed = normalizePathList($('src-path').value);
     const allSources = mergePaths(sources, typed);
-    if (!allSources.length) { toast('请先添加要压缩的文件或文件夹'); return; }
+    if (!allSources.length) {
+      setFieldError($('src-path'), '请输入源文件或文件夹路径，或点击上方“选文件 / 选文件夹”添加');
+      $('src-path').focus();
+      toast('请先添加要压缩的文件或文件夹', 'warning');
+      return;
+    }
     if (cfg?.canRequestAccess) {
       const first = allSources[0];
       const destination = out || parentPath(first) + '/';
@@ -4411,7 +4461,9 @@ $('btn-archive').onclick = async () => {
   
     const volRaw = ($('volume').value === 'custom') ? ($('volume-size').value || '').trim() : '';
     if (caps.volume && $('volume').value === 'custom' && !/^[1-9]\d*$/.test(volRaw)) {
-      toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）'); return;
+      setFieldError($('volume-size'), '请输入正整数分卷大小，例如 50、1024');
+      $('volume-size').focus();
+      toast('请填写有效的分卷大小（正整数，单位 KB/MB/GB）', 'warning'); return;
     }
     // 校验通过才清空并入来源，失败保留输入避免重填
     sources = allSources; $('src-path').value = ''; refreshSources();
@@ -4436,17 +4488,17 @@ $('btn-clear-tasks').onclick = async () => {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
     if (!ids?.length) { toast('没有可清除的已结束任务'); return; }
     if (!(await confirmDialog('清除 ' + ids.length + ' 条已结束任务记录？待处理任务和磁盘文件将保留。',
-      { title: '清除已结束任务', action: '清除' }))) return;
+      { title: '清除已结束任务', action: '清除', danger: true }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
-    refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录');
+    refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录', 'success');
   }
-  catch (e) { toast('清除失败: ' + e.message); }
+  catch (e) { toast('清除失败: ' + e.message, 'error'); }
 };
 $('parallel-limit').onchange = async () => {
   try {
     const n = Number($('parallel-limit').value);
     await api('/api/parallel', 'POST', { action: 'set', max: n });
-    toast('并行任务数已设为 ' + n);
+    toast('并行任务数已设为 ' + n, 'success');
     refreshTasks();
   } catch (e) { toast('设置失败: ' + e.message); }
 };

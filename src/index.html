@@ -10,8 +10,8 @@
   html:root[data-starting="mobile"] { background:transparent }
   html[data-starting="window"]:not([data-theme]) { background:Canvas; color:CanvasText; color-scheme:light dark }
   html[data-starting][data-theme] { background-color:var(--bg,var(--startup-bg)); color:var(--muted) }
-  html[data-starting][data-theme="dark"] { color-scheme:dark; --startup-bg:#0b1428 }
-  html[data-starting][data-theme="light"] { color-scheme:light; --startup-bg:#e6f0ff }
+  html[data-starting][data-theme="dark"] { color-scheme:dark; --startup-bg:#0f172a }
+  html[data-starting][data-theme="light"] { color-scheme:light; --startup-bg:#f4f6f9 }
 </style>
 <link rel="modulepreload" id="trimjs-preload" href="vendor/trimjs.js">
 <link rel="modulepreload" href="app.js">
@@ -433,7 +433,7 @@
     <!-- ================= 设置 ================= -->
     <section class="panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
       <div class="settings-bar">
-        <button id="theme-toggle" class="ghost" type="button" aria-label="切换主题"><span id="theme-label" class="sr-only">跟随系统</span><svg class="theme-ico" viewBox="0 0 24 24" aria-hidden="true"><g class="ico-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></g><g class="ico-moon"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5Z"/></g><g class="ico-auto"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" fill="currentColor" stroke="none"/></g></svg></button>
+        <button id="theme-toggle" class="ghost" type="button" aria-label="切换主题"><span id="theme-label">跟随系统</span><svg class="theme-ico" viewBox="0 0 24 24" aria-hidden="true"><g class="ico-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2.2M12 19.8V22M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2 12h2.2M19.8 12H22M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></g><g class="ico-moon"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5Z"/></g><g class="ico-auto"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" fill="currentColor" stroke="none"/></g></svg></button>
       </div>
       <section class="card">
         <div class="card-head">
@@ -627,7 +627,7 @@
     <label for="pwd-save-label" id="pwd-save-label-wrap" hidden>备注（可选）<input id="pwd-save-label" type="text" placeholder="留空按时间命名" maxlength="80" autocomplete="off"></label>
     <div class="modal-actions">
       <button id="pwd-cancel" class="ghost" type="button">取消</button>
-      <button id="pwd-ok" class="primary" type="button">确定</button>
+      <button id="pwd-ok" class="primary" type="button">使用密码</button>
     </div>
   </div>
 </div>
@@ -664,7 +664,7 @@
     <p class="hint" id="backup-hint">至少 10 个字符，请妥善保存。</p>
     <div class="modal-actions">
       <button id="backup-cancel" class="ghost" type="button">取消</button>
-      <button id="backup-ok" class="primary" type="button">确定</button>
+      <button id="backup-ok" class="primary" type="button">确认口令</button>
     </div>
   </div>
 </div>
@@ -705,7 +705,7 @@
     </div>
     <div class="modal-actions">
       <button id="browse-cancel" class="ghost" type="button">取消</button>
-      <button id="browse-ok" class="primary" type="button">确定</button>
+      <button id="browse-ok" class="primary" type="button">选择此路径</button>
     </div>
   </div>
 </div>

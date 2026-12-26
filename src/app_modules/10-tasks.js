@@ -203,7 +203,7 @@ const TASK_ACTIONS = {
       if (!j.done) {
         // 进行中的任务：先确认，删除记录会同时停止任务。
         const ok = await confirmDialog('任务尚未结束，删除记录将停止该任务，是否继续？',
-          { title: '删除任务记录', action: '停止并删除' });
+          { title: '删除任务记录', action: '停止并删除', danger: true });
         if (!ok) { if (btn) btn.disabled = false; return; }
       }
       try {
@@ -461,7 +461,7 @@ function drawTaskList(list, jobs) {
         stop.textContent = '停止本组 ' + pending.length + ' 项';
         stop.onclick = async () => {
           if (!(await confirmDialog('停止当前组的 ' + pending.length + ' 个未结束任务？',
-            { title: '停止任务', action: '停止' }))) return;
+            { title: '停止任务', action: '停止', danger: true }))) return;
           stop.disabled = true;
           let failed = 0;
           for (const j of pending) {

@@ -142,7 +142,7 @@ def main():
             try:
                 trim_python.trim(broken, os.path.join(base, "broken-out"))
             except SystemExit:
-                check(label + " 报错", True)
+                pass
             else:
                 raise AssertionError(label + " 未报错")
 
