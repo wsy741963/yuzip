@@ -5,7 +5,6 @@ from regresslib import *
 def _test_unique_target_naming():
     """改名规则与 7-Zip 一致：序号插在最后一个扩展名之前。"""
     d = fresh_dir(ROOT + '/uniq')
-    os.makedirs(d)
     write_files([(os.path.join(d, name), 'x')
                  for name in ('a.txt', 'a_1.txt', 'a.tar.gz', 'README', '.gitignore')])
     def renamed(rel):
@@ -60,7 +59,6 @@ check('auto rename parallel no collision', _test_auto_rename_parallel_no_collisi
 def _test_auto_rename_aes():
     """AES 分支（单文件归档）：整套另存为 aes-gbk_1，旧文件保持原样。"""
     dest = fresh_dir(ROOT + '/out_auto_aes')
-    os.makedirs(dest)
     os.makedirs(dest + '/aes-gbk')
     write_file(dest + '/aes-gbk/测试.url', '旧内容\n')
     r = server.do_extract(job(), {'path': ROOT + '/aes-gbk.zip', 'dest': dest,

@@ -147,7 +147,7 @@ def _test_extract_empty_archive():
         pass
     expect_error('extract empty archive fails',
                  lambda: server.do_extract(job(), {'path': p, 'dest': ROOT + '/out_empty'}),
-                 '没有解出任何文件', exc=RuntimeError)
+                 '未能从压缩包中列出任何成员', exc=RuntimeError)
 _test_extract_empty_archive()
 
 def _test_extract_member_exists_skipped():

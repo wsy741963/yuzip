@@ -151,7 +151,7 @@ def _test_extract_acl_checks_dest():
     dest = ROOT + '/acl_dest_root'
     os.makedirs(dest, exist_ok=True)
     checked = []
-    def acl(path, uid, mode='read'):
+    def acl(path, uid, mode='read', fresh=False):
         checked.append((path, mode))
         if mode == 'write':
             # 只允许 dest 本身写入，父目录拒绝，模拟「授权目录根可写」。
@@ -171,7 +171,7 @@ def _test_extract_acl_checks_final_folder():
     shutil.rmtree(base, ignore_errors=True)
     os.makedirs(base + '/src', exist_ok=True)
     target = os.path.realpath(base + '/src')
-    def acl(path, uid, mode='read'):
+    def acl(path, uid, mode='read', fresh=False):
         if mode == 'write':
             return os.path.realpath(path) != target
         return True

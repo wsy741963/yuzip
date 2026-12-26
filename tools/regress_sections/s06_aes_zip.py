@@ -378,7 +378,7 @@ check('AES corrupt keeps existing target', _test_aes_corrupt_keeps_existing_targ
 
 def _test_zip64_writer():
     """ZIP64：触限时写 64 位大小/偏移/EOCD64；65536 项与 AES 均能被 Python/7-Zip 读。"""
-    import io, struct, zipfile
+    import struct, zipfile
     src = write_file(ROOT + '/z64-src.txt', b'zip64-payload' * 100)
     # 强制小文件走 ZIP64 本地头（编码写入器与 AES 写入器）。
     with reassign(server, _LOCAL_ZIP64_THRESHOLD=1):

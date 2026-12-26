@@ -883,6 +883,13 @@ def verify_aes_zip_password(job, path, password, encoding):
     return None
 
 
+def _zip_name_bytes(raw, name_codec):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _yz_codec.fix_name(raw.decode("cp437"), name_codec)
+
+
 def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite=True,
                     codec="", size_confirmed=False, threads=0, verify_only=False):
     """WinZip AES ZIP 解压：Rust 内核负责密码派生、读盘/解密/解压/校验/写盘，Python 只做中央目录与调度。"""
@@ -936,19 +943,19 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
             _, _, flag, method, _, _, _crc, _csize, _usize, nl, _el = struct.unpack(
                 "<4s5H3L2H", hdr)
             nb = f.read(nl)
-            try:
-                name = nb.decode("utf-8")
-            except UnicodeDecodeError:
-                name = _yz_codec.fix_name(nb.decode("cp437"), name_codec)
-            # 落盘与勾选只认中央目录名，局部头名规范化后必须与之完全一致。
-            norm_local = os.path.normpath(name.replace("\\", "/")).rstrip("/")
-            norm_central = os.path.normpath(zi.filename.replace("\\", "/")).rstrip("/")
-            if norm_local != norm_central:
+            # 中央目录按 flag 反推原始字节，与局部头用同一规则解码，避免旧工具未置 UTF-8 标志时误判不一致。
+            central_nb = zi.filename.encode("utf-8" if zi.flag_bits & 0x800 else "cp437", "surrogateescape")
+            name = _zip_name_bytes(nb, name_codec)
+            central_name = _zip_name_bytes(central_nb, name_codec)
+            if (os.path.normpath(name.replace("\\", "/")).rstrip("/")
+                    != os.path.normpath(central_name.replace("\\", "/")).rstrip("/")):
                 raise RuntimeError("成员 %s 的局部头文件名与中央目录不一致，已拒绝解压" % zi.filename)
             if wanted and not (zi.filename in wanted
-                               or zi.filename.replace("\\", "/") in wanted):
+                               or zi.filename.replace("\\", "/") in wanted
+                               or name in wanted
+                               or name.replace("\\", "/") in wanted):
                 return None
-            target = str(idx) if verify_only else _yz_pathutil.safe_join(dest, zi.filename)
+            target = str(idx) if verify_only else _yz_pathutil.safe_join(dest, name)
             if zi.is_dir():
                 if not verify_only:
                     os.makedirs(target, exist_ok=True)

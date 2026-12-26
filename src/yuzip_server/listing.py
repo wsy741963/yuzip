@@ -384,6 +384,8 @@ def _load_entries(path, job=None, password_arg="", forced_type=""):
             raise _yz_extract._yz_http_helpers.PasswordRequired(
                 "密码错误或压缩包已损坏，请检查密码后重试" if password_arg
                 else "该压缩包需要密码才能列出内容")
+        if forced_type and "is not archive" in (out or "").lower():
+            raise ValueError("无法识别该文件为压缩包（按文件头和扩展名尝试均未能打开），已中止操作")
         raise RuntimeError("7-Zip 无法列出压缩包成员（退出码 %s），已拒绝解压" % rc)
     if not entries and _yz_format.is_zip(path):
         try:

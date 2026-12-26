@@ -95,12 +95,6 @@ def _verify_sources_unchanged(entries, stats):
             raise ValueError("源文件在压缩前被替换，已中止压缩：%s" % full)
 
 
-def _prepare_entries(sources):
-    """展开源路径并计算文件总字节数。"""
-    entries, total_bytes, _stats = _prepare_entries_with_stats(sources)
-    return entries, total_bytes
-
-
 class _WriteEntry(ctypes.Structure):
     _fields_ = [
         ("path", ctypes.c_void_p),

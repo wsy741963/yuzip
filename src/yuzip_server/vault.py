@@ -14,19 +14,6 @@ import time
 import uuid
 from . import config as _yz_config
 
-def mask_secrets(argv):
-    """在记录命令行之前隐藏 -p<password> 的值。"""
-    out = []
-    for arg in argv:
-        if isinstance(arg, bytes):
-            text = arg.decode("utf-8", "surrogateescape")
-            out.append("-p***" if text.startswith("-p") and len(text) > 2 else text)
-        elif arg.startswith("-p") and len(arg) > 2:
-            out.append("-p***")
-        else:
-            out.append(arg)
-    return " ".join(out)
-
 # 密码库：按网关用户分别存储，权限 0600。
 
 VAULT_FILE = os.environ.get("YUZIP_VAULT", os.path.join(

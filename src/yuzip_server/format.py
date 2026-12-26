@@ -142,9 +142,6 @@ def _prefixed_7z_offset(path):
     return sevenz
 
 
-def _has_prefixed_7z(path):
-    return _prefixed_7z_offset(path) >= 0
-
 def _prefixed_7z_and_rar_offsets(path, scan_rar=True):
     """单次流式扫描同时定位带前缀的 7z（校验 Start Header CRC）与 RAR，避免同一文件先后扫两遍。"""
     sevenz = -1

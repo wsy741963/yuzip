@@ -47,7 +47,7 @@ def _cleanup_tmp():
 atexit.register(_cleanup_tmp)
 
 from yuzip_server import (acl, core, extract, http_server, jobs, listing,  # noqa: E402
-                         pathutil, settings, vault)
+                         pathutil, vault)
 
 SOCK_PATH = os.path.join(TMP_ROOT, "http.sock")
 os.chmod(PKGVAR, 0o700)

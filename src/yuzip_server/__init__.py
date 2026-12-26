@@ -67,7 +67,7 @@ _DEPS = {
     'archive': ('codec', 'acl', 'core', 'extract', 'http_helpers', 'pathutil', 'runner', 'settings', 'splitstream', 'vault', 'zipwrite'),
     'http_server': ('acl', 'archive', 'batch', 'codec', 'commit', 'core', 'extract', 'http_helpers', 'jobs', 'listing', 'nested', 'pathutil', 'settings', 'vault'),
     'batch': ('acl', 'commit', 'core', 'extract', 'format', 'jobs', 'nested', 'pathutil', 'settings', 'splitstream', 'vault'),
-    'commit': ('acl', 'batch', 'core', 'extract', 'http_helpers', 'pathutil', 'vault'),
+    'commit': ('acl', 'batch', 'extract', 'http_helpers', 'pathutil', 'vault'),
 }
 
 for _name, _mod in _MODULES.items():
@@ -214,7 +214,6 @@ for _name, _names in {
         '_vault_key_bytes',
         '_vault_load',
         '_vault_save',
-        'mask_secrets',
         'vault_entry_encoding',
         'vault_forget',
         'vault_list',
@@ -273,7 +272,6 @@ for _name, _names in {
         '_LOCAL_ZIP64_THRESHOLD',
         '_MAX32',
         '_dos_datetime',
-        '_prepare_entries',
         '_zip_entries_from_sources',
         'zip_archive_aes',
         'zip_archive_with_codec',
@@ -285,7 +283,6 @@ for _name, _names in {
         'TAR_STREAMS',
         'TAR_SUFFIXES',
         '_detect_format_uncached',
-        '_has_prefixed_7z',
         '_head_bytes',
         '_prefixed_7z_and_rar_offsets',
         '_strip_volume_suffix',
