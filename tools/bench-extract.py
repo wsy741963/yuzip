@@ -85,7 +85,8 @@ _METRICS = ("seconds", "cpu", "child_cpu")
 
 
 def _bench_meta(size_mb):
-    return {"platform": platform.platform(), "machine": platform.machine(), "size_mb": size_mb}
+    # 只记录跨机器稳定的字段：内核版本等每次 runner 升级都会变，用它做匹配会让基线永远失效。
+    return {"machine": platform.machine(), "os": platform.system(), "size_mb": size_mb}
 
 
 def _split_baseline(doc):
@@ -109,13 +110,14 @@ def evaluate_baseline(doc, results, size_mb, max_regress, max_cpu_regress, allow
     meta, base_samples, is_new = _split_baseline(doc)
     cur_meta = _bench_meta(size_mb)
     meta_match = (is_new and meta.get("size_mb") == size_mb
-                  and meta.get("platform") == cur_meta["platform"]
-                  and meta.get("machine") == cur_meta["machine"])
+                  and meta.get("machine") == cur_meta["machine"]
+                  and meta.get("os", cur_meta["os"]) == cur_meta["os"])
     missing = sorted(n for n in results if n not in base_samples)
     if not meta_match or missing:
         reason = []
         if not meta_match:
-            reason.append("基线缺平台/size_mb 元数据或与当前环境/尺寸不匹配")
+            reason.append("基线缺元数据或与当前系统/架构/尺寸不匹配（当前 %s/%s/%dMiB）"
+                          % (cur_meta["os"], cur_meta["machine"], size_mb))
         if missing:
             reason.append("基线缺样本: %s" % ", ".join(missing))
         if allow_rebuild and results:

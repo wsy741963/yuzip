@@ -163,22 +163,21 @@ jobs:
           [ "$fail" = "0" ] || { echo "功能测试有 ${fail} 项失败"; exit 1; }
           [ "$declared" = "$pass" ] || { echo "期望 ${declared} 项，实际 pass=${pass}"; exit 1; }
 
-      # 基线在 Apple Silicon 上采集；跨平台/共享 runner 波动较大，放宽到 10 倍只拦数量级退化。
-      # 旧格式或元数据不匹配时按本次结果重建临时基线并随 artifact 上传，提交回仓库后可去掉 --rebuild-on-mismatch 启用严格门禁。
+      # 基线在 Linux x86_64 上采集；跨平台/共享 runner 波动较大，放宽到 10 倍只拦数量级退化。
+      # 基线含 cpu/child_cpu 字段时另行断言 CPU 时间（不受 IO/调度抖动影响）；结果上传 artifact 供趋势追踪。
+      # 基线元数据不匹配即失败，防止门禁被静默跳过；换机器或改样本后需用 --save-baseline 重新采集并提交。
       - name: 解压性能基准（对比基线）
         run: |
           set -euo pipefail
           cp tools/bench-baseline.json "$RUNNER_TEMP/bench-baseline.json"
           python3 tools/bench-extract.py --baseline "$RUNNER_TEMP/bench-baseline.json" \
-            --size-mb 64 --runs 3 --max-regress 9 --rebuild-on-mismatch | tee "$RUNNER_TEMP/bench.out"
+            --size-mb 64 --runs 3 --max-regress 9 | tee "$RUNNER_TEMP/bench.out"
 
       - name: 上传性能基准结果
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-${{ github.run_id }}
-          path: |
-            ${{ runner.temp }}/bench.out
-            ${{ runner.temp }}/bench-baseline.json
+          path: ${{ runner.temp }}/bench.out
           if-no-files-found: error
 
       - name: 定向测试
