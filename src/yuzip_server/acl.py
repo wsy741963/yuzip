@@ -137,7 +137,7 @@ def check_acl(path, uid, mode="read", *, fresh=False):
         return False
     cache_key = ("read", path, uid) if mode == "read" else None
     memo = getattr(_FRESH_SCOPE, "memo", None)
-    memo_key = ("acl", mode, path, uid) if memo is not None and not fresh and mode != "read" else None
+    memo_key = ("acl", mode, path, uid) if memo is not None and (fresh or mode != "read") else None
     if memo_key is not None and memo_key in memo:
         return memo[memo_key]
     if cache_key is not None and not fresh:

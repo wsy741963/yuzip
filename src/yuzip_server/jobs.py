@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from . import config as _yz_config
 from . import core as _yz_core
@@ -33,8 +34,16 @@ def _failed_retryable(job):
                 and not job.get("needConfirm") and job.get("params") is not None)
 
 
+_SWEEP_INTERVAL = 5.0
+_LAST_SWEEP = [0.0]
+
+
 def sweep_jobs():
     now = time.time()
+    if (now - _LAST_SWEEP[0] < _SWEEP_INTERVAL
+            and len(_yz_core.JOBS) <= _yz_core.JOB_MAX * 2):
+        return
+    _LAST_SWEEP[0] = now
     with _yz_core.JOBS_LOCK:
         users = collections.defaultdict(list)
         for jid, job in list(_yz_core.JOBS.items()):
@@ -253,7 +262,8 @@ def job_view(jid, uid=None, compact=False):
         if owner is not None and str(uid) != owner:
             return None
         wait = job.get("_pwd_wait")
-        return {
+        result_ref = job["result"]
+        view = {
             **_job_summary(job),
             "done": job["done"], "ok": job["ok"], "progress": job["progress"],
             "speedMBps": (0.0 if job["done"] or not job.get("_speed_bps")
@@ -263,8 +273,6 @@ def job_view(jid, uid=None, compact=False):
             "runSeconds": job.get("runSeconds"),
             "timings": None if compact else dict(job.get("_timings", {})),
             "log": [] if compact else list(job["log"])[-60:], "error": job["error"],
-            "result": (_summary_result(job["result"]) if compact
-                       else copy.deepcopy(job["result"])),
             "cancelled": job.get("cancelled", False),
             "queued": job.get("queued", False),
             "started": job.get("started", 0),
@@ -281,6 +289,9 @@ def job_view(jid, uid=None, compact=False):
             # 只回显提交时的路径，供前端重新输入密码时判断会话密码归属，不回显任何密码参数。
             "path": ((job.get("params") or {}).get("path") or ""),
         }
+    # 大 result 的深拷贝在锁外执行，避免阻塞进度写入和取消。
+    view["result"] = _summary_result(result_ref) if compact else copy.deepcopy(result_ref)
+    return view
 
 def _list_jobs(uid=None, compact=False, limit=None):
     with _yz_core.JOBS_LOCK:
@@ -372,7 +383,7 @@ def worker(jid, fn, params):
                 "io" if isinstance(exc, OSError) else
                 "input" if isinstance(exc, ValueError) else "processing")
         _yz_core._job_update(job, error=msg, errorType=type(exc).__name__, errorCode=code)
-        _yz_http_helpers.log("job %s failed: %s" % (jid, type(exc).__name__))
+        _yz_http_helpers.log("job %s failed: %s\n%s" % (jid, type(exc).__name__, traceback.format_exc()[-2000:]))
     finally:
         _yz_core._job_update(job, runSeconds=round(time.monotonic() - started, 3))
         _yz_acl._release_space(job)
@@ -425,6 +436,10 @@ def _schedule_spawn_retry_locked():
         if job is not None:
             _yz_core._job_update(job, error="系统资源不足，任务启动失败", errorCode="resource",
                                  queued=False, done=True, ok=False, finished=time.time())
+            # 批次结算可能重新调度作业，须在释放 PARALLEL_LOCK 后执行。
+            t = threading.Timer(0, _yz_batch._finish_batch_job, args=(job,))
+            t.daemon = True
+            t.start()
         _spawn_fail_count = 0
         _activity.set()
     if _spawn_retry_timer is None and _yz_core._JOB_QUEUE:

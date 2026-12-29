@@ -346,6 +346,12 @@ $('browse-ok').onclick = async () => {
     }
     const picked = [...browseSelection];
     if (picked.length) {
+      // 内置浏览器写回路径不走原生选择器，须在此补齐授权，避免后续流程才发现无权访问。
+      if (cfg?.canRequestAccess && !await ensureAccess(
+          browseTarget === $('src-path') ? {sources: picked} : {files: picked})) {
+        closeBrowseModal();
+        return;
+      }
       if (browseTarget === $('src-path')) {
 
         sources = mergePaths(sources, picked);

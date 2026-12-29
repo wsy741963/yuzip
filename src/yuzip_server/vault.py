@@ -286,6 +286,19 @@ def _temp_journal_add(path):
                 st = os.lstat(TEMP_JOURNAL)
                 if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid():
                     return
+                if st.st_size > 1024 * 1024:
+                    # 崩溃残留的日志可能无限增长，超出上限时按仍存在的路径压缩一次。
+                    with open(TEMP_JOURNAL, "r", encoding="utf-8") as fh:
+                        lines = fh.readlines()
+                    keep = [ln for ln in lines if ln.strip() and os.path.lexists(ln.rstrip("\n"))]
+                    if len(keep) < len(lines) // 2:
+                        fd, tmp = tempfile.mkstemp(prefix=".YuZip-journal-", dir=directory)
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.writelines(keep)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.chmod(tmp, 0o600)
+                        os.replace(tmp, TEMP_JOURNAL)
             fd = os.open(TEMP_JOURNAL, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
                 st = os.fstat(fd)
@@ -444,6 +457,8 @@ def _vault_save(data):
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(stored, fh, ensure_ascii=False, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, VAULT_FILE)
     _pending_hits.clear()
     _VAULT_CACHE["sig"] = _vault_file_sig()

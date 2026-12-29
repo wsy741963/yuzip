@@ -150,6 +150,13 @@ def _list_cache_key(path, password="", forced_type=""):
     return (os.path.realpath(path), st.st_size, st.st_mtime_ns, pwd, forced_type or "",
             st.st_dev, st.st_ino, st.st_ctime_ns, parts)
 
+_LIST_CACHE_TOTAL = [0, 0]
+_LIST_VIEW_TOTAL = [0, 0]
+
+def _cache_sub(total, item, bytes_idx):
+    total[0] -= len(item[1])
+    total[1] -= item[bytes_idx]
+
 def _list_cache_get(key):
     if not key:
         return None
@@ -160,6 +167,7 @@ def _list_cache_get(key):
             return None
         if now - item[0] > _LIST_CACHE_TTL:
             _LIST_CACHE.pop(key, None)
+            _cache_sub(_LIST_CACHE_TOTAL, item, 2)
             return None
         _LIST_CACHE.move_to_end(key)
         # 条目是扁平 dict，顶层浅拷贝即与缓存隔离；
@@ -178,14 +186,19 @@ def _list_cache_put(key, entries):
     if estimate > _LIST_CACHE_MAX_BYTES:
         return
     with _LIST_CACHE_LOCK:
+        old = _LIST_CACHE.pop(key, None)
+        if old is not None:
+            _cache_sub(_LIST_CACHE_TOTAL, old, 2)
         _LIST_CACHE[key] = (now, [dict(e) for e in entries], estimate)
-        _LIST_CACHE.move_to_end(key)
+        _LIST_CACHE_TOTAL[0] += len(entries)
+        _LIST_CACHE_TOTAL[1] += estimate
         while len(_LIST_CACHE) > _LIST_CACHE_MAX_KEYS:
-            _LIST_CACHE.popitem(last=False)
-        total = sum(len(v[1]) for v in _LIST_CACHE.values())
-        while _LIST_CACHE and (total > _LIST_CACHE_MAX_ENTRIES or sum(v[2] for v in _LIST_CACHE.values()) > _LIST_CACHE_MAX_BYTES):
             _, evicted = _LIST_CACHE.popitem(last=False)
-            total -= len(evicted[1])
+            _cache_sub(_LIST_CACHE_TOTAL, evicted, 2)
+        while _LIST_CACHE and (_LIST_CACHE_TOTAL[0] > _LIST_CACHE_MAX_ENTRIES
+                               or _LIST_CACHE_TOTAL[1] > _LIST_CACHE_MAX_BYTES):
+            _, evicted = _LIST_CACHE.popitem(last=False)
+            _cache_sub(_LIST_CACHE_TOTAL, evicted, 2)
 
 # 已处理列表（含乱码判定与 FixedPath）短缓存：命中后无需逐条重复检测，条目视为只读。
 _LIST_VIEW_CACHE = collections.OrderedDict()
@@ -204,6 +217,7 @@ def _view_cache_get(key, codec):
             return None
         if now - item[0] > _LIST_CACHE_TTL:
             _LIST_VIEW_CACHE.pop(token, None)
+            _cache_sub(_LIST_VIEW_TOTAL, item, 4)
             return None
         _LIST_VIEW_CACHE.move_to_end(token)
         return item[1], item[2], item[3]
@@ -216,41 +230,68 @@ def _view_cache_put(key, codec, entries, effective, guessed):
         return
     token = (key, codec or "")
     with _LIST_CACHE_LOCK:
+        old = _LIST_VIEW_CACHE.pop(token, None)
+        if old is not None:
+            _cache_sub(_LIST_VIEW_TOTAL, old, 4)
         _LIST_VIEW_CACHE[token] = (time.monotonic(), entries, effective, guessed, estimate)
-        _LIST_VIEW_CACHE.move_to_end(token)
+        _LIST_VIEW_TOTAL[0] += len(entries)
+        _LIST_VIEW_TOTAL[1] += estimate
         while len(_LIST_VIEW_CACHE) > _LIST_VIEW_MAX_KEYS:
-            _LIST_VIEW_CACHE.popitem(last=False)
-        total = sum(len(v[1]) for v in _LIST_VIEW_CACHE.values())
-        while _LIST_VIEW_CACHE and (total > _LIST_VIEW_MAX_ENTRIES or
-                sum(v[4] for v in _LIST_VIEW_CACHE.values()) > _LIST_VIEW_MAX_BYTES):
             _, evicted = _LIST_VIEW_CACHE.popitem(last=False)
-            total -= len(evicted[1])
+            _cache_sub(_LIST_VIEW_TOTAL, evicted, 4)
+        while _LIST_VIEW_CACHE and (_LIST_VIEW_TOTAL[0] > _LIST_VIEW_MAX_ENTRIES
+                                    or _LIST_VIEW_TOTAL[1] > _LIST_VIEW_MAX_BYTES):
+            _, evicted = _LIST_VIEW_CACHE.popitem(last=False)
+            _cache_sub(_LIST_VIEW_TOTAL, evicted, 4)
 
-# 同一归档的并发首次列目录只允许一个请求真正启动 7z，其余等待后复用缓存。
+# 同一归档的并发首次列目录只允许一个请求真正启动 7z，其余等待后复用领队结果。
+class _ListFlight:
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.result = None
+        self.error = None
+
 _LIST_FLIGHTS = {}
 _LIST_FLIGHTS_LOCK = threading.Lock()
+
+def _flight_copy(result):
+    copied = dict(result)
+    if isinstance(result.get("entries"), list):
+        copied["entries"] = list(result["entries"])
+    return copied
 
 def list_flight(key, work):
     if not key:
         return work()
     with _LIST_FLIGHTS_LOCK:
-        event = _LIST_FLIGHTS.get(key)
-        if event is None:
-            event = threading.Event()
-            _LIST_FLIGHTS[key] = event
+        flight = _LIST_FLIGHTS.get(key)
+        if flight is None:
+            flight = _ListFlight()
+            _LIST_FLIGHTS[key] = flight
             leader = True
         else:
             leader = False
     if not leader:
-        # 跟随者限时等待领队完成；超时后自行执行，避免领队异常时线程永久挂住。
-        event.wait(timeout=20)
+        # 跟随者限时等待领队完成；领队成功后复用结果，超时或失败才自行执行。
+        flight.event.wait(timeout=20)
+        if flight.event.is_set():
+            if flight.error is not None:
+                raise type(flight.error)(*flight.error.args)
+            return _flight_copy(flight.result)
         return work()
     try:
-        return work()
+        result = work()
+        flight.result = result
+        return _flight_copy(result)
+    except BaseException as exc:
+        flight.error = exc
+        raise
     finally:
-        event.set()
+        flight.event.set()
         with _LIST_FLIGHTS_LOCK:
-            if _LIST_FLIGHTS.get(key) is event:
+            if _LIST_FLIGHTS.get(key) is flight:
                 _LIST_FLIGHTS.pop(key, None)
 
 # 解压前安全/体积判定缓存，超大归档免再整包解一遍。
@@ -293,8 +334,8 @@ def _verdict_put(key, total, entries=None):
             _LIST_VERDICTS.popitem(last=False)
 
 
-def _tar_list_pipeline(job, path):
-    """把外层流展开成 tar 后交给 7z 列目录；返回 -slt 原始输出。"""
+def _tar_list_pipeline(job, path, parser=None):
+    """把外层流展开成 tar 后交给 7z 列目录；逐行流式解析，仅保留末尾诊断输出。"""
     p1 = subprocess.Popen([_yz_config.SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     p2 = subprocess.Popen([_yz_config.SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
@@ -302,13 +343,25 @@ def _tar_list_pipeline(job, path):
                           text=True, errors="surrogateescape")
     p1.stdout.close()
     _yz_core._job_update(job, procs=[p1, p2], proc=p2)
-    out = _yz_runner._pump_pipeline(job, [p1, p2], stream=p2.stdout, collect=True)
+    tail = []
+    tail_chars = 0
+
+    def _on_line(line):
+        nonlocal tail_chars
+        if parser is not None:
+            parser.line(line)
+        tail.append(line)
+        tail_chars += len(line) + 1
+        while tail_chars > 4000 and tail:
+            tail_chars -= len(tail.pop(0)) + 1
+
+    _yz_runner._pump_pipeline(job, [p1, p2], stream=p2.stdout, on_line=_on_line)
     if job.get("cancelled"):
         raise RuntimeError("任务已取消")
     if p1.returncode not in (0, 1, None):
         raise RuntimeError("无法读取压缩包：数据流校验未通过（退出码 %d），文件可能已损坏或被截断"
                            % p1.returncode)
-    return out
+    return "\n".join(tail)
 
 def _normalize_member_path(name):
     """统一成员路径口径：/ 分隔、去空段与首尾斜杠，与前端 selected 一致。"""
@@ -531,8 +584,10 @@ def _tar_stream_size_guard(path, job=None, size_confirmed=False, members=None, s
                     raise _yz_extract.SizeConfirmRequired(cached_total)
                 return cached_total, [dict(e) for e in cached_entries]
     if entries is None:
-        out = _tar_list_pipeline(job, path)
-        entries = parse_7z_listing(out)
+        parser = _ListingParser()
+        _tar_list_pipeline(job, path, parser)
+        parser.line("")
+        entries = _finish_listing(parser.entries)
         if entries:
             _list_cache_put(key, entries)
     # tar 链接按 Symbolic Link/Hard Link 字段判定；返回条目数供上层统计。

@@ -2130,7 +2130,7 @@ function makeTreeRow(node, depth, sel) {
 }
 
 let flatRows = [], filteredTree = false, firstRow = -1;
-const ROW_HEIGHT = 46;
+const ROW_HEIGHT = 44;
 function sortKids(node) {
   const order = $('tree-sort').value;
   // 子节点集合与 _size 在构建后不变：同一排序方式的子列表缓存复用，避免每次展开/勾选全量重排
@@ -2195,7 +2195,11 @@ function renderTree(reset = false) {
   paintTree();
   syncTreeHeader();
 }
-$('filelist').onscroll = () => { if (treeRoot) paintTree(); };
+let paintFrame = 0;
+$('filelist').onscroll = () => {
+  if (!treeRoot || paintFrame) return;
+  paintFrame = requestAnimationFrame(() => { paintFrame = 0; paintTree(); });
+};
 $('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => {
   clearTimeout(searchDelay);
   const current = listing;
@@ -3261,7 +3265,7 @@ let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 
 let monitorRunning = false;
 let monitorKick = false;
 
-const POLL_ACTIVE_MS = 600;
+const POLL_ACTIVE_MS = 1200;
 let monitorDelay = POLL_ACTIVE_MS;
 
 let firstTaskSync = true;
@@ -3625,14 +3629,22 @@ function updateTaskRow(row, j) {
   if (!j.done && row.classList.contains('expanded')) loadTaskLog(row, j.id);
 }
 
+const taskLogFetchAt = new WeakMap();
+const taskLogText = new WeakMap();
 async function loadTaskLog(row, id) {
   if (row.dataset.loading) return;
+  const now = Date.now();
+  if (now - (taskLogFetchAt.get(row) || 0) < 1500) return;
+  taskLogFetchAt.set(row, now);
   row.dataset.loading = '1';
   try {
     const r = await api('/api/job/log?id=' + encodeURIComponent(id));
     const pre = row.querySelector('.task-console');
+    const text = jobLogText(r);
+    if (taskLogText.get(row) === text) return;
+    taskLogText.set(row, text);
     const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
-    pre.textContent = jobLogText(r);
+    pre.textContent = text;
     if (follow) pre.scrollTop = pre.scrollHeight;
   } catch (e) { toast(e.message); }
   finally { delete row.dataset.loading; }
@@ -3733,7 +3745,7 @@ async function refreshTasks() {
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
-    const since = [...historyRows.keys()].join(',');
+    const since = [...historyRows.keys()].slice(0, 60).join(',');
     const revision = downloadRevision;
     const snapshot = activeTab === 'tasks' ? '&downloads=' + encodeURIComponent(revision) : '';
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
@@ -4225,12 +4237,23 @@ async function onBatchExtract() {
         api('/api/cancel-precheck','POST',{id}).catch(() => toast('当前预检结束后停止'));
       };
       try {
-        for (let i = 0; i < paths.length; i += 4) {
-          const part = paths.slice(i,i+4);
-          cancel.textContent = '取消预检 · ' + (i+1) + '–' + (i+part.length) + ' / ' + paths.length;
-          cancel.title = part.join('\n');
-          const r = await api('/api/batch-precheck','POST',{...prePayload,paths:part,id});
-          if (cancelled) { toast('已取消预检'); return; }
+        const parts = [];
+        for (let i = 0; i < paths.length; i += 4) parts.push(paths.slice(i, i + 4));
+        const results = new Array(parts.length);
+        let next = 0;
+        // 与服务端单账号同步请求上限 4 对齐，分批并发但合并结果时保持顺序。
+        const worker = async () => {
+          while (!cancelled && next < parts.length) {
+            const idx = next++;
+            const part = parts[idx];
+            cancel.textContent = '取消预检 · ' + (idx * 4 + 1) + '–' + (idx * 4 + part.length) + ' / ' + paths.length;
+            cancel.title = part.join('\n');
+            results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id});
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, parts.length) }, worker));
+        if (cancelled) { toast('已取消预检'); return; }
+        for (const r of results) {
           pre.needPassword ||= !!r.needPassword;
           pre.wrongPassword.push(...(r.wrongPassword || []));
           pre.splitVolumes.push(...(r.splitVolumes || []));
@@ -4948,6 +4971,12 @@ $('browse-ok').onclick = async () => {
     }
     const picked = [...browseSelection];
     if (picked.length) {
+      // 内置浏览器写回路径不走原生选择器，须在此补齐授权，避免后续流程才发现无权访问。
+      if (cfg?.canRequestAccess && !await ensureAccess(
+          browseTarget === $('src-path') ? {sources: picked} : {files: picked})) {
+        closeBrowseModal();
+        return;
+      }
       if (browseTarget === $('src-path')) {
 
         sources = mergePaths(sources, picked);

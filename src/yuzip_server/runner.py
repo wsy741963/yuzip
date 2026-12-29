@@ -148,7 +148,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     # 先登记句柄、启动读取，再异步写 stdin，防止子进程先写满 stdout 时写端死锁。
     _yz_core._job_update(job, proc=proc, procs=[proc])
-    queue = _queue.Queue()
+    queue = _queue.Queue(maxsize=64)
     writer_done = threading.Event()
     writer_done.set()
     lines = []
@@ -225,7 +225,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
 
 def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                    collect=False, deadline=None, parse_percent=False,
-                   progress_base=0, progress_span=100):
+                   progress_base=0, progress_span=100, on_line=None):
     """多进程管道的带 deadline 等待（连续无输出才判卡死）；超时 kill 全部并抛 RuntimeError。"""
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
     # deadline 显式传入时退化为绝对时限（保持原有调用方语义），不随输出续期。
@@ -240,6 +240,8 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     def _append_line(line):
         if collect:
             lines.append(line)
+        if on_line is not None:
+            on_line(line)
         if log is not None and line.strip():
             _yz_core._job_log(job, line)
 
@@ -256,7 +258,7 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
 
     try:
         if stream is not None:
-            q = _queue.Queue()
+            q = _queue.Queue(maxsize=64)
             # 二进制块读避免进度积压；text 管道逐行读，进度解析时 str 统一转 bytes。
             _spawn_reader(stream, q, binary=parse_percent)
             last = _watch_queue(job, q, timeout, _on_item, lambda: _kill_procs(procs), fixed_deadline)

@@ -36,6 +36,11 @@ verify_sha() {
   [ "$got" = "$want" ] || { rm -f "$file"; die "sha256 mismatch for $file: $got != $want"; }
 }
 
+cache_stamp_ok() {
+  local dir=$1 sha=$2 marker=$3
+  [ -s "$dir/$marker" ] && [ "$(cat "$dir/$marker" 2>/dev/null)" = "$sha" ]
+}
+
 PY=${YUZIP_PY:-$(command -v python3 || true)}
 FNPACK=${FNPACK:-$(command -v fnpack || echo "$ROOT/workdir/fnpack")}
 DEPS=$ROOT/workdir/deps
@@ -57,6 +62,7 @@ fi
 ARCHS="${YUZIP_ARCHS:-x86 arm}"
 [[ "$ARCHS" =~ ^[[:blank:]]*(x86|arm)([[:blank:]]+(x86|arm))*[[:blank:]]*$ ]] || die "YUZIP_ARCHS expects x86 or arm"
 ARCHS=${ARCHS//$'\t'/ }
+ARCHS=$(printf '%s\n' $ARCHS | awk '!seen[$0]++' | tr '\n' ' ')
 if [ "${1:-}" = "--clean" ]; then
   log "removing dist/ and stale root fpk of this package"
   rm -f dist/com.yu.yuzip-*.fpk
@@ -77,9 +83,9 @@ fetch_sevenz() {
   local arch=$1
   local out=$DEPS/7z-${SEVENZ_VER}-${arch}
   local tarball=$DEPS/7z-${SEVENZ_VER}-${arch}.tar.xz
-  # 覆盖 YUZIP_7Z_VER 时沿用 deps.lock.sh 对应平台的 SHA_7Z_* 做校验。
-  local sha=$SHA_7Z_X64
-  [ "$arch" = arm64 ] && sha=$SHA_7Z_ARM64
+  # 覆盖 YUZIP_7Z_VER 时可同时用 YUZIP_7Z_SHA 指定对应包 SHA256。
+  local sha=${YUZIP_7Z_SHA:-$SHA_7Z_X64}
+  [ "$arch" = arm64 ] && sha=${YUZIP_7Z_SHA:-$SHA_7Z_ARM64}
   if [ ! -s "$tarball" ]; then
     log "downloading 7-Zip ${SEVENZ_VER} (${arch})"
     curl -fsSL --retry 3 -o "$tarball.part" \
@@ -89,7 +95,11 @@ fetch_sevenz() {
     mv "$tarball.part" "$tarball"
   fi
   verify_sha "$tarball" "$sha"
-  [ -s "$out/7zzs" ] || { mkdir -p "$out"; tar -xJf "$tarball" -C "$out" 7zzs License.txt; }
+  if ! cache_stamp_ok "$out" "$sha" 7zzs.sha || [ ! -s "$out/7zzs" ]; then
+    mkdir -p "$out"
+    tar -xJf "$tarball" -C "$out" 7zzs License.txt
+    printf '%s\n' "$sha" > "$out/7zzs.sha"
+  fi
   [ -s "$out/7zzs" ] || die "7zzs missing in $tarball"
   echo "$out"
 }
@@ -127,7 +137,11 @@ fetch_sdk() {
     mv "$tgz.part" "$tgz"
   fi
   verify_sha "$tgz" "$SHA_TRIMJS"
-  [ -s "$out/package/dist/index.js" ] || { mkdir -p "$out"; tar -xzf "$tgz" -C "$out"; }
+  if ! cache_stamp_ok "$out" "$SHA_TRIMJS" index.js.sha || [ ! -s "$out/package/dist/index.js" ]; then
+    mkdir -p "$out"
+    tar -xzf "$tgz" -C "$out"
+    printf '%s\n' "$SHA_TRIMJS" > "$out/index.js.sha"
+  fi
   [ -s "$out/package/dist/index.js" ] || die "SDK bundle missing in $tgz"
   echo "$out/package/dist/index.js"
 }

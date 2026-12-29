@@ -313,19 +313,19 @@ def _cleanup_original_sources(sources, uid, job=None):
     if not items:
         return [], ""
     targets_map = {}
-    for jid, entry in items:
-        if isinstance(entry, dict):
-            identity, volumes = entry.get("identity"), entry.get("volumes")
-        else:
-            identity, volumes = entry, None
-        if volumes is None:
-            targets = [identity]
-        elif isinstance(volumes, (list, tuple)) and len(volumes) >= 2:
-            targets = list(volumes)
-        else:
-            return [], "原始压缩包已改变或没有删除权限，已保留"
-        targets_map[jid] = (identity, targets)
-        with _yz_acl.fresh_scope():
+    with _yz_acl.fresh_scope():
+        for jid, entry in items:
+            if isinstance(entry, dict):
+                identity, volumes = entry.get("identity"), entry.get("volumes")
+            else:
+                identity, volumes = entry, None
+            if volumes is None:
+                targets = [identity]
+            elif isinstance(volumes, (list, tuple)) and len(volumes) >= 2:
+                targets = list(volumes)
+            else:
+                return [], "原始压缩包已改变或没有删除权限，已保留"
+            targets_map[jid] = (identity, targets)
             for ident in targets:
                 path = ident[0] if isinstance(ident, tuple) and ident else ""
                 try:

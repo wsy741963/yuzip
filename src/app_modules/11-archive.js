@@ -242,12 +242,23 @@ async function onBatchExtract() {
         api('/api/cancel-precheck','POST',{id}).catch(() => toast('当前预检结束后停止'));
       };
       try {
-        for (let i = 0; i < paths.length; i += 4) {
-          const part = paths.slice(i,i+4);
-          cancel.textContent = '取消预检 · ' + (i+1) + '–' + (i+part.length) + ' / ' + paths.length;
-          cancel.title = part.join('\n');
-          const r = await api('/api/batch-precheck','POST',{...prePayload,paths:part,id});
-          if (cancelled) { toast('已取消预检'); return; }
+        const parts = [];
+        for (let i = 0; i < paths.length; i += 4) parts.push(paths.slice(i, i + 4));
+        const results = new Array(parts.length);
+        let next = 0;
+        // 与服务端单账号同步请求上限 4 对齐，分批并发但合并结果时保持顺序。
+        const worker = async () => {
+          while (!cancelled && next < parts.length) {
+            const idx = next++;
+            const part = parts[idx];
+            cancel.textContent = '取消预检 · ' + (idx * 4 + 1) + '–' + (idx * 4 + part.length) + ' / ' + paths.length;
+            cancel.title = part.join('\n');
+            results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id});
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, parts.length) }, worker));
+        if (cancelled) { toast('已取消预检'); return; }
+        for (const r of results) {
           pre.needPassword ||= !!r.needPassword;
           pre.wrongPassword.push(...(r.wrongPassword || []));
           pre.splitVolumes.push(...(r.splitVolumes || []));

@@ -859,7 +859,7 @@ def _post_job_delete(handler, data, uid):
                                                   "cancelling": True})
     return
 
-def _list_flight_key(data):
+def _list_flight_key(data, paged=False, preview=False):
     try:
         password = data.get("password") or ""
         encoding = (data.get("passwordEncoding") or "").strip()
@@ -867,7 +867,7 @@ def _list_flight_key(data):
         base = _yz_listing._list_cache_key(data.get("path"), pwd_arg)
         if base is None:
             return None
-        return (base, (data.get("codepage") or "").strip())
+        return (base, (data.get("codepage") or "").strip(), bool(paged), bool(preview))
     except Exception:
         return None
 
@@ -883,7 +883,9 @@ def _post_list(handler, data, uid):
                         return _yz_extract.preview_overwrite(data, result["entries"], uid)
                     _yz_listing._compact_listing(result, uid, data.get("paged"))
                     return result
-            result = _yz_listing.list_flight(_list_flight_key(data), _work)
+            preview = handler._path() == "/api/preview"
+            result = _yz_listing.list_flight(
+                _list_flight_key(data, data.get("paged"), preview), _work)
     except _SyncQuotaExceeded:
         _yz_http_helpers.error(handler, 429, "当前账号同步请求过多，请稍后重试")
         return
@@ -1264,9 +1266,10 @@ class Handler(BaseHTTPRequestHandler):
                 rows, more = _yz_jobs.list_jobs_page(uid, True, limit)
                 r = {"ok": True, "jobs": rows, "batches": _yz_jobs.job_batches(uid), "more": more}
                 if query.get("since"):
+                    since_ids = set(query["since"][0].split(","))
                     r["ids"] = [j["id"] for j in rows]
                     r["jobs"] = [j for j in rows if not j["clearable"]
-                                 or j["id"] not in query["since"][0].split(",")]
+                                 or j["id"] not in since_ids]
             else:
                 rows = _yz_jobs.list_jobs(uid, False)
                 r = {"ok": True, "jobs": rows, "batches": _yz_jobs.job_batches(uid)}
@@ -1386,7 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
             _yz_http_helpers.error(self, 403, "拒绝跨站请求")
             return
         origin = self.headers.get("Origin", "").strip()
-        if not sec_site and origin and not _origin_matches_host(origin, self.headers.get("Host", "")):
+        if origin and not _origin_matches_host(origin, self.headers.get("Host", "")):
             self._drain_body()
             _yz_http_helpers.error(self, 403, "请求来源不被允许")
             return

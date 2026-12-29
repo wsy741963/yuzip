@@ -111,3 +111,11 @@ test('折叠后回到普通渲染，展开后再进入虚拟列表', () => {
   assert.ok(filelist.children.some(c => c.classList.contains('tree-pad')));
   assert.ok(filelist.children.filter(c => c._classes().has('tree-row')).length < 80);
 });
+
+test('虚拟列表行高与 CSS 行高一致', () => {
+  const { ctx } = setup();
+  const css = fs.readFileSync(path.join(__dirname, '../src/style.css'), 'utf8');
+  const m = css.match(/\.filelist \.tree-row\{height:(\d+)px/);
+  assert(m, 'style.css 缺少 .filelist .tree-row 行高定义');
+  assert.equal(vm.runInContext('ROW_HEIGHT', ctx), Number(m[1]));
+});

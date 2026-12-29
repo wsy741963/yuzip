@@ -1,16 +1,64 @@
 # —— 职责：HTTP/JSON 辅助：日志、JSON 序列化与响应、错误响应、请求体读取 ——
 
 import json
+import os
+import sys
 import time
 
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
+_LOG_MAX_BYTES = 10 * 1024 * 1024
+_LOG_ROTATE_EVERY = 128
+_LOG_CALLS = 0
+
+
+def _maybe_rotate_log():
+    var = os.environ.get("TRIM_PKGVAR")
+    if not var:
+        return
+    path = os.path.join(var, "info.log")
+    try:
+        st = os.stat(path)
+        if st.st_size < _LOG_MAX_BYTES:
+            return
+        out = os.fstat(sys.stdout.fileno())
+        if (out.st_dev, out.st_ino) != (st.st_dev, st.st_ino):
+            return
+        sys.stdout.flush()
+        os.replace(path, path + ".1")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.dup2(fd, sys.stdout.fileno())
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def log(msg):
+    global _LOG_CALLS
     # 命令可能带原始字节，先转成可编码文本再记录。
     try:
         msg = "%s" % msg
     except Exception:
         pass
-    print("[YuZip] %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), json_safe(msg)), flush=True)
+    line = "[YuZip] %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), json_safe(msg))
+    if len(line) > 8192:
+        line = line[:8192] + "...(truncated)"
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        print(line.encode("ascii", "replace").decode("ascii"), flush=True)
+    _LOG_CALLS += 1
+    if _LOG_CALLS % _LOG_ROTATE_EVERY == 0:
+        _maybe_rotate_log()
 
 def json_safe(obj):
     """递归把字符串中的原始字节转成专用区文本，保证响应能编码成 JSON。"""
@@ -26,7 +74,11 @@ def json_safe(obj):
     return obj
 
 def json_response(handler, code, obj):
-    body = json.dumps(json_safe(obj), ensure_ascii=False).encode("utf-8")
+    # 绝大多数响应不含原始字节代理字符，直接序列化并在编码失败时才递归转义。
+    try:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        body = json.dumps(json_safe(obj), ensure_ascii=False).encode("utf-8")
     # 标记响应已开始写，装饰器据此避免重复写 400。
     handler._yz_responded = True
     handler.send_response(code)

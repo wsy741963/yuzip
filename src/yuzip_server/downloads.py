@@ -353,6 +353,8 @@ def _cleanup_dedup_paths(uid, state, *, full=False):
     if not isinstance(delivered, list):
         delivered = state["delivered"] = []
     changed = False
+    submitted_set = set(submitted)
+    delivered_set = set(delivered)
     limit = len(paths) if full else min(_DEDUP_CHECK_PER_ROUND, len(paths))
     for _ in range(limit):
         if not paths:
@@ -364,17 +366,19 @@ def _cleanup_dedup_paths(uid, state, *, full=False):
             changed = True
             key_missing = True
         elif kind == "f":
-            key_missing = value not in submitted or _dedup_fingerprint(path) != value
+            key_missing = value not in submitted_set or _dedup_fingerprint(path) != value
         elif kind == "m":
-            key_missing = value not in delivered or not os.path.lexists(path)
+            key_missing = value not in delivered_set or not os.path.lexists(path)
         else:
             key_missing = True
         if key_missing:
             changed = True
-            if kind == "f" and value in submitted:
+            if kind == "f" and value in submitted_set:
                 submitted.remove(value)
-            elif kind == "m" and value in delivered:
+                submitted_set.discard(value)
+            elif kind == "m" and value in delivered_set:
                 delivered.remove(value)
+                delivered_set.discard(value)
         else:
             # 仍有效的条目移到末尾，下一轮继续检查其余记录。
             paths[key] = path
@@ -387,12 +391,14 @@ def _record_dedup(state, fingerprint, marker, path):
     state["submitted"] = submitted
     state["delivered"] = delivered
     paths = state.setdefault("dedupPaths", {})
-    paths["f:" + fingerprint] = path
-    paths["m:" + marker] = path
-    keep = {"f:" + value for value in submitted} | {"m:" + value for value in delivered}
-    for key in list(paths):
-        if key not in keep:
-            paths.pop(key, None)
+    fkey, mkey = "f:" + fingerprint, "m:" + marker
+    paths.pop(fkey, None)
+    paths.pop(mkey, None)
+    paths[fkey] = path
+    paths[mkey] = path
+    # 仅按插入顺序淘汰最旧记录，避免每次入队全量重建 keep 集合。
+    while len(paths) > _DEDUP_LIMIT * 2:
+        paths.popitem(last=False)
 
 
 def verify_download(path, dest, uid, expected=None, remove=False):
@@ -895,7 +901,6 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
         _DOWNLOAD_STATUS[(uid, rule["id"])] = (now, error_text, summary)
     if dirty:
         _save_downloads(uid, state)
-    _download_view(uid, state)
 
 
 _HISTORY_POLICY_LABELS = {"rename": "同名文件自动重命名", "skip": "同名文件跳过", "overwrite": "同名文件覆盖"}
@@ -1301,11 +1306,13 @@ def _download_check_uid(uid):
                     and any(r.get("enabled") for r in state.get("rules", []))):
                 _DOWNLOAD_NEXT.pop(uid, None)
                 return
-            _download_check(uid, state, state["rules"])
-            interval = _download_interval(state)
-            _DOWNLOAD_NEXT[uid] = time.time() + interval
-            # 让界面按下一轮检查时间精确刷新，而不是跟随任务轮询的退避间隔。
-            _download_view(uid, state)
+            # 一轮监控内复用 fresh ACL 查询，避免逐候选文件重复请求网关。
+            with acl.fresh_scope():
+                _download_check(uid, state, state["rules"])
+                interval = _download_interval(state)
+                _DOWNLOAD_NEXT[uid] = time.time() + interval
+                # 让界面按下一轮检查时间精确刷新，而不是跟随任务轮询的退避间隔。
+                _download_view(uid, state)
     except Exception as exc:
         interval = _download_interval({})
         _DOWNLOAD_NEXT[uid] = time.time() + interval
@@ -1335,7 +1342,11 @@ def _download_loop():
                         continue
                     _DOWNLOAD_ACTIVE.add(uid)
                 # 各账号的下载检查互相独立，放入线程池并发执行；同一账号仍由分片锁串行。
-                pool.submit(_download_check_uid, uid)
+                try:
+                    pool.submit(_download_check_uid, uid)
+                except RuntimeError:
+                    with _DOWNLOAD_ACTIVE_LOCK:
+                        _DOWNLOAD_ACTIVE.discard(uid)
             if _DOWNLOAD_STOP.wait(max(0.02, min(wake, 1.0))):
                 return
     finally:
@@ -1364,6 +1375,7 @@ def start_downloads():
                     _DOWNLOAD_NEXT.pop(uid, None)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
+    _DOWNLOAD_STOP.clear()
     threading.Thread(target=_download_loop, name="download-monitor", daemon=True).start()
 
 

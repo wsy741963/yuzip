@@ -91,7 +91,10 @@ def do_list(job, params):
                 out, rc = "", 0
                 aes_entries = _cached
             else:
-                out = _yz_listing._tar_list_pipeline(job, path)
+                parser = _yz_listing._ListingParser()
+                out = _yz_listing._tar_list_pipeline(job, path, parser)
+                parser.line("")
+                streamed = _yz_listing._finish_listing(parser.entries)
                 rc = 0
         _mark("run7z")
     else:
@@ -236,7 +239,7 @@ def precheck_batch(paths, password="", password_encoding="", uid=None, codepage=
             params = {"path": path, "password": password, "uid": uid,
                       "codepage": codepage, "passwordEncoding": password_encoding}
             job["_cancel_event"] = cancel
-            with _yz_jobs.sync_slot(cancel):
+            with _yz_jobs.sync_slot(cancel, timeout=30):
                 if cancel and cancel.is_set():
                     raise RuntimeError("预检已取消")
                 _yz_settings.auto_list_with_password(job, params)
@@ -944,12 +947,29 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                 "<4s5H3L2H", hdr)
             nb = f.read(nl)
             # 中央目录按 flag 反推原始字节，与局部头用同一规则解码，避免旧工具未置 UTF-8 标志时误判不一致。
-            central_nb = zi.filename.encode("utf-8" if zi.flag_bits & 0x800 else "cp437", "surrogateescape")
+            try:
+                central_nb = zi.filename.encode("utf-8" if zi.flag_bits & 0x800 else "cp437", "surrogateescape")
+            except UnicodeEncodeError:
+                # Unicode Path 扩展字段（0x7075）替换了 zi.filename，但不会置中央目录 UTF-8 标志
+                central_nb = zi.filename.encode("utf-8", "surrogateescape")
             name = _zip_name_bytes(nb, name_codec)
             central_name = _zip_name_bytes(central_nb, name_codec)
             if (os.path.normpath(name.replace("\\", "/")).rstrip("/")
                     != os.path.normpath(central_name.replace("\\", "/")).rstrip("/")):
-                raise RuntimeError("成员 %s 的局部头文件名与中央目录不一致，已拒绝解压" % zi.filename)
+                # 带 Unicode Path 扩展字段的旧式包：局部头名按旧代码页存储，逐个常见编码
+                # 严格解码，只有能精确还原中央目录名才放行，伪造局部头仍会被拒绝。
+                aligned = False
+                for cp in ("utf-8", "gbk", "gb18030", "big5", "cp932", "cp949", "cp850", "cp437"):
+                    try:
+                        cand = nb.decode(cp)
+                    except (UnicodeDecodeError, LookupError):
+                        continue
+                    if cand == central_name:
+                        name = central_name
+                        aligned = True
+                        break
+                if not aligned:
+                    raise RuntimeError("成员 %s 的局部头文件名与中央目录不一致，已拒绝解压" % zi.filename)
             if wanted and not (zi.filename in wanted
                                or zi.filename.replace("\\", "/") in wanted
                                or name in wanted
@@ -2048,13 +2068,30 @@ def do_extract(job, params):
             job.pop(_key, None)
 
 
+_ZIP_AES_CACHE = collections.OrderedDict()
+_ZIP_AES_CACHE_MAX = 64
+
+
 def _zip_has_aes_entries(path):
     """ZIP 是否含 WinZip AES 加密成员（compress_type=99 且加密标志置位）。"""
     try:
-        with _yz_splitstream.zip_open(path) as zf:
-            return any(zi.compress_type == 99 and (zi.flag_bits & 1) for zi in zf.infolist())
-    except Exception:
+        st = os.stat(path)
+    except OSError:
         return False
+    key = (os.path.realpath(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    cached = _ZIP_AES_CACHE.get(key)
+    if cached is not None:
+        _ZIP_AES_CACHE.move_to_end(key)
+        return cached
+    try:
+        with _yz_splitstream.zip_open(path) as zf:
+            result = any(zi.compress_type == 99 and (zi.flag_bits & 1) for zi in zf.infolist())
+    except Exception:
+        result = False
+    _ZIP_AES_CACHE[key] = result
+    while len(_ZIP_AES_CACHE) > _ZIP_AES_CACHE_MAX:
+        _ZIP_AES_CACHE.popitem(last=False)
+    return result
 
 
 def _source_file_identity(st):

@@ -229,7 +229,7 @@ function makeTreeRow(node, depth, sel) {
 }
 
 let flatRows = [], filteredTree = false, firstRow = -1;
-const ROW_HEIGHT = 46;
+const ROW_HEIGHT = 44;
 function sortKids(node) {
   const order = $('tree-sort').value;
   // 子节点集合与 _size 在构建后不变：同一排序方式的子列表缓存复用，避免每次展开/勾选全量重排
@@ -294,7 +294,11 @@ function renderTree(reset = false) {
   paintTree();
   syncTreeHeader();
 }
-$('filelist').onscroll = () => { if (treeRoot) paintTree(); };
+let paintFrame = 0;
+$('filelist').onscroll = () => {
+  if (!treeRoot || paintFrame) return;
+  paintFrame = requestAnimationFrame(() => { paintFrame = 0; paintTree(); });
+};
 $('tree-search').oninput = $('tree-sort').onchange = $('tree-only').onchange = () => {
   clearTimeout(searchDelay);
   const current = listing;

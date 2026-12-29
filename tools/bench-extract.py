@@ -104,8 +104,8 @@ def _baseline_payload(results, size_mb):
             "samples": {k: {m: v[m] for m in _METRICS} for k, v in results.items()}}
 
 
-def evaluate_baseline(doc, results, size_mb, max_regress, max_cpu_regress):
-    """返回 (回归消息列表, 需重建写回的基线文档或 None, 提示列表)。环境/元数据不符或缺样本时重建。"""
+def evaluate_baseline(doc, results, size_mb, max_regress, max_cpu_regress, allow_rebuild=False):
+    """返回 (回归消息列表, 需重建写回的基线文档或 None, 提示列表)。默认不匹配即失败，避免门禁被静默跳过。"""
     meta, base_samples, is_new = _split_baseline(doc)
     cur_meta = _bench_meta(size_mb)
     meta_match = (is_new and meta.get("size_mb") == size_mb
@@ -118,9 +118,9 @@ def evaluate_baseline(doc, results, size_mb, max_regress, max_cpu_regress):
             reason.append("基线缺平台/size_mb 元数据或与当前环境/尺寸不匹配")
         if missing:
             reason.append("基线缺样本: %s" % ", ".join(missing))
-        if results:
+        if allow_rebuild and results:
             return [], _baseline_payload(results, size_mb), reason + ["已按本次结果重建基线"]
-        return [], None, reason + ["本次结果为空，未重建基线"]
+        return reason + ["基线不匹配，性能回归门禁未执行；请在目标环境用 --save-baseline 重新采集"], None, reason
 
     regressions = []
     for name, cur in results.items():
@@ -147,6 +147,8 @@ def main():
     ap.add_argument("--size-mb", type=int, default=64, help="大文件样本大小（MiB）")
     ap.add_argument("--baseline", help="与基线 JSON 比较，任一用例耗时超过基线×(1+阈值) 则非零退出")
     ap.add_argument("--save-baseline", help="把本次耗时写入基线 JSON（如 baseline.json）")
+    ap.add_argument("--rebuild-on-mismatch", action="store_true",
+                    help="基线元数据不匹配时按本次结果重建并跳过比较（默认报错退出）")
     ap.add_argument("--max-regress", type=float, default=0.5,
                     help="允许的耗时回退比例（默认 0.5 即 1.5 倍）")
     ap.add_argument("--max-cpu-regress", type=float, default=5.0,
@@ -217,10 +219,11 @@ def main():
         with open(args.baseline, encoding="utf-8") as fh:
             base = json.load(fh)
         regressions, rebuild, notes = evaluate_baseline(
-            base, results, args.size_mb, args.max_regress, args.max_cpu_regress)
+            base, results, args.size_mb, args.max_regress, args.max_cpu_regress,
+            allow_rebuild=args.rebuild_on_mismatch)
         for note in notes:
             print("BASELINE NOTE: " + note, file=sys.stderr)
-        if rebuild is not None:
+        if rebuild is not None and args.rebuild_on_mismatch:
             with open(args.baseline, "w", encoding="utf-8") as fh:
                 json.dump(rebuild, fh, indent=2, sort_keys=True)
         for msg in regressions:

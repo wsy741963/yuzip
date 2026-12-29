@@ -720,6 +720,12 @@
     retry.onclick = () => location.reload();
     delete document.documentElement.dataset.starting;
   }
+  // 模块执行期异常不会触发 script onerror，启动未完成时需兜底消除白屏并给出重试入口。
+  const startupFailed = () => {
+    if (document.documentElement.hasAttribute('data-starting')) showStartupError();
+  };
+  window.addEventListener('error', startupFailed);
+  window.addEventListener('unhandledrejection', startupFailed);
 </script>
 <script type="module" src="app.js" onerror="showStartupError()"></script>
 </body>

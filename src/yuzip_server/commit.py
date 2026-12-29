@@ -112,7 +112,7 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
         pending = list(files.items())
         pos = 0
         while pos < len(pending):
-            chunk = pending[pos:pos + 32]
+            chunk = pending[pos:pos + 128]
             pos += len(chunk)
             records = []
             for dest, stamp in chunk:

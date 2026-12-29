@@ -531,6 +531,7 @@ for _name, _names in {
         '_still_owned',
     ),
     "config": (
+        'AES_LIB',
         'API_SOCKET',
         'APPDEST',
         'APP_NAME',

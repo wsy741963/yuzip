@@ -31,7 +31,7 @@ let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 
 let monitorRunning = false;
 let monitorKick = false;
 
-const POLL_ACTIVE_MS = 600;
+const POLL_ACTIVE_MS = 1200;
 let monitorDelay = POLL_ACTIVE_MS;
 
 let firstTaskSync = true;
@@ -395,14 +395,22 @@ function updateTaskRow(row, j) {
   if (!j.done && row.classList.contains('expanded')) loadTaskLog(row, j.id);
 }
 
+const taskLogFetchAt = new WeakMap();
+const taskLogText = new WeakMap();
 async function loadTaskLog(row, id) {
   if (row.dataset.loading) return;
+  const now = Date.now();
+  if (now - (taskLogFetchAt.get(row) || 0) < 1500) return;
+  taskLogFetchAt.set(row, now);
   row.dataset.loading = '1';
   try {
     const r = await api('/api/job/log?id=' + encodeURIComponent(id));
     const pre = row.querySelector('.task-console');
+    const text = jobLogText(r);
+    if (taskLogText.get(row) === text) return;
+    taskLogText.set(row, text);
     const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
-    pre.textContent = jobLogText(r);
+    pre.textContent = text;
     if (follow) pre.scrollTop = pre.scrollHeight;
   } catch (e) { toast(e.message); }
   finally { delete row.dataset.loading; }
@@ -503,7 +511,7 @@ async function refreshTasks() {
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
-    const since = [...historyRows.keys()].join(',');
+    const since = [...historyRows.keys()].slice(0, 60).join(',');
     const revision = downloadRevision;
     const snapshot = activeTab === 'tasks' ? '&downloads=' + encodeURIComponent(revision) : '';
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
