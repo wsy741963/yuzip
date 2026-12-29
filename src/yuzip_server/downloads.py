@@ -901,6 +901,7 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
         _DOWNLOAD_STATUS[(uid, rule["id"])] = (now, error_text, summary)
     if dirty:
         _save_downloads(uid, state)
+    _download_view(uid, state)
 
 
 _HISTORY_POLICY_LABELS = {"rename": "同名文件自动重命名", "skip": "同名文件跳过", "overwrite": "同名文件覆盖"}
@@ -1311,8 +1312,6 @@ def _download_check_uid(uid):
                 _download_check(uid, state, state["rules"])
                 interval = _download_interval(state)
                 _DOWNLOAD_NEXT[uid] = time.time() + interval
-                # 让界面按下一轮检查时间精确刷新，而不是跟随任务轮询的退避间隔。
-                _download_view(uid, state)
     except Exception as exc:
         interval = _download_interval({})
         _DOWNLOAD_NEXT[uid] = time.time() + interval
