@@ -655,11 +655,11 @@ def _baidu_file(row):
 
 
 def _baidu_detail_rows(uid, row):
-    """读取百度文件夹任务 completed 组的逐文件结果（分页）。"""
+    """逐页产出百度文件夹任务 completed 组的逐文件结果（分页）。"""
     tid = row.get("id")
     if not _valid_id(tid):
         raise ValueError("百度网盘任务缺少有效任务 ID")
-    collected = []
+    collected = 0
     total = -1
     previous = None
     max_pages = _DETAIL_LIMIT // _DETAIL_PAGE_SIZE + 2
@@ -676,19 +676,19 @@ def _baidu_detail_rows(uid, row):
         if previous == rows:
             raise ValueError("百度网盘重复返回同一页任务明细，未更新监控记录")
         previous = rows
-        collected.extend(rows)
-        if len(collected) > _DETAIL_LIMIT:
+        collected += len(rows)
+        if collected > _DETAIL_LIMIT:
             raise ValueError("百度网盘任务文件过多，请缩小监控范围或手动处理")
         page_total = _download_number(data.get("total")) if isinstance(data, dict) else -1
         if page_total > 0:
             total = max(total, page_total)
-        if total > 0 and len(collected) >= total:
+        yield from rows
+        if total > 0 and collected >= total:
             break
         if total < 0 and len(rows) < _DETAIL_PAGE_SIZE:
             break
-    if total > 0 and len(collected) < total:
+    if total > 0 and collected < total:
         raise ValueError("百度网盘任务明细不完整，未更新监控记录")
-    return collected
 
 
 def _baidu_folder_files(uid, row):
@@ -698,19 +698,17 @@ def _baidu_folder_files(uid, row):
         return
     folder, _name, _formal = target
     prefix = folder.rstrip("/") + "/"
-    rows = _baidu_detail_rows(uid, row)
-    pending = False
     out = []
     volume_entries = []
-    for detail in rows:
+    for detail in _baidu_detail_rows(uid, row):
         if not isinstance(detail, dict):
             raise ValueError("百度网盘任务明细格式无法识别")
         if detail.get("isDir") in (True, 1):
             continue
         fail = detail.get("failCode")
         if str(detail.get("status")) != "5" or (fail is not None and str(fail) != "0"):
-            pending = True
-            continue
+            # 文件夹任务只要还有未完成文件就整体不提交；无需继续翻后续页。
+            raise ValueError("百度网盘文件夹任务仍有文件未完成，稍后重试")
         name = detail.get("name")
         if not isinstance(name, str) or not name or "\0" in name or "\\" in name or "/" in name or name in (".", ".."):
             raise ValueError("百度网盘任务明细未提供有效的文件名")
@@ -740,8 +738,6 @@ def _baidu_folder_files(uid, row):
         if not formal and not _content_archive(path, name):
             continue
         out.append((path, size))
-    if pending:
-        raise ValueError("百度网盘文件夹任务仍有文件未完成，稍后重试")
     if volume_entries and not baidu_folder_active(uid, row):
         out.extend(_volume_candidates(volume_entries))
     yield from out

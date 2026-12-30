@@ -13,7 +13,18 @@ from concurrent.futures import ThreadPoolExecutor
 from . import acl, core, download_sources as sources, extract, format as formats, jobs, listing, pathutil, settings, splitstream
 
 _DOWNLOAD_STOP = threading.Event()
-_DOWNLOAD_LOCKS = [threading.Lock() for _ in range(64)]
+_DOWNLOAD_LOCKS = {}
+_DOWNLOAD_LOCKS_GUARD = threading.Lock()
+
+
+def _download_lock(uid):
+    key = str(int(uid))
+    with _DOWNLOAD_LOCKS_GUARD:
+        lock = _DOWNLOAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DOWNLOAD_LOCKS[key] = lock
+        return lock
 _DOWNLOAD_STATUS = {}
 _DOWNLOAD_VIEWS = {}
 _DOWNLOAD_VIEW_SIG = {}
@@ -1166,7 +1177,7 @@ def download_action(uid, data):
             cached_sig = _DOWNLOAD_VIEW_SIG.get(key)
         if view is not None and sig == cached_sig:
             return {**view, "nextCheck": _next_check_for(uid), "serverNow": time.time()}
-    lock = _DOWNLOAD_LOCKS[int(uid) % len(_DOWNLOAD_LOCKS)]
+    lock = _download_lock(uid)
     with lock:
         state = _load_downloads(uid)
         rules = state["rules"]
@@ -1335,7 +1346,7 @@ def download_action(uid, data):
 def _download_check_uid(uid):
     from . import http_helpers
     try:
-        with _DOWNLOAD_LOCKS[int(uid) % len(_DOWNLOAD_LOCKS)]:
+        with _download_lock(uid):
             state = _load_downloads(uid)
             if not (("providerErrors" in state or state.get("connected"))
                     and any(r.get("enabled") for r in state.get("rules", []))):

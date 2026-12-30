@@ -427,7 +427,7 @@ _admission_lock = threading.Lock()
 def _reserve(uid, count):
     with _admission_lock, _yz_core.JOBS_LOCK:
         busy = sum(j.get("uid") == str(uid) and not j.get("done") for j in _yz_core.JOBS.values())
-        if busy + count + _admissions.get(uid, 0) > 200:
+        if busy + count + _admissions.get(uid, 0) > _yz_core.JOB_MAX:
             return False
         _admissions[uid] = _admissions.get(uid, 0) + count
         return True

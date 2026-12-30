@@ -365,7 +365,11 @@ def _tar_list_pipeline(job, path, parser=None):
 
 def _normalize_member_path(name):
     """统一成员路径口径：/ 分隔、去空段与首尾斜杠，与前端 selected 一致。"""
-    return "/".join(p for p in str(name).replace("\\", "/").split("/")
+    text = str(name)
+    if ("\\" not in text and not text.startswith(("/", "./")) and not text.endswith(("/", "/."))
+            and "//" not in text and "/./" not in text and text != "."):
+        return text
+    return "/".join(p for p in text.replace("\\", "/").split("/")
                     if p and p != ".")
 
 def _selected_member_size(items, wanted):
@@ -722,8 +726,14 @@ def check_targets(entries, members=None, job=None):
         if not path:
             continue
         if wanted is not None and path not in wanted:
-            parts = path.split("/")
-            if not any("/".join(parts[:i]) in wanted for i in range(1, len(parts))):
+            hit = False
+            idx = path.rfind("/")
+            while idx > 0:
+                if path[:idx] in wanted:
+                    hit = True
+                    break
+                idx = path.rfind("/", 0, idx)
+            if not hit:
                 continue
         if path in seen:
             raise ValueError("包内路径重复（第 %d、%d 项）：%s。已停止并保留原包，请排除冲突项后再解压。" %
@@ -745,8 +755,22 @@ def selection_identity(path):
 def _selection_row(data, uid, key):
     with _SELECTION_LOCK:
         row = _SELECTIONS.get(str(key))
-    if (not row or row[0] != str(uid) or row[3] <= time.monotonic()
-            or row[1] is None or row[1] != selection_identity(data["path"])):
+    if not row or row[0] != str(uid) or row[3] <= time.monotonic() or row[1] is None:
+        raise ValueError("归档已变化或目录已过期，请重新打开")
+    path = data["path"]
+    identity = row[1]
+    # 普通单文件快速复核：路径未变且 lstat 仍是同一普通文件时，省去每页 realpath/分卷枚举。
+    if (isinstance(identity, tuple) and len(identity) == 6 and isinstance(identity[0], str)
+            and isinstance(path, str) and path == identity[0]
+            and not re.search(r"\.\d{3}$", path)):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            st = None
+        if (st is not None and stat.S_ISREG(st.st_mode)
+                and (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == identity[1:]):
+            return row
+    if identity != selection_identity(path):
         raise ValueError("归档已变化或目录已过期，请重新打开")
     return row
 

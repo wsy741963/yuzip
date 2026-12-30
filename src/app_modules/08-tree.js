@@ -427,18 +427,21 @@ let searchDelay;
 async function loadPage(offset) {
   const current = listing;
   const request = current.pageRequest = {};
+  if (current.pageAbort) current.pageAbort.abort();
+  const abort = current.pageAbort = new AbortController();
   const only = $('tree-only').checked;
   try {
     const page = await api('/api/list-page','POST',{
       path: current.path, listingId: current.listingId, offset,
       query: $('tree-search').value, sort: $('tree-sort').value, only,
       exclude: current.exclude, ids: only ? [...current.selected] : []
-    });
+    }, 30000, abort.signal);
     if (current !== listing || request !== current.pageRequest) return;
     Object.assign(current, {entries:page.entries, offset:page.offset, matched:page.matched});
     drawPage();
     $('filelist').scrollTop = 0;
   } catch (err) {
+    if (err.name === 'AbortError') return;
     if (listing === current && request === current.pageRequest) showAlert('分页加载失败',err.message);
   }
 }

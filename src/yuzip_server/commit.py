@@ -250,7 +250,7 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             _end_recovery(recovery, keep)
 
 
-def _commit_stage(layout, stage, job=None, overwrite=False):
+def _commit_stage(layout, stage, job=None, overwrite=False, scan=None):
     job = job if job is not None else {}
     if not stage or not os.path.isdir(stage):
         return 0, 0
@@ -266,7 +266,23 @@ def _commit_stage(layout, stage, job=None, overwrite=False):
             candidate = os.path.join(stage, layout["root"])
             if os.path.isdir(candidate) and not os.path.islink(candidate):
                 source = candidate
-        files, dirs, _size = _stage_inventory(source, final, job)
+        if scan is not None:
+            _raw_files, raw_dirs, _raws, stamps = scan
+            source_b = os.fsencode(source)
+            prefix_b = source_b if source_b.endswith(b"/") else source_b + b"/"
+            files, dirs, total = {}, [final], 0
+            for bpath, stamp in stamps.items():
+                if not bpath.startswith(prefix_b):
+                    continue
+                files[os.path.join(final, os.fsdecode(bpath[len(prefix_b):]))] = stamp
+                total += stamp[2]
+            for bpath in raw_dirs:
+                if bpath.startswith(prefix_b):
+                    dirs.append(os.path.join(final, os.fsdecode(bpath[len(prefix_b):])))
+            dirs.sort(key=lambda path: (path.count(os.sep), path))
+            _check_budget(job, total)
+        else:
+            files, dirs, _size = _stage_inventory(source, final, job)
         # 大小写不敏感卷、解码后同名等仍可能在暂存阶段合并，不可当作成功。
         expected = job.get("_expected_paths")
         if expected:

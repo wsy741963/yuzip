@@ -1256,6 +1256,48 @@ def _scan_entries(root, include_raw=False, exclude=None):
     _walk(rootb)
     return files, dirs, raws
 
+def _scan_stage(root, job=None):
+    """解压暂存目录一次遍历：同时产出快照、原始字节名与提交所需完整身份，避免提交阶段二次扫树。"""
+    files, dirs, raws, stamps = {}, set(), [], {}
+    if not os.path.isdir(root):
+        return files, dirs, raws, stamps
+    rootb = root if isinstance(root, bytes) else os.fsencode(root)
+
+    def _walk(dirpath):
+        if job is not None and job.get("cancelled"):
+            raise RuntimeError("任务已取消")
+        with os.scandir(dirpath) as it:
+            entries = list(it)
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                _walk(entry.path)
+        for entry in entries:
+            name, full = entry.name, entry.path
+            if entry.is_symlink():
+                try:
+                    isdir = entry.is_dir()
+                except OSError:
+                    isdir = False
+                raise ValueError("拒绝提交符号链接目录" if isdir else "拒绝提交特殊文件")
+            if entry.is_dir(follow_symlinks=False):
+                dirs.add(full)
+                raw = _raw_name_candidate(name)
+                if raw is not None:
+                    raws.append((dirpath, name, raw))
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                raise ValueError("拒绝提交特殊文件")
+            st = entry.stat(follow_symlinks=False)
+            files[full] = (st.st_size, st.st_mtime_ns)
+            stamps[full] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            raw = _raw_name_candidate(name)
+            if raw is not None:
+                raws.append((dirpath, name, raw))
+
+    _walk(rootb)
+    return files, dirs, raws, stamps
+
+
 def _snapshot_entries(root):
     """记录目录树条目状态：文件记 (大小, mtime)，目录单独成集；键为字节路径。"""
     files, dirs, _raws = _scan_entries(root)
@@ -2402,15 +2444,16 @@ def _extract_7z_branch(job, ctx):
                 "请先清理磁盘或更换输出目录后重试。")
         raise RuntimeError("解压失败（退出码 %d）。若因文件名乱码，请在列表中切换编码后重试；若因加密请填写密码。" % rc)
     # 带前缀的伪装 ZIP 在 -aos 下会被全判为已存在而零解出，改勾自动重命名(-aou) 则正常；归档列表有文件、磁盘零产出时自动用 -aou 重试一次。
-    raw_stage = _scan_entries(dest, include_raw=True)
+    raw_stage = _scan_stage(dest, job)
     out, auto_rename = _retry_aou_if_skipped(
         args, job, dest, archive_files, overwrite, auto_rename, members, out,
         stdin_data=pwd_stdin, stage=raw_stage)
     if auto_rename:
-        raw_stage = _scan_entries(dest, include_raw=True)
+        raw_stage = _scan_stage(dest, job)
     stage_dirs = set(raw_stage[1])
     renamed, used = repair_extracted_names(dest, codec, raw_entries=raw_stage[2])
-    written, skipped = _yz_commit._commit_stage(layout, dest, job, overwrite)
+    commit_scan = _scan_stage(dest, job) if renamed else raw_stage
+    written, skipped = _yz_commit._commit_stage(layout, dest, job, overwrite, scan=commit_scan)
     result = {"dest": final_dest, "files": written, "method": "7zzs", "output": out[-4000:]}
     note = _skip_or_empty_note(written, skipped, stage_dirs, members)
     if skipped:

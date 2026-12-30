@@ -59,13 +59,23 @@ const BASE = (() => {
   return p.endsWith('/') ? p : p + '/';
 })();
 
-async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
+async function api(path, method = 'GET', payload = null, timeoutMs = 30000, signal = null) {
   const init = { method, headers: {} };
   if (payload) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(payload); }
   // NAS 网络请求可能长时间挂起，故设超时
   const ctrl = new AbortController();
   init.signal = ctrl.signal;
+  let callerAborted = false;
+  const onAbort = () => { callerAborted = true; ctrl.abort(); };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const abortError = () => {
+    if (callerAborted) { const err = new Error('请求已取消'); err.name = 'AbortError'; return err; }
+    return new Error('请求超时，请稍后重试');
+  };
   let r, data = null;
   // 定时器必须在 finally 清理，否则失败请求泄漏 timeout
   
@@ -73,7 +83,7 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
     try {
       r = await fetch(BASE + path.replace(/^\//, ''), init);
     } catch (e) {
-      if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
+      if (e.name === 'AbortError') throw abortError();
       throw e;
     }
     // 解析也计入超时，否则服务端不发 body 时请求永久挂起、in-flight 难复位
@@ -81,11 +91,12 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000) {
     try {
       data = await r.json();
     } catch (e) {
-      if (e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
+      if (e.name === 'AbortError') throw abortError();
       data = null;   
     }
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
   }
   if (!r.ok || (data && data.ok === false)) {
     const err = new Error((data && data.error) || ('HTTP ' + r.status));

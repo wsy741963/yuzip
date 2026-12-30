@@ -43,6 +43,13 @@ cache_stamp_ok() {
   [ -s "$dir/$marker" ] && [ "$(cat "$dir/$marker" 2>/dev/null)" = "$sha" ]
 }
 
+copy_tree() {
+  # 优先写时复制（APFS clone / reflink），不支持时回退普通递归复制。
+  if cp -Rc "$1" "$2" 2>/dev/null; then return 0; fi
+  if cp -R --reflink=auto "$1" "$2" 2>/dev/null; then return 0; fi
+  cp -R "$1" "$2"
+}
+
 PY=${YUZIP_PY:-$(command -v python3 || true)}
 FNPACK=${FNPACK:-$(command -v fnpack || echo "$ROOT/workdir/fnpack")}
 DEPS=$ROOT/workdir/deps
@@ -118,7 +125,11 @@ fetch_fncli() {
     mv "$dir/$name.part" "$dir/$name"
   fi
   verify_sha "$dir/$name" "$sha"
-  gzip -dc "$dir/$name" > "$dir/$arch"
+  if ! cache_stamp_ok "$dir" "$sha" "$arch.sha" || [ ! -s "$dir/$arch" ]; then
+    gzip -dc "$dir/$name" > "$dir/$arch.part"
+    mv "$dir/$arch.part" "$dir/$arch"
+    printf '%s\n' "$sha" > "$dir/$arch.sha"
+  fi
   for name in LICENSE THIRD_PARTY_NOTICES.txt; do
     if [ ! -s "$dir/$name" ]; then
       curl -fsSL --retry 3 -o "$dir/$name.part" "https://raw.githubusercontent.com/$src/$FNCLI_DOC_REV/$name"
@@ -335,7 +346,8 @@ make_stage() {
 
   # fnpack 只打包已知目录，安装后平铺到 $TRIM_APPDEST/runtime/。
   mkdir -p "$st/app/runtime"
-  cp -R "$pyruntime"/bin "$pyruntime"/lib "$st/app/runtime/"
+  copy_tree "$pyruntime/bin" "$st/app/runtime/"
+  copy_tree "$pyruntime/lib" "$st/app/runtime/"
   find "$st/app/runtime" -type f -exec chmod 644 {} +
   chmod 755 "$st/app/runtime/bin/python${PY_MINOR}"
 
