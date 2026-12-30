@@ -54,18 +54,36 @@ def stat_sources(paths, uid):
                 raise ValueError("没有读取权限")
             if os.path.isdir(p):
                 item["dir"] = True
-                for root, _dirs, files in os.walk(p):
-                    for name in files:
-                        if item["files"] >= _yz_core.STAT_MAX_FILES:
-                            item["error"] = "目录文件过多，仅统计前 %d 个" % _yz_core.STAT_MAX_FILES
-                            break
-                        try:
-                            item["size"] += os.path.getsize(os.path.join(root, name))
-                            item["files"] += 1
-                        except OSError:
-                            pass
-                    if item["files"] >= _yz_core.STAT_MAX_FILES:
-                        break
+                # scandir 复用 DirEntry 缓存的 stat，避免 os.walk + getsize 对每个文件再发一次 stat 系统调用。
+                limit = _yz_core.STAT_MAX_FILES
+                stack = [p]
+                truncated = False
+                while stack and not truncated:
+                    current = stack.pop()
+                    try:
+                        with os.scandir(current) as entries:
+                            for entry in entries:
+                                if item["files"] >= limit:
+                                    truncated = True
+                                    break
+                                try:
+                                    if entry.is_dir(follow_symlinks=False):
+                                        stack.append(entry.path)
+                                        continue
+                                    # 与 os.walk 默认行为一致：指向目录的符号链接不计入文件统计
+                                    if entry.is_symlink() and entry.is_dir(follow_symlinks=True):
+                                        continue
+                                    try:
+                                        item["size"] += entry.stat(follow_symlinks=False).st_size
+                                        item["files"] += 1
+                                    except OSError:
+                                        pass
+                                except OSError:
+                                    pass
+                    except OSError:
+                        continue
+                if truncated:
+                    item["error"] = "目录文件过多，仅统计前 %d 个" % limit
             else:
                 item["size"] = os.path.getsize(p)
                 item["files"] = 1

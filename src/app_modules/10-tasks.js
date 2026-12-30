@@ -547,14 +547,16 @@ function drawTaskList(list, jobs) {
 $('task-filter').onchange = () => refreshTasks();
 $('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
 
-// 并发调用时返回 null（上一请求未回则跳过，避免乱序与重复处理），调用方需处理 null。
+// 并发调用时立即返回 null（避免乱序），但记录尾随刷新确保用户点「更多历史」/切换筛选不被静默吞掉
+let jobsRefreshAgain = false;
 async function refreshTasks() {
-  if (jobsInFlight) return null;
+  if (jobsInFlight) { jobsRefreshAgain = true; return null; }
   jobsInFlight = true;
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
-    const since = [...historyRows.keys()].slice(0, 60).join(',');
+    // 已缓存的可清除历史记录全部放入 since，避免超过 60 条的部分每次轮询重复全量下发
+    const since = [...historyRows.keys()].slice(0, Math.min(200, historyLimit)).join(',');
     const revision = downloadRevision;
     const snapshot = activeTab === 'tasks' ? '&downloads=' + encodeURIComponent(revision) : '';
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
@@ -640,6 +642,10 @@ async function refreshTasks() {
     return null;   
   } finally {
     jobsInFlight = false;
+    if (jobsRefreshAgain) {
+      jobsRefreshAgain = false;
+      refreshTasks();
+    }
   }
 }
 
@@ -773,8 +779,15 @@ $('codepage').onchange = () => {
 };
 
 
-let recoveryRequest;
+let recoveryRequest, recoveryInFlight = false, recoveryNotifyPending = false;
 async function loadRecoveries(notify = false) {
+  // 启动初始化与切页可能同时触发，合并为一次在途请求；后到的 notify 复用同批结果提示
+  if (recoveryInFlight) {
+    if (notify) recoveryNotifyPending = true;
+    return;
+  }
+  recoveryInFlight = true;
+  recoveryNotifyPending = recoveryNotifyPending || notify;
   const request = recoveryRequest = {};
   try {
     const {items = []} = await api('/api/recoveries');
@@ -798,6 +811,7 @@ async function loadRecoveries(notify = false) {
         }, { title: '核对恢复清单', action: '恢复旧文件' });
       list.appendChild(btn);
     }
-    if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
+    if (items.length && (notify || recoveryNotifyPending)) toast('发现待恢复的旧文件，请在任务页核对');
   } catch (e) { toast('无法检查待恢复文件: ' + e.message, 'warning'); }
+  finally { recoveryInFlight = false; recoveryNotifyPending = false; }
 }

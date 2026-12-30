@@ -1176,6 +1176,10 @@ def download_action(uid, data):
             view = _DOWNLOAD_VIEWS.get(key)
             cached_sig = _DOWNLOAD_VIEW_SIG.get(key)
         if view is not None and sig == cached_sig:
+            # 前端轮询携带已持有的 revision 时，版本未变只回轻量心跳，避免重复序列化整份规则视图。
+            if data.get("revision") is not None and data.get("revision") == view.get("revision"):
+                return {"unchanged": True, "revision": view.get("revision"),
+                        "nextCheck": _next_check_for(uid), "serverNow": time.time()}
             return {**view, "nextCheck": _next_check_for(uid), "serverNow": time.time()}
     lock = _download_lock(uid)
     with lock:

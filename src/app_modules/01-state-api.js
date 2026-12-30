@@ -84,25 +84,37 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000, sign
       r = await fetch(BASE + path.replace(/^\//, ''), init);
     } catch (e) {
       if (e.name === 'AbortError') throw abortError();
+      if (e instanceof TypeError) {
+        const netErr = new Error('无法连接服务，请检查网络后重试');
+        netErr.networkError = true;
+        throw netErr;
+      }
       throw e;
     }
     // 解析也计入超时，否则服务端不发 body 时请求永久挂起、in-flight 难复位
-    
     try {
       data = await r.json();
     } catch (e) {
       if (e.name === 'AbortError') throw abortError();
-      data = null;   
+      data = null;
     }
   } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
   }
   if (!r.ok || (data && data.ok === false)) {
-    const err = new Error((data && data.error) || ('HTTP ' + r.status));
+    const statusText = {
+      400: '请求参数有误', 401: '身份验证未通过或需要密码', 403: '没有执行该操作的权限',
+      404: '请求的内容或接口不存在', 409: '操作与当前状态冲突，请刷新后重试',
+      413: '提交的数据过大', 429: '操作过于频繁或服务繁忙，请稍后重试',
+      500: '服务器内部错误，请稍后重试', 502: '网关连接失败，请稍后重试',
+      503: '服务繁忙，请稍后重试', 504: '服务响应超时，请稍后重试',
+    };
+    const err = new Error((data && data.error) || statusText[r.status] || ('HTTP ' + r.status));
     err.needPassword = !!(data && data.needPassword);
     err.errorCode = (data && data.errorCode) || '';
     throw err;
   }
-  return data || {};
+  if (!data || typeof data !== 'object') throw new Error('服务返回数据格式异常，请稍后重试');
+  return data;
 }

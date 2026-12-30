@@ -506,9 +506,10 @@ def _post_jobs_clear(handler, data, uid):
                                  any(not isinstance(i, str) for i in selected)):
         _yz_http_helpers.error(handler, 400, "无效的任务列表")
         return
+    selected_set = set(selected) if selected is not None else None
     with _yz_core.JOBS_LOCK:
         ids = [j for j, v in _yz_core.JOBS.items() if _yz_jobs._clearable(v) and _uid_eq(v.get("uid"), uid)
-               and (selected is None or j in selected)]
+               and (selected_set is None or j in selected_set)]
         if not data.get("preview"):
             for jid in ids:
                 _yz_core.JOBS.pop(jid, None)
@@ -860,6 +861,7 @@ def _post_job_delete(handler, data, uid):
     return
 
 def _list_flight_key(data, paged=False, preview=False):
+    """单飞仅合并纯列目录计算：按账号、归档身份、密码与编码区分，与分页/预览模式无关。"""
     try:
         password = data.get("password") or ""
         encoding = (data.get("passwordEncoding") or "").strip()
@@ -867,25 +869,28 @@ def _list_flight_key(data, paged=False, preview=False):
         base = _yz_listing._list_cache_key(data.get("path"), pwd_arg)
         if base is None:
             return None
-        return (base, (data.get("codepage") or "").strip(), bool(paged), bool(preview))
+        return (data.get("uid"), base, (data.get("codepage") or "").strip())
     except Exception:
         return None
 
 def _post_list(handler, data, uid):
     # 列目录很快，直接返回结果而非任务 ID。
     job = _yz_jobs.ephemeral_job("list")
+    preview = handler._path() == "/api/preview"
     try:
         with _sync_user_quota(uid):
             def _work():
                 with _yz_jobs.sync_slot(timeout=15):
                     result, _auto_src = _yz_settings.auto_list_with_password(job, data)
-                    if handler._path() == "/api/preview":
-                        return _yz_extract.preview_overwrite(data, result["entries"], uid)
-                    _yz_listing._compact_listing(result, uid, data.get("paged"))
                     return result
-            preview = handler._path() == "/api/preview"
-            result = _yz_listing.list_flight(
-                _list_flight_key(data, data.get("paged"), preview), _work)
+            # 单飞结果在返回时已浅拷贝；覆盖预览与列表分页索引必须在单飞外按各自 dest/members/paged 计算，
+            # 避免并发预览不同目标目录时跟随者复用领队结果，同时尽早释放 sync_slot 重任务槽。
+            listed = _yz_listing.list_flight(_list_flight_key(data), _work)
+            if preview:
+                result = _yz_extract.preview_overwrite(data, listed["entries"], uid)
+            else:
+                result = listed
+                _yz_listing._compact_listing(result, uid, data.get("paged"))
     except _SyncQuotaExceeded:
         _yz_http_helpers.error(handler, 429, "当前账号同步请求过多，请稍后重试")
         return
@@ -932,19 +937,20 @@ def _post_probe(handler, data, uid):
 
 @_exception_as_400
 def _post_browse(handler, data, uid):
-    try:
-        result = _yz_pathutil.browse_dirs(data.get("path") or "", uid, offset=data.get("offset", 0),
-                             limit=data.get("limit", 0), query=str(data.get("query") or ""),
-                             dirs_only=bool(data.get("dirsOnly")))
-    except ValueError as exc:
-        _yz_http_helpers.error(handler, 400, str(exc))
-        return
-    except Exception as exc:
-        _fail_fixed(handler, 400, exc)
-        return
+    raw_path = data.get("path")
+    raw_query = data.get("query")
+    raw_dirs = data.get("dirsOnly", False)
+    if raw_path is not None and not isinstance(raw_path, str):
+        raise ValueError("path 必须是字符串")
+    if raw_query is not None and not isinstance(raw_query, str):
+        raise ValueError("query 必须是字符串")
+    if type(raw_dirs) is not bool:
+        raise ValueError("dirsOnly 必须是布尔值")
+    result = _yz_pathutil.browse_dirs(raw_path or "", uid, offset=data.get("offset", 0),
+                         limit=data.get("limit", 0), query=raw_query or "",
+                         dirs_only=raw_dirs)
     result["ok"] = True
     _yz_http_helpers.json_response(handler, 200, result)
-    return
 
 @_exception_as_400
 def _post_stat(handler, data, uid):
@@ -1262,7 +1268,7 @@ class Handler(BaseHTTPRequestHandler):
             compact = query.get("compact") == ["1"]
             if compact:
                 raw_limit = query.get("limit", [""])[0]
-                limit = min(200, int(raw_limit[:3])) if raw_limit.isdigit() else 40
+                limit = min(200, int(raw_limit)) if raw_limit.isdigit() and len(raw_limit) <= 6 else 40
                 rows, more = _yz_jobs.list_jobs_page(uid, True, limit)
                 r = {"ok": True, "jobs": rows, "batches": _yz_jobs.job_batches(uid), "more": more}
                 if query.get("since"):
@@ -1457,9 +1463,6 @@ class Handler(BaseHTTPRequestHandler):
                 _fail_fixed(self, 400, exc)
                 return
 
-        if path in ("/api/batch-precheck", "/api/batch-extract") and isinstance(data.get("paths"), list) and len(data["paths"]) > 200:
-            _yz_http_helpers.error(self, 400, "单批最多 200 个外包，请分批提交")
-            return
         handler = _POST_ROUTES.get(path)
         if handler is not None:
             return handler(self, data, uid)
@@ -1509,7 +1512,7 @@ class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def process_request(self, request, client_address):
         if not _REQUEST_SLOTS.acquire(blocking=False):
             # 槽位耗尽时明确返回 503，而不是无响应直接断开连接。
-            body = b'{"ok":false,"error":"server busy, retry later"}'
+            body = '{"ok":false,"error":"服务繁忙，请稍后重试"}'.encode("utf-8")
             try:
                 request.settimeout(2)
                 request.sendall(

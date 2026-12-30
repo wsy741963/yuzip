@@ -70,11 +70,16 @@ async function pollDownloadStatus() {
   downloadPollInFlight = true;
   const revision = downloadRevision;
   try {
-    const result = await api('/api/downloads', 'POST', {action:'list'});
+    const result = await api('/api/downloads', 'POST', {action:'list', revision});
     if ((typeof document !== 'undefined' && document.hidden) ||
         (typeof activeTab !== 'undefined' && activeTab !== 'tasks')) return;
     if (downloadBusy || revision !== downloadRevision) {
       if (downloadStatus) scheduleDownloadPoll(downloadStatus);
+      return;
+    }
+    if (result.unchanged) {
+      if (downloadStatus) downloadStatus = {...downloadStatus, nextCheck: result.nextCheck, serverNow: result.serverNow};
+      scheduleDownloadPoll(downloadStatus);
       return;
     }
     if (result.revision !== downloadRevision) { renderDownloads(result); return; }

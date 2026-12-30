@@ -529,6 +529,126 @@ def test_journal_and_vault_hygiene():
     assert not [n for n in os.listdir(os.path.dirname(core.PARALLEL_FILE)) if n.startswith(".YuZip-parallel-")]
 
 
+def test_joint_contract_and_isolation():
+    from yuzip_server import downloads as downloads_mod, settings as settings_mod
+
+    # 1. /api/jobs limit 参数不被 [:3] 截断：limit=1000 应封顶 200，而不是变成 100。
+    owner = "1234"
+    jids = ["joint_hist_%05d" % i for i in range(210)]
+    for i, jid in enumerate(jids):
+        make_fake_job(jid, owner=owner, ok=True, done=True, error=None, needPassword=False,
+                      result={}, started=time.time() - i)
+    try:
+        st, body, _ = jreq("GET", "/api/jobs?compact=1&limit=1000", uid=owner)
+        clearable_returned = sum(1 for j in body.get("jobs", []) if j.get("clearable"))
+        assert st == 200 and clearable_returned == 200, (st, clearable_returned)
+
+        # 2. jobs/clear 使用集合匹配后选中语义不变（预览不删、正式只删选中且仅限本账号）。
+        target = jids[0]
+        other = jids[1]
+        st, body, _ = jreq("POST", "/api/jobs/clear", body={"preview": True, "ids": [target, "missing"]}, uid=owner)
+        assert st == 200 and body["ids"] == [target], (st, body)
+        assert target in core.JOBS, "preview 不应删除任务"
+        st, body, _ = jreq("POST", "/api/jobs/clear", body={"ids": [target]}, uid=owner)
+        assert st == 200 and body["ids"] == [target] and target not in core.JOBS and other in core.JOBS, (st, body)
+    finally:
+        cleanup_jobs(*jids)
+
+    # 3. 单飞只合并纯列目录：并发 /api/preview（不同 dest）与 /api/list 共享一次列目录，但目标目录互不串台。
+    archive = os.path.join(TMP_ROOT, "joint-flight.zip")
+    with open(archive, "wb") as fh:
+        fh.write(b"PK\x05\x06" + b"\x00" * 18)
+    dest_a = os.path.join(TMP_ROOT, "target-A")
+    dest_b = os.path.join(TMP_ROOT, "target-B")
+    calls = {"n": 0}
+    lock = threading.Lock()
+
+    def fake_auto_list(job, data):
+        with lock:
+            calls["n"] += 1
+        time.sleep(0.2)
+        return ({"path": archive, "entries": [{"Path": "a/b.txt", "Size": 12}], "count": 1}, None)
+
+    def fake_preview(data, entries, uid):
+        return {"target": os.path.realpath(data.get("dest") or "/"), "paths": [], "count": 1, "limited": False}
+
+    orig_auto, orig_preview = settings_mod.auto_list_with_password, extract.preview_overwrite
+    settings_mod.auto_list_with_password = fake_auto_list
+    extract.preview_overwrite = fake_preview
+    barrier = threading.Barrier(3)
+    got = {}
+
+    def run_one(kind):
+        barrier.wait(5)
+        if kind == "A":
+            got[kind] = jreq("POST", "/api/preview", body={"path": archive, "dest": dest_a, "members": ["a/b.txt"]}, uid=owner)
+        elif kind == "B":
+            got[kind] = jreq("POST", "/api/preview", body={"path": archive, "dest": dest_b, "members": ["a/b.txt"]}, uid=owner)
+        else:
+            got[kind] = jreq("POST", "/api/list", body={"path": archive, "paged": False}, uid=owner)
+
+    try:
+        threads = [threading.Thread(target=run_one, args=(k,)) for k in ("A", "B", "list")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert got["A"][0] == 200 and got["A"][1].get("target") == os.path.realpath(dest_a), got["A"]
+        assert got["B"][0] == 200 and got["B"][1].get("target") == os.path.realpath(dest_b), got["B"]
+        assert got["list"][0] == 200 and got["list"][1].get("entries") and "target" not in got["list"][1], got["list"][1]
+        assert calls["n"] == 1, "并发列表与预览应合并为一次列目录，实际 %s" % calls["n"]
+    finally:
+        settings_mod.auto_list_with_password = orig_auto
+        extract.preview_overwrite = orig_preview
+
+    # 4. /api/downloads revision 未变返回轻量心跳，变更或缺省返回完整视图。
+    dkey = str(int(owner))
+    fake_view = {"revision": "rev-joint-1", "connected": True, "sessionSaved": True, "rules": [{"id": "r1"}]}
+    downloads_mod._DOWNLOAD_VIEWS[dkey] = fake_view
+    downloads_mod._DOWNLOAD_VIEW_SIG[dkey] = downloads_mod._download_file_sig(owner)
+    try:
+        st, body, _ = jreq("POST", "/api/downloads", body={"action": "list", "revision": "rev-joint-1"}, uid=owner)
+        assert st == 200 and body.get("unchanged") is True and "rules" not in body and body.get("revision") == "rev-joint-1", (st, body)
+        st, body, _ = jreq("POST", "/api/downloads", body={"action": "list", "revision": "rev-old"}, uid=owner)
+        assert st == 200 and not body.get("unchanged") and body.get("rules"), (st, body)
+        st, body, _ = jreq("POST", "/api/downloads", body={"action": "list"}, uid=owner)
+        assert st == 200 and body.get("revision") == "rev-joint-1" and "unchanged" not in body, (st, body)
+    finally:
+        downloads_mod._DOWNLOAD_VIEWS.pop(dkey, None)
+        downloads_mod._DOWNLOAD_VIEW_SIG.pop(dkey, None)
+
+    # 5. /api/browse 参数类型严格校验（字符串 "false" 不再被 bool() 静默当真）。
+    st, body, _ = jreq("POST", "/api/browse", body={"path": "/vol1/x", "dirsOnly": "false"}, uid=owner)
+    assert st == 400 and "dirsOnly" in body["error"], (st, body)
+    st, body, _ = jreq("POST", "/api/browse", body={"path": "/vol1/x", "query": {"q": 1}}, uid=owner)
+    assert st == 400 and "query" in body["error"], (st, body)
+
+    # 6. stat_sources scandir 遍历统计准确：文件大小、嵌套目录与目录软链去重一致，文件数上限生效。
+    sroot = os.path.join(TMP_ROOT, "stat-tree")
+    sub = os.path.join(sroot, "sub")
+    os.makedirs(sub)
+    for i in range(10):
+        with open(os.path.join(sroot, "f%d.bin" % i), "wb") as fh:
+            fh.write(b"a" * 100)
+    for i in range(5):
+        with open(os.path.join(sub, "s%d.bin" % i), "wb") as fh:
+            fh.write(b"b" * 20)
+    os.symlink(sub, os.path.join(sroot, "sub-link"))
+    orig_sp, orig_acl = pathutil.safe_path, pathutil._yz_acl.acl_denied
+    orig_max = core.STAT_MAX_FILES
+    pathutil.safe_path = lambda raw, must_exist=False: os.path.realpath(raw)
+    pathutil._yz_acl.acl_denied = lambda *a, **k: False
+    try:
+        items = pathutil.stat_sources([sroot], owner)
+        assert items[0]["files"] == 15 and items[0]["size"] == 1100 and items[0]["error"] == "", items
+        core.STAT_MAX_FILES = 5
+        items = pathutil.stat_sources([sroot], owner)
+        assert items[0]["files"] == 5 and "前 5 个" in items[0]["error"], items
+    finally:
+        pathutil.safe_path, pathutil._yz_acl.acl_denied = orig_sp, orig_acl
+        core.STAT_MAX_FILES = orig_max
+
+
 def main():
     srv = http_server.UnixServer(SOCK_PATH, http_server.Handler)
     os.chmod(SOCK_PATH, 0o600)
@@ -543,6 +663,7 @@ def main():
         test_sync_quota_429_and_timeout_503,
         test_g2_concurrent_retry_claim,
         test_journal_and_vault_hygiene,
+        test_joint_contract_and_isolation,
     ]
     try:
         for fn in tests:

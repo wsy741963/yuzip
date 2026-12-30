@@ -84,27 +84,39 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000, sign
       r = await fetch(BASE + path.replace(/^\//, ''), init);
     } catch (e) {
       if (e.name === 'AbortError') throw abortError();
+      if (e instanceof TypeError) {
+        const netErr = new Error('无法连接服务，请检查网络后重试');
+        netErr.networkError = true;
+        throw netErr;
+      }
       throw e;
     }
     // 解析也计入超时，否则服务端不发 body 时请求永久挂起、in-flight 难复位
-    
     try {
       data = await r.json();
     } catch (e) {
       if (e.name === 'AbortError') throw abortError();
-      data = null;   
+      data = null;
     }
   } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
   }
   if (!r.ok || (data && data.ok === false)) {
-    const err = new Error((data && data.error) || ('HTTP ' + r.status));
+    const statusText = {
+      400: '请求参数有误', 401: '身份验证未通过或需要密码', 403: '没有执行该操作的权限',
+      404: '请求的内容或接口不存在', 409: '操作与当前状态冲突，请刷新后重试',
+      413: '提交的数据过大', 429: '操作过于频繁或服务繁忙，请稍后重试',
+      500: '服务器内部错误，请稍后重试', 502: '网关连接失败，请稍后重试',
+      503: '服务繁忙，请稍后重试', 504: '服务响应超时，请稍后重试',
+    };
+    const err = new Error((data && data.error) || statusText[r.status] || ('HTTP ' + r.status));
     err.needPassword = !!(data && data.needPassword);
     err.errorCode = (data && data.errorCode) || '';
     throw err;
   }
-  return data || {};
+  if (!data || typeof data !== 'object') throw new Error('服务返回数据格式异常，请稍后重试');
+  return data;
 }
 
 // —— 职责：标签页切换与服务状态轮询 ——
@@ -2882,11 +2894,16 @@ async function pollDownloadStatus() {
   downloadPollInFlight = true;
   const revision = downloadRevision;
   try {
-    const result = await api('/api/downloads', 'POST', {action:'list'});
+    const result = await api('/api/downloads', 'POST', {action:'list', revision});
     if ((typeof document !== 'undefined' && document.hidden) ||
         (typeof activeTab !== 'undefined' && activeTab !== 'tasks')) return;
     if (downloadBusy || revision !== downloadRevision) {
       if (downloadStatus) scheduleDownloadPoll(downloadStatus);
+      return;
+    }
+    if (result.unchanged) {
+      if (downloadStatus) downloadStatus = {...downloadStatus, nextCheck: result.nextCheck, serverNow: result.serverNow};
+      scheduleDownloadPoll(downloadStatus);
       return;
     }
     if (result.revision !== downloadRevision) { renderDownloads(result); return; }
@@ -4009,14 +4026,16 @@ function drawTaskList(list, jobs) {
 $('task-filter').onchange = () => refreshTasks();
 $('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
 
-// 并发调用时返回 null（上一请求未回则跳过，避免乱序与重复处理），调用方需处理 null。
+// 并发调用时立即返回 null（避免乱序），但记录尾随刷新确保用户点「更多历史」/切换筛选不被静默吞掉
+let jobsRefreshAgain = false;
 async function refreshTasks() {
-  if (jobsInFlight) return null;
+  if (jobsInFlight) { jobsRefreshAgain = true; return null; }
   jobsInFlight = true;
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
-    const since = [...historyRows.keys()].slice(0, 60).join(',');
+    // 已缓存的可清除历史记录全部放入 since，避免超过 60 条的部分每次轮询重复全量下发
+    const since = [...historyRows.keys()].slice(0, Math.min(200, historyLimit)).join(',');
     const revision = downloadRevision;
     const snapshot = activeTab === 'tasks' ? '&downloads=' + encodeURIComponent(revision) : '';
     const r = await api('/api/jobs?compact=1&limit=' + historyLimit + '&since=' + since + snapshot, 'GET', null, 20000);
@@ -4102,6 +4121,10 @@ async function refreshTasks() {
     return null;   
   } finally {
     jobsInFlight = false;
+    if (jobsRefreshAgain) {
+      jobsRefreshAgain = false;
+      refreshTasks();
+    }
   }
 }
 
@@ -4235,8 +4258,15 @@ $('codepage').onchange = () => {
 };
 
 
-let recoveryRequest;
+let recoveryRequest, recoveryInFlight = false, recoveryNotifyPending = false;
 async function loadRecoveries(notify = false) {
+  // 启动初始化与切页可能同时触发，合并为一次在途请求；后到的 notify 复用同批结果提示
+  if (recoveryInFlight) {
+    if (notify) recoveryNotifyPending = true;
+    return;
+  }
+  recoveryInFlight = true;
+  recoveryNotifyPending = recoveryNotifyPending || notify;
   const request = recoveryRequest = {};
   try {
     const {items = []} = await api('/api/recoveries');
@@ -4260,8 +4290,9 @@ async function loadRecoveries(notify = false) {
         }, { title: '核对恢复清单', action: '恢复旧文件' });
       list.appendChild(btn);
     }
-    if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
+    if (items.length && (notify || recoveryNotifyPending)) toast('发现待恢复的旧文件，请在任务页核对');
   } catch (e) { toast('无法检查待恢复文件: ' + e.message, 'warning'); }
+  finally { recoveryInFlight = false; recoveryNotifyPending = false; }
 }
 
 // —— 职责：解压/压缩表单、格式选项与卷预设 ——
