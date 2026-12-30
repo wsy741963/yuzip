@@ -323,6 +323,7 @@ function toast(msg, type = 'info') {
   el.dataset.type = kind;
   el.setAttribute('role', kind === 'error' || kind === 'warning' ? 'alert' : 'status');
   el.hidden = false;
+  el.title = '点击关闭提示（也可按 Esc）';
   clearTimeout(toastTimer);
   const delay = kind === 'error' ? 6000 : kind === 'warning' ? 5000 : 3600;
   toastTimer = setTimeout(() => { el.hidden = true; }, delay);
@@ -341,17 +342,26 @@ function setFieldError(input, message) {
   err.textContent = message;
   const anchor = input.closest('.pwd-field') || input;
   anchor.insertAdjacentElement('afterend', err);
-  input.setAttribute('aria-describedby', err.id);
+  const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+  if (!ids.includes(err.id)) ids.push(err.id);
+  input.setAttribute('aria-describedby', ids.join(' '));
+  input.dataset.fieldErrorValue = input.value ?? '';
   if (!input.dataset.fieldErrorBound) {
     input.addEventListener('input', () => clearFieldError(input));
+    input.addEventListener('change', () => {
+      if (input.value !== input.dataset.fieldErrorValue) clearFieldError(input);
+    });
     input.dataset.fieldErrorBound = '1';
   }
 }
 function clearFieldError(input) {
   if (!input) return;
+  delete input.dataset.fieldErrorValue;
   const id = (input.id || 'field') + '-error';
   input.removeAttribute('aria-invalid');
-  if (input.getAttribute('aria-describedby') === id) input.removeAttribute('aria-describedby');
+  const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(token => token && token !== id);
+  if (ids.length) input.setAttribute('aria-describedby', ids.join(' '));
+  else input.removeAttribute('aria-describedby');
   const anchor = input.closest('.pwd-field') || input;
   const next = anchor.nextElementSibling;
   if (next && next.classList.contains('field-error')) next.remove();
@@ -414,13 +424,19 @@ function openModal(id, focusSelector) {
   // 单调递增 z-index 保证后开或重新置顶的弹窗始终在最上层
   el.style.zIndex = String(++modalZSeq);
   document.body.style.overflow = 'hidden';
+  document.querySelector('.app')?.setAttribute('inert', '');
+  const box = el.querySelector('.modal-box');
+  if (box) { box.tabIndex = -1; box.scrollTop = 0; }
   const target = (focusSelector && el.querySelector(focusSelector)) ||
-    el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+    el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
   if (target) setTimeout(() => { if (topModalEntry()?.el === el) target.focus(); }, 0);
 }
 function restoreModalFocus(closedEntry, wasTop) {
   const top = topModalEntry();
-  if (!top) document.body.style.overflow = '';
+  if (!top) {
+    document.body.style.overflow = '';
+    document.querySelector('.app')?.removeAttribute('inert');
+  }
   if (!wasTop) return;
   const trigger = closedEntry.trigger;
   // 延迟到当前按键事件结束再归还焦点，避免回车关闭弹窗后同一次回车又激活触发按钮重开弹窗。
@@ -434,7 +450,7 @@ function restoreModalFocus(closedEntry, wasTop) {
       trigger.focus();
       return;
     }
-    const next = currentTop.el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+    const next = currentTop.el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])') || currentTop.el.querySelector('.modal-box');
     if (next) next.focus();
   }, 0);
 }
@@ -451,7 +467,10 @@ function closeModal(id) {
 
 document.addEventListener('keydown', (e) => {
   const entry = topModalEntry();
-  if (!entry) return;
+  if (!entry) {
+    if (e.key === 'Escape' && !$('toast').hidden) $('toast').hidden = true;
+    return;
+  }
   const topId = entry.id;
   const box = entry.el.querySelector('.modal-box');
   if (e.key === 'Escape') {
@@ -467,11 +486,11 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key !== 'Tab' || !box) return;
-  const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(el => el.offsetParent !== null && !el.hidden);
-  if (!focusable.length) return;
+  const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(el => el.offsetParent !== null && !el.hidden && !el.closest('[hidden]'));
+  if (!focusable.length) { e.preventDefault(); box.focus(); return; }
   const first = focusable[0], last = focusable[focusable.length - 1];
-  if (!box.contains(document.activeElement)) {
+  if (!focusable.includes(document.activeElement)) {
     e.preventDefault();
     (e.shiftKey ? last : first).focus();
   } else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
@@ -665,7 +684,7 @@ function onPwdEncodingChange() {
       catch (e) {
         if (seq === pwdSelectionSeq && pwdSelected === selected) {
           setPwdEncodingValue(selected.encoding);
-          toast('读取密码库条目失败: ' + e.message);
+          toast('读取密码库条目失败: ' + e.message, 'error');
         }
         return;
       }
@@ -673,7 +692,7 @@ function onPwdEncodingChange() {
     if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
     if (!pwd) {
       setPwdEncodingValue(selected.encoding);
-      toast('读取密码库条目失败，请重新选择');
+      toast('读取密码库条目失败，请重新选择', 'error');
       return;
     }
     selected.password = pwd;
@@ -685,7 +704,7 @@ function onPwdEncodingChange() {
     } catch (e) {
       if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
       moveSelectedToManual(pwd);
-      toast('核对密码库失败，已改为手动输入: ' + e.message);
+      toast('核对密码库失败，已改为手动输入: ' + e.message, 'error');
       return;
     }
     if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
@@ -703,7 +722,7 @@ function onPwdEncodingChange() {
   })().catch(e => {
     if (seq === pwdSelectionSeq && pwdSelected === selected) {
       setPwdEncodingValue(selected.encoding);
-      toast('切换密码编码失败: ' + e.message);
+      toast('切换密码编码失败: ' + e.message, 'error');
     }
   });
   pwdEncodingResolve = task;
@@ -941,18 +960,24 @@ function loadVault(quiet = false) {
   return promise;
 }
 function maskVaultPasswords() {
+  for (const row of document.querySelectorAll('#vault-list .vault-row')) {
+    if (row._maskPassword) row._maskPassword();
+  }
   for (const pw of document.querySelectorAll('#vault-list .vault-pw')) pw.textContent = '••••••';
 }
 function renderVault() {
   const box = $('vault-list');
+  for (const row of box.querySelectorAll('.vault-row')) row._maskPassword?.();
   box.innerHTML = '';
   if (!vault.length) {
     box.innerHTML = '<p class="muted empty">还没有保存的密码。保存后可在密码弹窗中选用。</p>';
     return;
   }
   const query = $('vault-search').value.trim().toLowerCase();
+  let shown = 0;
   for (const v of vault) {
     if (!(v.label || '未命名').toLowerCase().includes(query)) continue;
+    shown++;
     const row = document.createElement('div');
     row.className = 'vault-row';
     const name = document.createElement('span');
@@ -962,20 +987,41 @@ function renderVault() {
     pw.className = 'vault-pw muted';
     pw.textContent = '••••••';
     const eye = document.createElement('button');
-    eye.className = 'ghost'; eye.textContent = '显示'; eye.title = '显示/隐藏';
+    eye.className = 'ghost'; eye.type = 'button'; eye.textContent = '显示'; eye.title = '显示/隐藏';
+    let revealTimer = null, revealToken = 0;
+    const hidePassword = () => {
+      revealToken++;
+      clearTimeout(revealTimer); revealTimer = null;
+      pw.textContent = '••••••'; eye.textContent = '显示'; eye.setAttribute('aria-pressed', 'false');
+    };
+    eye.setAttribute('aria-pressed', 'false');
+    eye.setAttribute('aria-label', (v.label || '未命名') + '：显示或隐藏密码');
     eye.onclick = async () => {
-      if (pw.textContent !== '••••••') { pw.textContent = '••••••'; eye.textContent = '显示'; return; }
+      if (eye.disabled) return;
+      if (pw.textContent !== '••••••') { hidePassword(); return; }
+      const token = ++revealToken;
+      eye.disabled = true;
+      eye.textContent = '读取中…';
       try {
         const r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
-        if (activeTab !== 'settings' || document.hidden) return;
+        if (token !== revealToken || activeTab !== 'settings' || document.hidden || !pw.isConnected) return;
+        clearTimeout(revealTimer);
         pw.textContent = r.password;
         eye.textContent = '隐藏';
-        setTimeout(() => { pw.textContent = '••••••'; eye.textContent = '显示'; }, 15000);
-      } catch (e) { toast(e.message); }
+        eye.setAttribute('aria-pressed', 'true');
+        revealTimer = setTimeout(hidePassword, 15000);
+      } catch (e) {
+        if (token === revealToken) toast('读取密码失败: ' + e.message, 'error');
+      } finally {
+        // 单个眼睛按钮在请求期间禁用，不会并发新请求；切页/遮罩打断后也要复位按钮。
+        eye.disabled = false;
+        eye.textContent = pw.textContent === '••••••' ? '显示' : '隐藏';
+      }
     };
+    row._maskPassword = hidePassword;
     const edit = document.createElement('button');
     edit.className = 'ghost'; edit.textContent = '修改'; edit.title = '修改';
-    edit.onclick = () => openVaultEdit(v);
+    edit.onclick = () => openVaultEdit(v, edit);
     const del = document.createElement('button');
     del.className = 'ghost danger'; del.textContent = '删除'; del.title = '删除';
     del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
@@ -1000,6 +1046,12 @@ function renderVault() {
     row.append(main, actions);
     box.appendChild(row);
   }
+  if (!shown) {
+    const empty = document.createElement('p');
+    empty.className = 'muted empty';
+    empty.textContent = '没有匹配「' + $('vault-search').value.trim() + '」的密码条目';
+    box.appendChild(empty);
+  }
 }
 
 function vaultTimeLabel() {
@@ -1021,18 +1073,27 @@ async function savePassword(password, label, encoding = '') {
   }
 }
 let editingVaultId = null;
-async function openVaultEdit(v) {
-  editingVaultId = v.id;
-  let r;
+async function openVaultEdit(v, trigger) {
+  const id = v.id;
+  if (trigger?.disabled) return;
+  if (trigger) { trigger.disabled = true; trigger.textContent = '读取中…'; }
   try {
-    r = await api('/api/vault', 'POST', {action:'reveal', id:v.id});
-    if (editingVaultId !== v.id || activeTab !== 'settings' || document.hidden) return;
+    const r = await api('/api/vault', 'POST', {action:'reveal', id});
+    if (activeTab !== 'settings' || document.hidden) return;
+    editingVaultId = id;
+    clearFieldError($('vault-edit-pass'));
     $('vault-edit-pass').value = r.password;
     syncPasswordClear($('vault-edit-pass'), $('vault-edit-pass-clear'));
-  } catch (e) { toast(e.message); return; }
-  $('vault-edit-label').value = v.label || '';
-  syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
-  openModal('vault-edit-modal', '#vault-edit-pass');
+    $('vault-edit-label').value = v.label || '';
+    syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
+    openModal('vault-edit-modal', '#vault-edit-pass');
+  } catch (e) { toast('读取密码失败: ' + e.message, 'error'); }
+  finally {
+    if (trigger?.isConnected !== false && trigger) {
+      trigger.disabled = false;
+      trigger.textContent = '修改';
+    }
+  }
 }
 function closeVaultEdit() {
   closeModal('vault-edit-modal');
@@ -1043,16 +1104,27 @@ function closeVaultEdit() {
   syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
 }
 $('vault-edit-cancel').onclick = closeVaultEdit;
+let vaultEditSaving = false;
 $('vault-edit-save').onclick = async () => {
+  if (vaultEditSaving) return;
   const password = $('vault-edit-pass').value;
   if (!password) { setFieldError($('vault-edit-pass'), '请输入密码'); $('vault-edit-pass').focus(); toast('请输入密码', 'error'); return; }
+  if (!editingVaultId) return;
+  vaultEditSaving = true;
+  $('vault-edit-save').disabled = true;
+  $('vault-edit-save').textContent = '保存中…';
   try {
     await api('/api/vault', 'POST', { action: 'update', id: editingVaultId,
       password, label: $('vault-edit-label').value.trim() });
     closeVaultEdit();
     await reloadVault();
-    toast('已修改');
-  } catch (e) { toast('修改失败: ' + e.message); }
+    toast('已修改', 'success');
+  } catch (e) { toast('修改失败: ' + e.message, 'error'); }
+  finally {
+    vaultEditSaving = false;
+    $('vault-edit-save').disabled = false;
+    $('vault-edit-save').textContent = '保存';
+  }
 };
 $('vault-edit-pass').onkeydown = (e) => {
   if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-edit-pass'))) {
@@ -1061,15 +1133,32 @@ $('vault-edit-pass').onkeydown = (e) => {
   }
 };
 
+let vaultAdding = false;
 $('btn-vault-add').onclick = async () => {
+  if (vaultAdding) return;
   const pw = $('vault-pass').value;
-  if (!pw) { toast('请输入密码'); return; }
-  if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel())) {
-    toast('已保存到密码库');
-    $('vault-pass').value = '';
-    syncPasswordClear($('vault-pass'), $('vault-pass-clear'));
-    $('vault-label').value = '';
-    syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);
+  if (!pw) { setFieldError($('vault-pass'), '请输入要保存的密码'); $('vault-pass').focus(); toast('请输入密码', 'warning'); return; }
+  vaultAdding = true;
+  $('btn-vault-add').disabled = true;
+  $('btn-vault-add').textContent = '保存中…';
+  try {
+    if (await savePassword(pw, $('vault-label').value.trim() || vaultTimeLabel())) {
+      toast('已保存到密码库', 'success');
+      $('vault-pass').value = '';
+      syncPasswordClear($('vault-pass'), $('vault-pass-clear'));
+      $('vault-label').value = '';
+      syncPasswordVisibility($('vault-pass'), $('vault-pass-show'), false);
+    }
+  } finally {
+    vaultAdding = false;
+    $('btn-vault-add').disabled = false;
+    $('btn-vault-add').textContent = '保存';
+  }
+};
+$('vault-pass').onkeydown = (e) => {
+  if (e.key === 'Enter' && !passwordImeBlocking(e, $('vault-pass'))) {
+    e.preventDefault();
+    $('btn-vault-add').click();
   }
 };
 
@@ -1080,12 +1169,19 @@ $('vault-search').oninput = (() => {
 document.addEventListener('visibilitychange', () => { if (document.hidden) maskVaultPasswords(); });
 
 // 备份只在浏览器中加解密。文件中保留格式版本、盐及随机 IV。
+let vaultBackupBusy = false;
 async function vaultBackup(file) {
-  if (!window.crypto?.subtle) return toast('请通过 HTTPS 使用加密备份');
-  if (!file && !vault.length) return toast('密码库为空');
-  if (file && file.size > 4 * 1024 * 1024) return toast('备份文件过大');
+  if (vaultBackupBusy) return;
+  if (!window.crypto?.subtle) return toast('请通过 HTTPS 使用加密备份', 'warning');
+  if (!file && !vault.length) return toast('密码库为空', 'info');
+  if (file && file.size > 4 * 1024 * 1024) return toast('备份文件过大（上限 4 MB）', 'warning');
   const password = await backupPassphrase(!file);
   if (!password) return;
+  vaultBackupBusy = true;
+  const exportBtn = $('vault-export'), importBtn = $('vault-import');
+  exportBtn.disabled = true; importBtn.disabled = true;
+  exportBtn.textContent = file ? '导出' : '正在导出…';
+  importBtn.textContent = file ? '正在导入…' : '导入';
   const utf = new TextEncoder();
   const encode = bytes => {
     let s = '';
@@ -1105,11 +1201,12 @@ async function vaultBackup(file) {
     if (file) {
       const data = await crypto.subtle.decrypt(params, key, decode(backup.data));
       const items = JSON.parse(new TextDecoder().decode(data));
+      if (!Array.isArray(items)) throw Error('备份内容格式不正确');
       if (!(await confirmDialog('合并导入 ' + items.length + ' 条记录？相同密码与编码保留当前备注。',
         { title: '导入密码库', action: '导入' }))) return;
       await api('/api/vault','POST',{action:'import',items});
       await reloadVault();
-      toast('导入完成');
+      toast('导入完成', 'success');
     } else {
       const items = [];
       for (const v of vault) {
@@ -1121,16 +1218,24 @@ async function vaultBackup(file) {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob); a.download = 'YuZip-vault.json'; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      toast('密码库备份已导出', 'success');
     }
-  } catch(e) { toast('备份操作失败，请核对密码和文件。' + e.message); }
+  } catch(e) { toast('备份操作失败，请核对密码和文件。' + e.message, 'error'); }
+  finally {
+    vaultBackupBusy = false;
+    exportBtn.disabled = false; importBtn.disabled = false;
+    exportBtn.textContent = '导出'; importBtn.textContent = '导入';
+  }
 }
 let backupResolve = null;
 function settleBackup(ok) {
   if (!backupResolve) return;
   const input = $('backup-pass');
   const value = ok ? input.value : '';
+  clearFieldError(input);
   if (ok && value.length < 10) {
-    toast('备份密码至少 10 个字符');
+    setFieldError(input, '备份密码至少需要 10 个字符');
+    toast('备份密码至少 10 个字符', 'warning');
     input.focus();
     return;
   }
@@ -1457,23 +1562,21 @@ async function saveFeatureSettings(patch) {
     if (latestSettingsPatch === patch) {
       saveRetry('features');
       $('save-state').textContent = '已保存';
-      $('save-state').onclick = null;
       updateFoldSummaries();
       resetOnceOptions(true);
     }
   } catch (e) {
     if (latestSettingsPatch === patch) {
       renderSettingsForm();
-      $('save-state').textContent = '未保存，点击重试';
-      $('save-state').onclick = () => {
-        if (patch !== latestSettingsPatch) return;
-        $('save-state').onclick = null;
+      $('save-state').textContent = '未保存（可用顶部重试按钮恢复）';
+      saveRetry('features', '功能设置', () => {
+        if (patch !== latestSettingsPatch) return Promise.resolve();
         settingsSaveChain = settingsSaveChain.then(() => saveFeatureSettings(patch)).then(() => {
           if (patch === latestSettingsPatch) renderSettingsForm();
         });
-      };
-      saveRetry('features','功能设置',() => $('save-state').click());
-      toast('保存设置失败: ' + e.message);
+        return settingsSaveChain;
+      });
+      toast('保存设置失败: ' + e.message, 'error');
     }
   }
 }
@@ -1482,14 +1585,14 @@ function onSettingsChanged() {
   const limit = $('set-recursive-limit');
   if (!limit.validity.valid) {
     limit.value = limit.defaultValue;
-    toast('内层压缩包数量需为 ' + limit.min + ' 到 ' + limit.max + ' 之间的整数，已恢复原值');
+    toast('内层压缩包数量需为 ' + limit.min + ' 到 ' + limit.max + ' 之间的整数，已恢复原值', 'warning');
     return;
   }
   // 在事件发生时读取表单，避免等待上一次请求时把尚未输完的数字一并提交。
   const budget = $('set-nested-budget');
   if (!budget.validity.valid) {
     budget.value = budget.defaultValue;
-    toast('累计展开上限应为 0–1048576 MiB 的整数，已恢复原值');
+    toast('累计展开上限应为 0–1048576 MiB 的整数，已恢复原值', 'warning');
     return;
   }
   budget.defaultValue = budget.value;
@@ -1622,11 +1725,11 @@ function showGrantError(e) {
       e.msg || e.message || '未能完成授权，请刷新列表后重试';
   $('grant-status').textContent = message;
   if (/本次保留原包/.test(message)) showAlert('无法删除原始压缩包', message);
-  else toast(message);
+  else toast(message, authorizationCancelled(e) ? 'warning' : 'error');
 }
 
 async function withGrantControls(work) {
-  if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return false; }
+  if (grantBusy) { toast('正在处理目录授权，请稍后重试', 'info'); return false; }
   grantRefresh = null; // 作废在途的只读查询，迟到的结果或错误不能覆盖本次操作。
   grantBusy = true;
   updateGrantControls();
@@ -1691,7 +1794,13 @@ async function addGrant(shared) {
   const input = field.value.trim();
   let paths;
   if (input) {
-    const path = grantPath(input);
+    let path;
+    try { path = grantPath(input); }
+    catch (e) {
+      setFieldError(field, e.message);
+      throw e;
+    }
+    clearFieldError(field);
     await requestPath(path, shared);
     paths = [path];
   } else {
@@ -1712,11 +1821,20 @@ async function addGrant(shared) {
     throw Error('未确认目录授权。请确认输入的是文件夹，或刷新列表核对');
   }
   field.value = '';
-  toast('已更新目录授权');
+  clearFieldError(field);
+  toast('已更新目录授权', 'success');
 }
 $('grant-refresh').onclick = () => loadAuthorizations();
 $('grant-add').onclick = () => withGrantControls(() => addGrant(false));
 $('grant-shared').onclick = () => withGrantControls(() => addGrant(true));
+$('grant-path').onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    const primary = $('grant-add'), shared = $('grant-shared');
+    if (!primary.disabled) primary.click();
+    else if (!shared.disabled) shared.click();
+  }
+};
 
 async function verifyPaths(paths, action = 'verify') {
   const files = new Set();
@@ -1800,9 +1918,20 @@ async function ensureExtractAccess(paths, dest, remove) {
 }
 
 // —— 职责：列目录与日志/大小格式化 ——
+let listingBusy = false;
+let listAbort = null;
+function setOpenError(message = '') {
+  const el = $('open-error');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = !message;
+}
 function invalidateListing() {
   // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案
   listGuard.invalidate();
+  if (listAbort) { listAbort.abort?.(); listAbort = null; }
+  listingBusy = false;
+  setOpenError('');
   clearAutoStartPending();
   const hint = $('path-hint');
   if (hint && hint.dataset.source) delete hint.dataset.source;
@@ -1829,11 +1958,18 @@ async function doList(password, passwordEncoding) {
     ? (passwordEncoding || '')
     : cached.passwordEncoding;
   const seq = listGuard.next();
+  if (listAbort) listAbort.abort?.();
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  listAbort = ctrl;
+  listingBusy = true;
+  setOpenError('');
+  if (typeof clearFieldError === 'function') clearFieldError($('open-path'));
+  syncExtractMode();
   try {
     const result = await api('/api/list', 'POST', {
       path, paged: true, codepage: $('codepage').value,
       password: usePwd, passwordEncoding: useEnc
-    }, 60000);
+    }, 60000, ctrl?.signal || null);
     // 丢弃迟到请求，避免覆盖新包列表
     if (!listGuard.isCurrent(seq) || currentExtractPath() !== path) return;
     // 用输入框原值绑定（后端返回的是规范化路径）
@@ -1857,9 +1993,11 @@ async function doList(password, passwordEncoding) {
     consumeAutoStartAfterList(path, result);
   } catch (e) {
     if (!listGuard.isCurrent(seq) || currentExtractPath() !== path) return;
+    if (e.name === 'AbortError') return;
     if (e.needPassword) {
-      // 先清失效缓存再弹框，避免输错后无法重输
+      // 先清失效缓存再弹框，避免输错后无法重输；取消弹窗后页面仍保留原因
       clearSessionPassword();
+      setOpenError('需要密码：' + (e.message || '请输入解压密码'));
       askPassword(e.message, (pwd, encoding) => {
         if (listGuard.isCurrent(seq) && currentExtractPath() === path) doList(pwd, encoding);
         else clearAutoStartPending();
@@ -1876,9 +2014,17 @@ async function doList(password, passwordEncoding) {
       showAlert('无法打开', e.message + '。请选择压缩包文件。');
       listing = null;
       renderListing();
+      setOpenError(e.message + '。请选择压缩包文件。');
       return;
     }
-    toast('打开失败: ' + e.message);
+    toast('打开失败: ' + e.message, 'error');
+    setOpenError('打开失败: ' + e.message);
+  } finally {
+    if (listGuard.isCurrent(seq)) {
+      listingBusy = false;
+      if (listAbort === ctrl) listAbort = null;
+      syncExtractMode();
+    }
   }
 }
 
@@ -2103,7 +2249,7 @@ function makeTreeRow(node, depth, sel) {
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
   row.dataset.depth = depth;
-  row.style.paddingLeft = (6 + Math.min(7, depth) * 16) + 'px';
+  if (row.style.setProperty) row.style.setProperty('--depth', String(Math.min(12, depth)));
   // 缓存行内引用，避免勾选/展开时再 querySelector 整树
   if (!sel) { sel = document.createElement('input'); sel.type = 'checkbox'; }
   const emptyDir = node.folder && !node._leafTotal;
@@ -2180,7 +2326,12 @@ function paintTree() {
   if (start) fragment.append(spacer(start));
   for (let i = start; i < stop; i++) fragment.append(makeTreeRow(...flatRows[i]));
   if (stop < flatRows.length) fragment.append(spacer(flatRows.length - stop));
-  if (!flatRows.length) fragment.append('没有匹配的文件');
+  if (!flatRows.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty tree-empty';
+    empty.textContent = $('tree-search').value.trim() ? '没有匹配搜索条件的文件' : ($('tree-only').checked ? '当前没有已勾选的文件' : '包内没有可解压的文件');
+    fragment.appendChild(empty);
+  }
   fl.replaceChildren(fragment);
 }
 function renderTree(reset = false) {
@@ -2252,7 +2403,8 @@ function renderListing() {
   if (justOpened) {
     requestAnimationFrame(() => {
       const card = $('list-card');
-      if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (card && card.scrollIntoView) card.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' });
     });
   }
   const fmt = listing.format ? (' · ' + listing.format.toUpperCase()) : (listing.zip ? ' · ZIP' : '');
@@ -2331,17 +2483,30 @@ function pathDetails(path) {
   btn.className = 'ghost path-details';
   btn.textContent = '…';
   btn.title = '查看完整路径';
+  btn.setAttribute('aria-label', '查看完整路径：' + path);
   btn.onclick = () => showAlert(btn.title, path);
   return btn;
 }
 
-let searchDelay;
+let searchDelay, pageLoading = false;
+function syncPageControls(loading = pageLoading) {
+  const {offset = 0, entries = [], matched = 0} = listing || {};
+  $('page-prev').disabled = loading || !offset;
+  $('page-next').disabled = loading || offset + entries.length >= matched;
+  $('page-toggle').disabled = loading || !entries.length;
+}
 async function loadPage(offset) {
   const current = listing;
+  if (!current) return;
   const request = current.pageRequest = {};
   if (current.pageAbort) current.pageAbort.abort();
   const abort = current.pageAbort = new AbortController();
   const only = $('tree-only').checked;
+  pageLoading = true;
+  let rendered = false;
+  $('filelist').setAttribute('aria-busy', 'true');
+  $('page-range').textContent = '正在加载…';
+  syncPageControls(true);
   try {
     const page = await api('/api/list-page','POST',{
       path: current.path, listingId: current.listingId, offset,
@@ -2352,9 +2517,17 @@ async function loadPage(offset) {
     Object.assign(current, {entries:page.entries, offset:page.offset, matched:page.matched});
     drawPage();
     $('filelist').scrollTop = 0;
+    rendered = true;
   } catch (err) {
-    if (err.name === 'AbortError') return;
-    if (listing === current && request === current.pageRequest) showAlert('分页加载失败',err.message);
+    if (err.name !== 'AbortError' && listing === current && request === current.pageRequest) {
+      showAlert('分页加载失败', err.message + '。当前页内容已保留，可重试。');
+    }
+  } finally {
+    if (listing === current && request === current.pageRequest) {
+      pageLoading = false;
+      $('filelist').setAttribute('aria-busy', 'false');
+      if (rendered) syncPageControls(); else drawPage();
+    }
   }
 }
 function drawPage() {
@@ -2402,18 +2575,22 @@ function drawPage() {
     row.append(box,name,pathDetails(e.Path),size);
     frag.appendChild(row);
   }
+  if (!entries.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = '没有匹配的文件，可调整搜索词或关闭「只看已选」';
+    frag.appendChild(empty);
+  }
   fl.replaceChildren(frag);
-  toggle.disabled = !entries.length;
   toggle.onclick = () => {
     const check = !entries.every(chosen);
     for (const e of entries) change(e, check);
     drawPage();
     if ($('tree-only').checked) loadPage(offset);
   };
-  $('page-prev').disabled = !offset;
-  $('page-next').disabled = offset + entries.length >= matched;
-  $('page-prev').onclick = () => loadPage(offset - 200);
-  $('page-next').onclick = () => loadPage(offset + 200);
+  syncPageControls();
+  $('page-prev').onclick = () => { if (!pageLoading) loadPage(Math.max(0, offset - 200)); };
+  $('page-next').onclick = () => { if (!pageLoading) loadPage(offset + 200); };
   $('page-range').textContent = matched ? (offset + 1) + '–' + (offset + entries.length) + ' / ' + matched : '无匹配文件';
   update();
 }
@@ -2460,7 +2637,7 @@ async function loadSourceStats() {
     cacheSourceStats(items, list);
     renderSources();
   } catch (e) {
-    if (srcStatGuard.isCurrent(seq)) toast('无法读取文件大小：' + e.message);
+    if (srcStatGuard.isCurrent(seq)) toast('无法读取文件大小：' + e.message, 'warning');
   }
 }
 
@@ -2591,6 +2768,12 @@ function renderSources() {
 function syncArchiveButton() {
   const typed = !!($('src-path').value || '').trim();
   const btn = $('btn-archive');
+  if (typeof archiving !== 'undefined' && archiving) {
+    btn.textContent = '正在提交压缩…';
+    btn.disabled = true;
+    $('btn-add-src').disabled = true;
+    return;
+  }
   btn.disabled = !(sources.length > 0 || typed);
   if (sources.length) {
     const stats = sources.map(p => sourceStats[p]);
@@ -2601,7 +2784,8 @@ function syncArchiveButton() {
   } else {
     btn.textContent = '开始压缩';
   }
-  $('btn-add-src').disabled = !typed;
+  $('btn-add-src').disabled = !typed || (typeof addingSources !== 'undefined' && addingSources);
+  $('btn-add-src').textContent = (typeof addingSources !== 'undefined' && addingSources) ? '添加中…' : '添加';
 }
 
 function currentDir() {
@@ -2812,9 +2996,16 @@ function downloadConfig() {
     options[field.dataset.dl] = field.type === 'checkbox' ? field.checked :
       field.type === 'number' ? field.valueAsNumber : field.value;
   }
-  const source = $('download-source').value.trim();
-  return {source: source ? grantPath(source) : '',
-    dest: $('download-dest').value.trim() ? grantPath($('download-dest').value.trim()) : '',
+  const sourceInput = $('download-source'), destInput = $('download-dest');
+  const source = sourceInput.value.trim(), destRaw = destInput.value.trim();
+  let sourcePath = '', dest = '', firstInvalid = null;
+  try { sourcePath = source ? grantPath(source) : ''; }
+  catch (e) { setFieldError(sourceInput, e.message); firstInvalid ||= sourceInput; }
+  try { dest = destRaw ? grantPath(destRaw) : ''; }
+  catch (e) { setFieldError(destInput, e.message); firstInvalid ||= destInput; }
+  if (firstInvalid) { firstInvalid.focus(); throw Error('请修正监控目录或输出目录的路径格式'); }
+  return {source: sourcePath,
+    dest,
     providers: selectedDownloadProviders(), recursive: source ? $('download-recursive').checked : true,
     seedPolicy: $('download-seed-policy').value,
     followGlobal, deleteOriginal: $('download-delete').checked, options};
@@ -2877,9 +3068,11 @@ function editDownload(rule) {
   $('download-form-title').textContent = rule ? '编辑监控' : '添加监控';
   $('download-save').textContent = rule ? '保存修改' : '保存并启用';
   for (const id of ['download-source-status','download-dest-status','download-form-error']) $(id).textContent = '';
+  clearFieldError($('download-source'));
+  clearFieldError($('download-dest'));
+  $('download-form').hidden = false;
   applyProviderAvailability();
   syncDownloadOptions();
-  $('download-form').hidden = false;
   const first = Object.keys(downloadNames).map(key => $('download-provider-' + key)).find(box => !box.disabled);
   (first || $('download-source')).focus();
 }
@@ -3016,6 +3209,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       function add(label, click, disabled = false, title = '') {
         const b = document.createElement('button');
         b.className = 'ghost';
+        b.type = 'button';
         b.textContent = label;
         b.disabled = disabled;
         if (title) b.title = title;
@@ -3059,7 +3253,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
 
 async function refreshDownloads(request = {action:'list'}, rule) {
   if (downloadBusy) {
-    if (request.action !== 'interval') toast('正在处理上一个下载操作，请稍候');
+    if (request.action !== 'interval') toast('正在处理上一个下载操作，请稍候', 'info');
     else {
       $('download-interval').value = Number(downloadStatus?.checkInterval) || 3;
       toast('正在保存中，请稍候再试', 'info');
@@ -3071,11 +3265,21 @@ async function refreshDownloads(request = {action:'list'}, rule) {
   panel.setAttribute('aria-busy','true');
   const notice = $('download-notice');
   const action = request.action;
+  const busyText = {save:'正在确认目录权限并保存…', authorize:'正在获取授权链接…', connect:'正在验证授权码…',
+    probe:'正在检测下载器连接…', history:'正在读取历史下载…', disconnect:'正在断开连接…'};
   const quietAction = ['resume','check','pause','remove','move'].includes(action);
-  if (action !== 'probe' && action !== 'interval' && !quietAction) {
-    notice.textContent = '';
+  const controlIds = action === 'interval' ? ['download-interval'] :
+    action === 'probe' ? ['download-auth', 'download-test-' + request.provider] :
+      action === 'save' ? ['download-save'] :
+        action === 'authorize' ? ['download-auth'] :
+          action === 'connect' ? ['download-connect'] : [];
+  const controls = controlIds.map(id => $(id)).filter(Boolean);
+  for (const control of controls) control.disabled = true;
+  if (action !== 'probe' && action !== 'interval') {
     notice.classList.remove('download-error');
+    if (!quietAction) notice.textContent = busyText[action] || '正在处理…';
   }
+  // 规则按钮由 refreshDownloads 入口的 downloadBusy 互斥拦截，避免误改「上移/下移」的边界禁用态。
   try {
     if (action === 'save') {
       const config = downloadConfig();
@@ -3112,11 +3316,13 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       }
       $('download-url').href = url.href;
       $('download-login').hidden = false;
+      notice.textContent = '授权页已生成，请在新窗口完成授权后粘贴一次性授权码。';
       return;
     }
     if (action === 'connect' || action === 'disconnect') {
       hideDownloadLogin();
       $('download-report').textContent = '';
+      if (action === 'connect') { notice.textContent = '飞牛账号授权已完成。'; notice.classList.remove('download-error'); }
     }
     if (action === 'save' || (action === 'remove' && request.id === editingDownload)) {
       $('download-form').hidden = true;
@@ -3139,8 +3345,9 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       notice.textContent = '';
       notice.classList.remove('download-error');
       $('download-form-error').textContent = e.message;
+      if (e.message === '配置已变化，请重新保存') toast(e.message, 'warning');
     } else if (quietAction) {
-      toast(e.message);
+      toast(e.message, 'warning');
     } else {
       notice.textContent = e.message;
       notice.classList.add('download-error');
@@ -3159,11 +3366,13 @@ async function refreshDownloads(request = {action:'list'}, rule) {
   } finally {
     downloadBusy = false;
     panel.removeAttribute('aria-busy');
+    for (const control of controls) control.disabled = false;
   }
 }
 
 for (const name of ['source','dest']) {
   $('download-' + name).oninput = () => {
+    clearFieldError($('download-' + name));
     $('download-' + name + '-status').textContent = '';
     syncDownloadOptions();
   };
@@ -3240,8 +3449,13 @@ $('download-connect').onclick = () => {
   const code = $('download-code').value.trim();
   if (!code) { setFieldError($('download-code'), '请先粘贴授权页给出的一次性授权码'); $('download-code').focus(); return toast('请先粘贴一次性授权码', 'error'); }
   clearFieldError($('download-code'));
-  $('download-code').value = '';
   refreshDownloads({action:'connect',code});
+};
+$('download-code').onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!$('download-connect').disabled) $('download-connect').click();
+  }
 };
 $('download-logout').onclick = () => showConfirm('断开后停止查询下载器，保留监控配置；可在飞牛授权管理中撤销设备授权。',
   () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开', danger: true });
@@ -3363,7 +3577,7 @@ function renderNestedDetails(row, j) {
         renderNestedDetails(row, r.job);
         const details = row.querySelector('.nested-details');
         if (details) details.open = true;
-      } catch (e) { toast(e.message); }
+      } catch (e) { btn.disabled = false; btn.textContent = '重新加载内层明细'; toast('读取内层明细失败: ' + e.message, 'error'); }
     };
     row.querySelector('.task-detail').after(btn);
     return;
@@ -3397,7 +3611,7 @@ function renderNestedDetails(row, j) {
           startMonitor();
         } catch (e) {
           retry.disabled = false;
-          toast('无法重试 ' + e.message);
+          toast('无法重试 ' + e.message, 'error');
         }
       };
       line.appendChild(retry);
@@ -3424,43 +3638,57 @@ const TASK_ACTIONS = {
       if (btn) btn.disabled = true;
       try {
         const r = await api('/api/job-retry', 'POST', { id: j.id });
-        toast(r && r.id ? '任务已重新提交' : '无法重试该任务');
+        toast(r && r.id ? '任务已重新提交' : '无法重试该任务', r && r.id ? 'success' : 'warning');
         startMonitor();
-        refreshTasks();
+        await refreshTasks();
       } catch (e) {
+        toast('重试失败: ' + e.message, 'error');
+      } finally {
         if (btn) btn.disabled = false;
-        toast('重试失败: ' + e.message);
       }
     },
   },
   stop: {
     cls: 'ghost danger task-stop', text: '停止任务',
-    onclick: j => async () => {
-      try {
-        const r = await api('/api/cancel', 'POST', { id: j.id });
-        toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
-        refreshTasks();
-      } catch (e) { toast('停止失败: ' + e.message); }
+    onclick: j => {
+      let stopping = false;
+      return async ev => {
+        const btn = ev?.currentTarget;
+        if (stopping) return;
+        stopping = true;
+        if (btn) { btn.disabled = true; btn.textContent = '停止中…'; }
+        try {
+          const r = await api('/api/cancel', 'POST', { id: j.id });
+          toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束', r && r.cancelled ? 'success' : 'info');
+          await refreshTasks();
+        } catch (e) { toast('停止失败: ' + e.message, 'error'); }
+        finally {
+          stopping = false;
+          if (btn) { btn.disabled = false; btn.textContent = '停止任务'; }
+        }
+      };
     },
   },
   remove: {
     cls: 'ghost danger task-remove', text: '删除记录',
     onclick: j => async (ev) => {
       const btn = ev && ev.currentTarget;
+      if (btn?.disabled) return;
       if (btn) btn.disabled = true;
-      if (!j.done) {
-        // 进行中的任务：先确认，删除记录会同时停止任务。
-        const ok = await confirmDialog('任务尚未结束，删除记录将停止该任务，是否继续？',
-          { title: '删除任务记录', action: '停止并删除', danger: true });
-        if (!ok) { if (btn) btn.disabled = false; return; }
-      }
       try {
+        if (!j.done) {
+          // 进行中的任务：先确认，删除记录会同时停止任务。
+          const ok = await confirmDialog('任务尚未结束，删除记录将停止该任务，是否继续？',
+            { title: '删除任务记录', action: '停止并删除', danger: true });
+          if (!ok) return;
+        }
         const r = await api('/api/job-delete', 'POST', { id: j.id });
-        toast(r && r.removed ? '记录已删除' : '已请求停止，任务结束后自动移除记录');
-        refreshTasks();
+        toast(r && r.removed ? '记录已删除' : '已请求停止，任务结束后自动移除记录', 'success');
+        await refreshTasks();
       } catch (e) {
+        toast('删除失败: ' + e.message, 'error');
+      } finally {
         if (btn) btn.disabled = false;
-        toast('删除失败: ' + e.message);
       }
     },
   },
@@ -3521,6 +3749,11 @@ function taskRow(j, expanded) {
 
   const bar = document.createElement('div');
   bar.className = 'progress task-bar';
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-label', (j.title || '任务') + ' 进度');
+  bar.setAttribute('aria-valuemin', '0');
+  bar.setAttribute('aria-valuemax', '100');
+  bar.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, Math.round(j.progress || 0)))));
   const fill = document.createElement('div');
   fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
   fill.style.width = (j.progress || 0) + '%';
@@ -3578,10 +3811,13 @@ function taskRow(j, expanded) {
   if (canRetryFailed(j)) actions.appendChild(makeTaskAction('retryFailed', j));
   if (j.queued && !j.done) {
     const first = document.createElement('button');
-    first.className = 'ghost task-first'; first.textContent = '优先执行';
+    first.className = 'ghost task-first'; first.type = 'button'; first.textContent = '优先执行';
     first.onclick = async () => {
-      try { const r = await api('/api/prioritize','POST',{id:j.id}); toast(r.moved ? '已移至队首' : '任务已启动'); }
-      catch(e) { toast(e.message); }
+      if (first.disabled) return;
+      first.disabled = true;
+      try { const r = await api('/api/prioritize','POST',{id:j.id}); toast(r.moved ? '已移至队首' : '任务已启动', 'success'); await refreshTasks(); }
+      catch(e) { toast('调整顺序失败: ' + e.message, 'error'); }
+      finally { first.disabled = false; }
     };
     actions.appendChild(first);
   }
@@ -3610,6 +3846,8 @@ function updateTaskRow(row, j) {
     fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
     fill.style.width = (j.progress || 0) + '%';
   }
+  const progressBar = row.querySelector('.progress');
+  if (progressBar?.setAttribute) progressBar.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, Math.round(j.progress || 0)))));
   const meta = row.querySelector('.task-meta');
   if (meta) {
     const t = taskMetaText(j);
@@ -3645,14 +3883,19 @@ function updateTaskRow(row, j) {
 
 const taskLogFetchAt = new WeakMap();
 const taskLogText = new WeakMap();
+const taskLogSeq = new WeakMap();
+const taskLogErrorAt = new WeakMap();
 async function loadTaskLog(row, id) {
-  if (row.dataset.loading) return;
+  if (row.dataset.loading || row.isConnected === false) return;
   const now = Date.now();
   if (now - (taskLogFetchAt.get(row) || 0) < 1500) return;
   taskLogFetchAt.set(row, now);
+  const seq = (taskLogSeq.get(row) || 0) + 1;
+  taskLogSeq.set(row, seq);
   row.dataset.loading = '1';
   try {
     const r = await api('/api/job/log?id=' + encodeURIComponent(id));
+    if (taskLogSeq.get(row) !== seq || row.isConnected === false) return;
     const pre = row.querySelector('.task-console');
     const text = jobLogText(r);
     if (taskLogText.get(row) === text) return;
@@ -3660,8 +3903,14 @@ async function loadTaskLog(row, id) {
     const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
     pre.textContent = text;
     if (follow) pre.scrollTop = pre.scrollHeight;
-  } catch (e) { toast(e.message); }
-  finally { delete row.dataset.loading; }
+  } catch (e) {
+    if (taskLogSeq.get(row) === seq && now - (taskLogErrorAt.get(row) || 0) > 10000) {
+      taskLogErrorAt.set(row, now);
+      toast('读取任务输出失败: ' + e.message, 'warning');
+    }
+  } finally {
+    if (taskLogSeq.get(row) === seq) delete row.dataset.loading;
+  }
 }
 
 const historyRows = new Map();
@@ -3701,6 +3950,8 @@ function drawTaskList(list, jobs) {
       const key = 'batch-' + id;
       const btn = elements.get(key) || document.createElement('button');
       btn.className = 'ghost batch-group';
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', String(!collapsedBatches.has(id)));
       btn.textContent = '批次 ' + id.slice(-5) +
         ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length +
         (collapsedBatches.has(id) ? ' · 展开' : ' · 收起');
@@ -3748,6 +3999,12 @@ function drawTaskList(list, jobs) {
     }
   }
   for (const row of elements.values()) row.remove();
+  const empty = $('tasks-empty');
+  if (empty) {
+    empty.hidden = list.children.length > 0;
+    empty.textContent = jobs.length ? '当前筛选条件下没有任务，可切换上方筛选查看其他任务。' :
+      '还没有任务。开始解压或压缩后，进度会显示在这里。';
+  }
 }
 $('task-filter').onchange = () => refreshTasks();
 $('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
@@ -3962,7 +4219,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
       }, passwordModeForEndpoint(endpoint), () => toast('已取消，本次任务未提交'));
       return null;
     }
-    toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')));
+    toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')), 'error');
     return null;
   }
 }
@@ -4004,7 +4261,7 @@ async function loadRecoveries(notify = false) {
       list.appendChild(btn);
     }
     if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
-  } catch (e) { if (!notify) toast('无法检查待恢复文件 ' + e.message); }
+  } catch (e) { toast('无法检查待恢复文件: ' + e.message, 'warning'); }
 }
 
 // —— 职责：解压/压缩表单、格式选项与卷预设 ——
@@ -4017,6 +4274,7 @@ function onceOptions() {
 }
 let extracting = false;
 let archiving = false;
+let openingArchive = false;
 async function startExtractNow(automatic = false) {
   if (extracting || batchExtracting) {
     if (automatic) { setAutoStartPending(currentExtractPath()); toast('当前有任务进行中，请稍后手动开始'); }
@@ -4156,21 +4414,27 @@ function syncExtractMode() {
   // 「打开」只服务单个包：手输路径有内容，或已选列表恰好一个包；多选时走下方「批量解压」
   const canOpen = typedN > 0 || pickedN === 1;
   if (btn) {
-    btn.textContent = '打开';
-    btn.disabled = !canOpen || extracting || batchExtracting;
+    const busy = listingBusy || openingArchive;
+    btn.textContent = busy ? '正在打开…' : '打开';
+    btn.disabled = !canOpen || busy || extracting || batchExtracting;
     btn.title = !canOpen && pickedN >= 2 ? '已选多个包，请在下方点「批量解压」' : '';
   }
   if (exBtn) {
-    const empty = listing?.paged ? listing.empty : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
+    const pagedChosen = listing?.paged ? (listing.exclude ? (listing.fileCount || 0) - listing.selected.size : listing.selected.size) : 0;
+    const empty = listing?.paged ? (listing.empty || !pagedChosen) : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
     let label = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
     if (n >= 2) {
       const sizes = extractSelection().map(p => sourceStats[p]);
       const known = sizes.every(st => st && !st.error);
       label += '(' + n + ' 个包' + (known ? ' · ' + humanSize(sizes.reduce((a, st) => a + (st.size || 0), 0)) : '') + ')';
     } else if (n === 1 && !empty && listing) {
-      const size = selectedExtractBytes();
-      const count = listing.selectAll ? ((treeRoot && treeRoot._leafTotal) || listing.count) : 1;
-      label += '(' + count + ' 项' + (size ? ' · ' + humanSize(size) : '') + ')';
+      if (listing.paged) {
+        label = (listing.selectAll && !listing.exclude ? '解压全部' : '解压所选') + '(' + pagedChosen + ' 项' + (listing.selectedBytes ? ' · ' + humanSize(listing.selectedBytes) : '') + ')';
+      } else {
+        const size = selectedExtractBytes();
+        const count = listing.selectAll ? ((treeRoot && treeRoot._leafTotal) || listing.count) : listing.selected.size;
+        label += '(' + count + ' 项' + (size ? ' · ' + humanSize(size) : '') + ')';
+      }
     }
     exBtn.textContent = label;
     const ready = n === 1 && listing?.path === currentExtractPath() && (listing.paged || listing.entries?.length);
@@ -4182,23 +4446,29 @@ function syncExtractMode() {
       : '文件路径';
   }
 }
-function onExtractPrimary() {
+async function onExtractPrimary() {
+  if (openingArchive || listingBusy) return;
   const paths = extractSelection();
-  if (!paths.length) { toast('请先选择要解压的压缩包'); return; }
+  if (!paths.length) { toast('请先选择要解压的压缩包', 'warning'); return; }
   if (paths.length >= 2 && !extractTyped().length) {
-    toast('已在批量模式，请在下方点击「批量解压」开始');
+    toast('已在批量模式，请在下方点击「批量解压」开始', 'info');
     return;
   }
-  if (cfg?.canRequestAccess) {
-    const seq = listGuard.next();
-    return ensureAccess({files:[paths[0]]}).then(ok => {
+  openingArchive = true;
+  syncExtractMode();
+  try {
+    if (cfg?.canRequestAccess) {
+      const seq = listGuard.next();
+      const ok = await ensureAccess({files:[paths[0]]});
       if (!ok || !listGuard.isCurrent(seq) || currentExtractPath() !== paths[0]) return;
       extractStatKey = '';
       loadExtractStats();
-      return doList();
-    });
+    }
+    await doList();
+  } finally {
+    openingArchive = false;
+    syncExtractMode();
   }
-  doList();
 }
 
 
@@ -4226,7 +4496,7 @@ async function onBatchExtract() {
   const cachedEnc = cachedPwd ? sessionPasswordEncoding : '';
   batchExtracting = true; syncExtractMode();
   try {
-    if (paths.length > 200) { toast('单批最多 200 个压缩包'); return; }
+    if (paths.length > 200) { toast('单批最多 200 个压缩包', 'warning'); return; }
     const options = onceOptions();
     const dest = $('extract-dest').value.trim();
     if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest,
@@ -4242,13 +4512,20 @@ async function onBatchExtract() {
     try {
       pre = {needPassword:false,wrongPassword:[],splitVolumes:[]};
       const cancel = $('precheck-cancel');
-      let cancelled = false;
+      let cancelled = false, failed = false, doneParts = 0;
+      const precheckCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       cancel.hidden = false;
+      cancel.disabled = false;
+      cancel.textContent = '取消预检';
+      cancel.removeAttribute?.('title');
       const id = Date.now() + '-' + Math.random();
       cancel.onclick = () => {
+        if (cancelled || failed) return;
         cancelled = true;
+        cancel.disabled = true;
         cancel.textContent = '正在取消…';
-        api('/api/cancel-precheck','POST',{id}).catch(() => toast('当前预检结束后停止'));
+        precheckCtrl?.abort();
+        api('/api/cancel-precheck','POST',{id}).catch(() => toast('预检接口未确认取消，将在当前批次结束后停止', 'warning'));
       };
       try {
         const parts = [];
@@ -4257,24 +4534,45 @@ async function onBatchExtract() {
         let next = 0;
         // 与服务端单账号同步请求上限 4 对齐，分批并发但合并结果时保持顺序。
         const worker = async () => {
-          while (!cancelled && next < parts.length) {
+          while (!cancelled && !failed && next < parts.length) {
             const idx = next++;
             const part = parts[idx];
-            cancel.textContent = '取消预检 · ' + (idx * 4 + 1) + '–' + (idx * 4 + part.length) + ' / ' + paths.length;
-            cancel.title = part.join('\n');
-            results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id});
+            try {
+              results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id}, 30000, precheckCtrl?.signal || null);
+            } catch (err) {
+              if (cancelled) return;
+              // 单批需要密码不应中断其余批次，汇总后统一询问一次。
+              if (err.needPassword) {
+                results[idx] = {needPassword:true, wrongPassword:[], splitVolumes:[]};
+              } else {
+                failed = true;
+                precheckCtrl?.abort();
+                throw err;
+              }
+            }
+            doneParts++;
+            if (!cancelled && !failed) {
+              cancel.textContent = '取消预检 · ' + Math.round(doneParts / parts.length * 100) + '%';
+              cancel.title = '已完成 ' + doneParts + ' / ' + parts.length + ' 批';
+            }
           }
         };
         await Promise.all(Array.from({ length: Math.min(4, parts.length) }, worker));
-        if (cancelled) { toast('已取消预检'); return; }
+        if (cancelled) { toast('已取消预检', 'info'); return; }
         for (const r of results) {
+          if (!r) continue;
           pre.needPassword ||= !!r.needPassword;
           pre.wrongPassword.push(...(r.wrongPassword || []));
           pre.splitVolumes.push(...(r.splitVolumes || []));
         }
-      } finally { cancel.hidden = true; cancel.onclick = null; }
+      } finally {
+        cancel.hidden = true;
+        cancel.disabled = false;
+        cancel.onclick = null;
+        cancel.textContent = '取消预检';
+        cancel.removeAttribute?.('title');
+      }
     } catch (e) {
-      // 兼容后端把 needPassword 放 ok:false 响应的写法
       if (e.needPassword) { pre = pre || { needPassword:false, wrongPassword:[], splitVolumes:[] }; pre.needPassword = true; }
       else { showAlert('批量解压预检失败', e.message); return; }
     }
@@ -4346,13 +4644,23 @@ async function onBatchExtract() {
     syncExtractMode();
   }
 }
+let addingSources = false;
 async function addSourcesFromInput() {
+  if (addingSources) return;
   const input = $('src-path').value;
   const vals = normalizePathList(input);
-  if (!vals.length) return;
-  if (cfg?.canRequestAccess && (!await ensureAccess({sources:vals}) || input !== $('src-path').value)) return;
-  sources = mergePaths(sources, vals);
-  $('src-path').value = ''; refreshSources();
+  if (!vals.length) { toast('请先输入文件或文件夹路径', 'warning'); return; }
+  addingSources = true;
+  syncArchiveButton();
+  try {
+    if (cfg?.canRequestAccess && (!await ensureAccess({sources:vals}) || input !== $('src-path').value)) return;
+    sources = mergePaths(sources, vals);
+    $('src-path').value = ''; refreshSources();
+    clearFieldError($('src-path'));
+  } finally {
+    addingSources = false;
+    syncArchiveButton();
+  }
 }
 $('btn-add-src').onclick = addSourcesFromInput;
 $('src-path').addEventListener('keydown', (e) => {
@@ -4369,7 +4677,7 @@ $('volume').onchange = () => {
     $('volume').value = '0';
     $('volume-size').value = '';
     applyVolumePreset();
-    toast('加密 ZIP 不支持分卷；如需分卷请先清除密码或改用 7z');
+    toast('加密 ZIP 不支持分卷；如需分卷请先清除密码或改用 7z', 'warning');
     return;
   }
   syncArchiveFormatOptions();
@@ -4499,7 +4807,7 @@ function syncArchiveFormatOptions(opts) {
   const { notes, legacyCp, zip } = resetInvalidArchiveOptions(fmtCaps);
   const caps = capabilities();
   applyArchiveOptionWidgets(caps, archiveOptionTitles(fmt, fmtCaps, legacyCp, zip));
-  if (notes.length && !quiet) toast(notes.join('；'));
+  if (notes.length && !quiet) toast(notes.join('；'), 'warning');
   return caps;
 }
 function syncArchivePwdButton() {
@@ -4563,7 +4871,7 @@ $('btn-archive').onclick = async () => {
       }
       const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
       if (allSources.length > 1 || anyDir) {
-        toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);
+        toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt, 'warning');
         return;
       }
     }
@@ -4601,32 +4909,45 @@ $('btn-archive').onclick = async () => {
     syncArchiveButton();   // 期间来源可能被删光，按当前状态重算启用
   }
 };
+let clearingTasks = false;
 $('btn-clear-tasks').onclick = async () => {
+  if (clearingTasks) return;
+  clearingTasks = true;
+  $('btn-clear-tasks').disabled = true;
   try {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
-    if (!ids?.length) { toast('没有可清除的已结束任务'); return; }
+    if (!ids?.length) { toast('没有可清除的已结束任务', 'info'); return; }
     if (!(await confirmDialog('清除 ' + ids.length + ' 条已结束任务记录？待处理任务和磁盘文件将保留。',
       { title: '清除已结束任务', action: '清除', danger: true }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
     refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录', 'success');
   }
   catch (e) { toast('清除失败: ' + e.message, 'error'); }
+  finally { clearingTasks = false; $('btn-clear-tasks').disabled = false; }
 };
 if ($('parallel-limit').dataset && !$('parallel-limit').dataset.confirmedValue)
   $('parallel-limit').dataset.confirmedValue = $('parallel-limit').value;
+let parallelSaving = false;
 $('parallel-limit').onchange = async () => {
   const sel = $('parallel-limit');
   const oldValue = sel.dataset.confirmedValue || sel.value;
   const nextValue = sel.value;
+  if (parallelSaving) { sel.value = oldValue; toast('并行任务数正在保存，请稍候', 'info'); return; }
+  parallelSaving = true;
+  sel.disabled = true;
+  sel.title = '正在保存全局并行任务数…';
   try {
     const n = Number(nextValue);
     await api('/api/parallel', 'POST', { action: 'set', max: n });
     sel.dataset.confirmedValue = nextValue;
     toast('并行任务数已设为 ' + n, 'success');
-    refreshTasks();
   } catch (e) {
     sel.value = oldValue;
     toast('设置失败: ' + e.message, 'error');
+  } finally {
+    parallelSaving = false;
+    sel.disabled = cfg?.canSetParallel === false;
+    sel.title = sel.disabled ? '只有飞牛管理员可以修改全局并发' : '';
     refreshTasks();
   }
 };
@@ -4743,13 +5064,11 @@ function refreshBrowseRows() {
     const on = browseSelection.has(path);
     if (on === b.classList.contains('selected')) continue;
     b.classList.toggle('selected', on);
+    if (b.classList.contains('browse-file')) b.setAttribute('aria-pressed', String(on));
     const mark = b.querySelector('.browse-check');
     if (mark) {
       mark.textContent = on ? '已选' : '未选';
-      mark.setAttribute('aria-checked', on ? 'true' : 'false');
-    }
-    else if (b.classList.contains('browse-file')) {
-      b.textContent = (on ? '已选 · ' : '未选 · ') + b.dataset.browseName;
+      if (mark.getAttribute('role') === 'checkbox') mark.setAttribute('aria-checked', on ? 'true' : 'false');
     }
   }
 }
@@ -4785,12 +5104,14 @@ async function openBrowser(target, startPath, multi, isDir) {
   $('browse-hint').hidden = !browseMulti || browseDirOnly;
   $('browse-current-folder').hidden = !browseMulti;
   $('browse-ok').textContent = browseMulti ? '添加所选' : '选择此路径';
+  $('browse-ok').disabled = false;
+  browseModalSeq++;
   // 起点取首段路径的父目录，别整串按 / 切
   const first = target.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/)[0].trim();
   browsePath = (startPath || (first ? first.split('/').slice(0, -1).join('/') : '') || (cfg && cfg.home) || '');
   renderPickedPaths();
   renderBrowseRoots();
-  openModal('browse-modal', '#browse-path');
+  openModal('browse-modal', '#browse-modal .modal-box');
   // 快捷根目录只在内置浏览器中使用。慢速 ACL 查询不阻塞首屏或当前目录。
   if (cfg?.deferBrowseRoots) {
     cfg.browseRoots = [];
@@ -4812,8 +5133,9 @@ async function openBrowser(target, startPath, multi, isDir) {
   }
   await renderBrowser(browsePath);
 }
-let searchTimer;
+let searchTimer, browseModalSeq = 0;
 async function renderBrowser(path, offset=0, query='') {
+  $('browse-list').setAttribute('aria-busy', 'true');
   if (offset > 0) {
     const liveQuery = ($('browse-search').value || '').trim();
     // 防抖未落定时先按实时关键词查首屏，避免旧 offset 与旧关键词混用
@@ -4829,7 +5151,12 @@ async function renderBrowser(path, offset=0, query='') {
     searchTimer = null;
   }
   const seq = browseGuard.next();
-  if (!offset) $('browse-list').textContent = '加载中…';
+  if (!offset) {
+    const loading = document.createElement('p');
+    loading.className = 'empty browse-loading';
+    loading.textContent = '正在加载目录…';
+    $('browse-list').replaceChildren(loading);
+  }
   try {
     const r = await api('/api/browse', 'POST', { path: path || '', offset, limit: 120, query, dirsOnly:browseDirOnly });
     if (!browseGuard.isCurrent(seq)) return;  // 丢弃乱序回包，只渲染最后一次点击的目录
@@ -4901,7 +5228,8 @@ async function renderBrowser(path, offset=0, query='') {
           openDir.type = 'button';
           openDir.className = 'browse-open';
           openDir.textContent = e.name;
-          openDir.onclick = (ev) => { ev.stopPropagation(); renderBrowser(e.path); };
+          openDir.onclick = (ev) => { ev.stopPropagation(); renderBrowser(e.path, 0, ''); };
+          b.onclick = toggle;
           b.appendChild(mark);
           b.appendChild(openDir);
         } else {
@@ -4913,7 +5241,15 @@ async function renderBrowser(path, offset=0, query='') {
         const chosen = browseSelection.has(e.path);
         b.classList.add('browse-file');
         if (chosen) b.classList.add('selected');
-        b.textContent = (chosen ? '已选 · ' : '未选 · ') + e.name;
+        b.setAttribute('aria-pressed', String(chosen));
+        const mark = document.createElement('span');
+        mark.className = 'browse-check';
+        mark.setAttribute('aria-hidden', 'true');
+        mark.textContent = chosen ? '已选' : '未选';
+        const label = document.createElement('span');
+        label.className = 'browse-file-name';
+        label.textContent = e.name;
+        b.append(mark, label);
         b.onclick = () => {
           if (browseMulti) {
             if (browseSelection.has(e.path)) browseSelection.delete(e.path);
@@ -4945,14 +5281,16 @@ async function renderBrowser(path, offset=0, query='') {
     const list = $('browse-list');
     if (!offset) {
       list.innerHTML = '';
-      const p = document.createElement('p'); p.className = 'empty'; p.textContent = err.message;
+      const p = document.createElement('p'); p.className = 'empty'; p.textContent = '无法打开目录：' + err.message;
       list.appendChild(p);
     } else {
       // 分页失败保留已加载行与勾选态，仅恢复“加载更多”供重试
       const more = list.querySelector('.browse-next');
       if (more) { more.disabled = false; more.textContent = '重试加载'; }
-      toast(err.message || '加载更多失败，请重试', 'warning');
+      toast('加载目录失败: ' + (err.message || '请重试'), 'error');
     }
+  } finally {
+    if (browseGuard.isCurrent(seq)) $('browse-list').setAttribute('aria-busy', 'false');
   }
 }
 $('btn-browse-current-folder').onclick = () => {
@@ -4963,58 +5301,86 @@ $('btn-browse-current-folder').onclick = () => {
   refreshBrowseRows();
 };
 function closeBrowseModal() {
+  browseModalSeq++;
   clearTimeout(searchTimer);
   browseGuard.invalidate();
   closeModal('browse-modal'); browseTarget = null; browseDirOnly = false; browseSelection.clear();
 }
+let browseSubmitting = false;
 $('browse-cancel').onclick = closeBrowseModal;
 $('browse-ok').onclick = async () => {
+  if (!browseTarget || browseSubmitting) return;
+  const targetEl = browseTarget, seq = browseModalSeq;
   const typed = $('browse-path').value.trim();
-  if (browseDirOnly && ['download-source','download-dest'].includes(browseTarget?.id)) {
-    const target = browseTarget, path = typed || browsePath;
-    closeBrowseModal();
-    await pickDownloadDirectory(target, path);
-    return;
-  }
-  if (browseMulti) {
-    
-    if (typed && typed !== browsePath) {
-      for (const p of normalizePathList(typed)) {
-        browseSelection.add(p);
-      }
+  const label = browseMulti ? '添加所选' : '选择此路径';
+  browseSubmitting = true;
+  $('browse-ok').disabled = true;
+  $('browse-ok').textContent = '正在确认…';
+  try {
+    if (browseDirOnly && ['download-source','download-dest'].includes(targetEl.id)) {
+      const path = typed || browsePath;
+      closeBrowseModal();
+      await pickDownloadDirectory(targetEl, path);
+      return;
     }
-    const picked = [...browseSelection];
-    if (picked.length) {
-      // 内置浏览器写回路径不走原生选择器，须在此补齐授权，避免后续流程才发现无权访问。
+    if (browseMulti) {
+      if (typed && typed !== browsePath) {
+        for (const p of normalizePathList(typed)) browseSelection.add(p);
+        refreshBrowseRows();
+      }
+      const picked = [...browseSelection];
+      if (!picked.length) { toast('请先勾选或输入要添加的路径', 'info'); return; }
+      // 内置浏览器写回路径不走原生选择器，须在此补齐授权；失败时保留选择器和已选项。
       if (cfg?.canRequestAccess && !await ensureAccess(
-          browseTarget === $('src-path') ? {sources: picked} : {files: picked})) {
-        closeBrowseModal();
+          targetEl === $('src-path') ? {sources: picked} : {files: picked})) {
+        toast('未取得所选路径的访问权限，选择器已保持打开，可调整后重试', 'warning');
         return;
       }
-      if (browseTarget === $('src-path')) {
-
+      if (browseTarget !== targetEl || seq !== browseModalSeq) return;
+      if (targetEl === $('src-path')) {
         sources = mergePaths(sources, picked);
-        browseTarget.value = '';
+        targetEl.value = '';
         refreshSources();
-      } else if (browseTarget === $('open-path')) {
+      } else if (targetEl === $('open-path')) {
         // 与压缩页一致：选中的包进 chip（显示文件名），输入框不堆路径
         addExtractPicked(picked);
-        browseTarget.value = '';
+        targetEl.value = '';
         invalidateListing();
-      } else if (browseTarget) {
-        const existing = browseTarget.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
-        browseTarget.value = [...new Set([...existing, ...picked])].join(', ');
+      } else {
+        const existing = targetEl.value.split(/\r?\n|,\s*(?=\/vol\d+\/)/).map(s => s.trim()).filter(Boolean);
+        targetEl.value = [...new Set([...existing, ...picked])].join(', ');
+        targetEl.dispatchEvent(new Event('input', {bubbles:true}));
       }
+    } else {
+      // 选中项优先于路径栏（路径栏仅手输兜底）
+      const chosen = !browseDirOnly && browseSelection.size === 1 ? [...browseSelection][0] : null;
+      const value = chosen || typed || browsePath;
+      if (!value) { toast('请先选择或输入路径', 'info'); return; }
+      targetEl.value = value;
+      targetEl.dispatchEvent(new Event('input', {bubbles:true}));
+      if (targetEl === $('open-path')) invalidateListing();
     }
-  } else if (browseTarget) {
-    // 选中项优先于路径栏（路径栏仅手输兜底）
-    const chosen = !browseDirOnly && browseSelection.size === 1 ? [...browseSelection][0] : null;
-    browseTarget.value = chosen || typed || browsePath;
+    closeBrowseModal();
+  } catch (e) {
+    toast('路径确认失败: ' + e.message, 'error');
+  } finally {
+    browseSubmitting = false;
+    if (seq === browseModalSeq) {
+      $('browse-ok').disabled = false;
+      $('browse-ok').textContent = label;
+    }
   }
-  // 单选/多选写回后都刷新展示，勿只对单选生效
-  if (browseTarget === $('open-path') && !browseMulti) invalidateListing();
-  if (browseTarget && !browseMulti) browseTarget.dispatchEvent(new Event('input',{bubbles:true}));
-  closeBrowseModal();
+};
+$('browse-path').onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    const next = $('browse-path').value.trim();
+    if (next) {
+      browseSelection.clear();
+      refreshBrowseRows();
+      renderBrowser(next, 0, '');
+    }
+  }
 };
 
 for (const [btnId, target, isDir, multi] of [
@@ -5061,8 +5427,8 @@ function updateDestination() {
   const home = $('extract-dest').value.trim() || parentPath(src);
   const root = treeRoot?.children.size === 1 ? treeRoot.children.values().next().value : null;
   const name = listing?.outputRoot || (root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, ''));
-  $('target-preview').textContent = batch ? '分别按包名或顶层文件夹输出' :
-    '预计输出　' + home.replace(/\/$/, '') + '/' + name;
+  $('target-preview').textContent = !src && !batch ? '' : batch ? '预计输出：分别按包名或顶层文件夹输出到 ' + (home || '各压缩包所在目录') :
+    '预计输出：' + (listing?.outputRoot || name ? (home.replace(/\/$/, '') + '/' + (listing?.outputRoot || name)) : home);
   $('overwrite-warning').hidden = $('policy').value !== 'overwrite';
   $('delete-warning').hidden = $('once-keep').checked;
   $('once-nested').hidden = !$('once-recursive').checked;
@@ -5072,7 +5438,7 @@ function updateDestination() {
     ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
     ($('once-hidden').checked ? ' · 识别隐藏包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
-  $('once-carriers').disabled = !$('once-clean').checked;
+  $('once-carriers').disabled = !$('once-hidden').checked || !$('once-clean').checked;
 }
 const onceEdited = new Set();
 for (const id of ['once-recursive','once-clean','once-protect-resources','once-pair-volumes',
@@ -5116,8 +5482,11 @@ function packSummary() {
   const known = !typed && sources.every(p => sourceStats[p] && !sourceStats[p].error);
   const dest = $('archive-out').value.trim() || defaultOut();
   const encrypted = archivePwd && capabilities().password;
-  $('pack-summary').textContent = (sources.length || typed ? (known ? humanSize(size) : '大小未知') +
-    ' · ' + dest + (selectedVolumeValue() ? '.001 …' : '') : '请先选择来源') +
+  const overwriteWarning = $('ar-overwrite-warning');
+  if (overwriteWarning) overwriteWarning.hidden = $('ar-policy').value !== 'overwrite';
+  const hasSources = !!(sources.length || typed);
+  $('pack-summary').textContent = (hasSources ? (known ? humanSize(size) : '大小未知') +
+    ' · ' + dest + (selectedVolumeValue() ? '.001 …' : '') : '请先选择文件或文件夹') +
     (encrypted ? ($('archive-fmt').value === '7z' ? ' · 加密并隐藏文件名' : ' · 加密内容') : ' · 未加密');
 }
 $('panel-create').addEventListener('input',packSummary);
@@ -5139,7 +5508,7 @@ function loadDefaults() {
           saveRetry(key);
         } catch (e) {
           if (el.value === value) saveRetry(key,label,() => { el.value = value; el.dispatchEvent(new Event('change')); });
-          toast('保存失败 ' + e.message);
+          toast('保存失败 ' + e.message, 'error');
         }
       });
     });
@@ -5279,9 +5648,20 @@ for (const id of MODAL_IDS) {
 }
 
 
-// 悬浮说明按视口夹取位置，避免靠近屏幕边缘时被裁切。
-for (const btn of document.querySelectorAll('.help')) {
+// 悬浮说明按视口夹取位置，支持触屏点按开关、键盘 Esc 关闭与读屏关联。
+const helpButtons = [...document.querySelectorAll('.help')];
+const closeHelpTips = (except) => {
+  for (const other of helpButtons) {
+    if (other === except) continue;
+    other.classList.remove('help-open');
+    other.setAttribute('aria-expanded', 'false');
+  }
+};
+for (const [index, btn] of helpButtons.entries()) {
   const pop = btn.querySelector('.help-pop');
+  pop.id = 'help-tip-' + (index + 1);
+  btn.setAttribute('aria-describedby', pop.id);
+  btn.setAttribute('aria-expanded', 'false');
   const place = () => {
     pop.style.visibility = 'hidden';
     pop.style.display = 'block';
@@ -5295,8 +5675,29 @@ for (const btn of document.querySelectorAll('.help')) {
     pop.style.display = '';
   };
   btn.addEventListener('mouseenter', place);
-  btn.addEventListener('focus', place);
+  btn.addEventListener('focus', () => { place(); btn.setAttribute('aria-expanded', 'true'); });
+  btn.addEventListener('blur', () => {
+    if (!btn.classList.contains('help-open')) btn.setAttribute('aria-expanded', 'false');
+  });
+  btn.addEventListener('click', e => {
+    e.stopPropagation();
+    const open = !btn.classList.contains('help-open');
+    closeHelpTips(btn);
+    btn.classList.toggle('help-open', open);
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) place();
+  });
+  btn.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && (btn.classList.contains('help-open') || getComputedStyle(pop).display === 'block')) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeHelpTips();
+      btn.blur();
+    }
+  });
 }
+document.addEventListener('click', () => closeHelpTips());
+window.addEventListener('resize', () => closeHelpTips());
 
 try {
   const lang = (navigator.language || '').toLowerCase();

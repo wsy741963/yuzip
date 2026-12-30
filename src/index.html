@@ -140,10 +140,11 @@
           <small id="path-hint">文件路径</small><button class="ghost" id="source-toggle" hidden>更换或添加</button>
         </div>
         <div class="path-row">
-          <textarea id="open-path" rows="1" placeholder="粘贴压缩包路径，每行一项" aria-label="压缩包路径，每行一项"></textarea>
+          <textarea id="open-path" rows="1" placeholder="粘贴压缩包路径，每行一项" aria-label="压缩包路径，每行一项" aria-describedby="path-hint"></textarea>
           <button id="btn-pick" class="primary" type="button" title="选择压缩包">选择压缩包</button>
           <button id="btn-list" class="ghost" type="button" disabled>打开</button>
         </div>
+        <p class="form-error" id="open-error" role="alert" hidden></p>
         <div class="chips" id="extract-chips"></div>
         <div class="open-actions">
            <label class="inline-field" for="codepage">文件名编码
@@ -178,7 +179,7 @@
           <button class="ghost" id="page-next">下一页</button>
           <button class="ghost" id="page-toggle">选择本页</button>
         </div>
-        <div class="filelist" id="filelist"></div>
+        <div class="filelist" id="filelist" role="region" aria-label="包内文件列表" tabindex="0"></div>
 
        <div class="action-bar">
          <div class="card-head"><h2>解压选项</h2><small>线程与同名处理自动保存为默认，其余仅本次</small></div>
@@ -274,6 +275,7 @@
         </div>
         <div class="ar-options">
           <label>同名压缩包<select id="ar-policy"><option value="rename">自动重命名</option><option value="skip">中止并提示</option><option value="overwrite">覆盖已有文件</option></select></label>
+          <p class="hint warn" id="ar-overwrite-warning" hidden>将覆盖输出位置已有的同名压缩包，请确认无需保留旧文件。</p>
           <p class="hint" id="pack-summary"></p>
         </div>
                 <button id="btn-archive" class="primary wide" disabled>开始压缩</button>
@@ -691,7 +693,7 @@
 <div class="modal" id="browse-modal" hidden>
   <div class="modal-box browse-box" role="dialog" aria-modal="true" aria-labelledby="browse-title">
     <h3 id="browse-title">选择路径</h3>
-    <div class="browse-crumb" id="browse-crumb"></div>
+    <div class="browse-crumb" id="browse-crumb" aria-label="当前目录位置"></div>
     <div id="browse-picked" aria-label="已选路径" hidden></div>
     <div class="browse-quick" id="browse-quick" hidden><span class="browse-quick-label">常用位置</span><div class="browse-quick-list" id="browse-quick-list"></div></div>
     <p class="hint browse-hint" id="browse-hint" hidden>点文件勾选，点文件夹进入；左侧方框可整包勾选。</p>

@@ -7,6 +7,7 @@ function toast(msg, type = 'info') {
   el.dataset.type = kind;
   el.setAttribute('role', kind === 'error' || kind === 'warning' ? 'alert' : 'status');
   el.hidden = false;
+  el.title = '点击关闭提示（也可按 Esc）';
   clearTimeout(toastTimer);
   const delay = kind === 'error' ? 6000 : kind === 'warning' ? 5000 : 3600;
   toastTimer = setTimeout(() => { el.hidden = true; }, delay);
@@ -25,17 +26,26 @@ function setFieldError(input, message) {
   err.textContent = message;
   const anchor = input.closest('.pwd-field') || input;
   anchor.insertAdjacentElement('afterend', err);
-  input.setAttribute('aria-describedby', err.id);
+  const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+  if (!ids.includes(err.id)) ids.push(err.id);
+  input.setAttribute('aria-describedby', ids.join(' '));
+  input.dataset.fieldErrorValue = input.value ?? '';
   if (!input.dataset.fieldErrorBound) {
     input.addEventListener('input', () => clearFieldError(input));
+    input.addEventListener('change', () => {
+      if (input.value !== input.dataset.fieldErrorValue) clearFieldError(input);
+    });
     input.dataset.fieldErrorBound = '1';
   }
 }
 function clearFieldError(input) {
   if (!input) return;
+  delete input.dataset.fieldErrorValue;
   const id = (input.id || 'field') + '-error';
   input.removeAttribute('aria-invalid');
-  if (input.getAttribute('aria-describedby') === id) input.removeAttribute('aria-describedby');
+  const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(token => token && token !== id);
+  if (ids.length) input.setAttribute('aria-describedby', ids.join(' '));
+  else input.removeAttribute('aria-describedby');
   const anchor = input.closest('.pwd-field') || input;
   const next = anchor.nextElementSibling;
   if (next && next.classList.contains('field-error')) next.remove();
@@ -98,13 +108,19 @@ function openModal(id, focusSelector) {
   // 单调递增 z-index 保证后开或重新置顶的弹窗始终在最上层
   el.style.zIndex = String(++modalZSeq);
   document.body.style.overflow = 'hidden';
+  document.querySelector('.app')?.setAttribute('inert', '');
+  const box = el.querySelector('.modal-box');
+  if (box) { box.tabIndex = -1; box.scrollTop = 0; }
   const target = (focusSelector && el.querySelector(focusSelector)) ||
-    el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+    el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
   if (target) setTimeout(() => { if (topModalEntry()?.el === el) target.focus(); }, 0);
 }
 function restoreModalFocus(closedEntry, wasTop) {
   const top = topModalEntry();
-  if (!top) document.body.style.overflow = '';
+  if (!top) {
+    document.body.style.overflow = '';
+    document.querySelector('.app')?.removeAttribute('inert');
+  }
   if (!wasTop) return;
   const trigger = closedEntry.trigger;
   // 延迟到当前按键事件结束再归还焦点，避免回车关闭弹窗后同一次回车又激活触发按钮重开弹窗。
@@ -118,7 +134,7 @@ function restoreModalFocus(closedEntry, wasTop) {
       trigger.focus();
       return;
     }
-    const next = currentTop.el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled])');
+    const next = currentTop.el.querySelector('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])') || currentTop.el.querySelector('.modal-box');
     if (next) next.focus();
   }, 0);
 }
@@ -135,7 +151,10 @@ function closeModal(id) {
 
 document.addEventListener('keydown', (e) => {
   const entry = topModalEntry();
-  if (!entry) return;
+  if (!entry) {
+    if (e.key === 'Escape' && !$('toast').hidden) $('toast').hidden = true;
+    return;
+  }
   const topId = entry.id;
   const box = entry.el.querySelector('.modal-box');
   if (e.key === 'Escape') {
@@ -151,11 +170,11 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key !== 'Tab' || !box) return;
-  const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
-    .filter(el => el.offsetParent !== null && !el.hidden);
-  if (!focusable.length) return;
+  const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter(el => el.offsetParent !== null && !el.hidden && !el.closest('[hidden]'));
+  if (!focusable.length) { e.preventDefault(); box.focus(); return; }
   const first = focusable[0], last = focusable[focusable.length - 1];
-  if (!box.contains(document.activeElement)) {
+  if (!focusable.includes(document.activeElement)) {
     e.preventDefault();
     (e.shiftKey ? last : first).focus();
   } else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }

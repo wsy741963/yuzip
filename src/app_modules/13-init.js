@@ -20,9 +20,20 @@ for (const id of MODAL_IDS) {
 }
 
 
-// 悬浮说明按视口夹取位置，避免靠近屏幕边缘时被裁切。
-for (const btn of document.querySelectorAll('.help')) {
+// 悬浮说明按视口夹取位置，支持触屏点按开关、键盘 Esc 关闭与读屏关联。
+const helpButtons = [...document.querySelectorAll('.help')];
+const closeHelpTips = (except) => {
+  for (const other of helpButtons) {
+    if (other === except) continue;
+    other.classList.remove('help-open');
+    other.setAttribute('aria-expanded', 'false');
+  }
+};
+for (const [index, btn] of helpButtons.entries()) {
   const pop = btn.querySelector('.help-pop');
+  pop.id = 'help-tip-' + (index + 1);
+  btn.setAttribute('aria-describedby', pop.id);
+  btn.setAttribute('aria-expanded', 'false');
   const place = () => {
     pop.style.visibility = 'hidden';
     pop.style.display = 'block';
@@ -36,8 +47,29 @@ for (const btn of document.querySelectorAll('.help')) {
     pop.style.display = '';
   };
   btn.addEventListener('mouseenter', place);
-  btn.addEventListener('focus', place);
+  btn.addEventListener('focus', () => { place(); btn.setAttribute('aria-expanded', 'true'); });
+  btn.addEventListener('blur', () => {
+    if (!btn.classList.contains('help-open')) btn.setAttribute('aria-expanded', 'false');
+  });
+  btn.addEventListener('click', e => {
+    e.stopPropagation();
+    const open = !btn.classList.contains('help-open');
+    closeHelpTips(btn);
+    btn.classList.toggle('help-open', open);
+    btn.setAttribute('aria-expanded', String(open));
+    if (open) place();
+  });
+  btn.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && (btn.classList.contains('help-open') || getComputedStyle(pop).display === 'block')) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeHelpTips();
+      btn.blur();
+    }
+  });
 }
+document.addEventListener('click', () => closeHelpTips());
+window.addEventListener('resize', () => closeHelpTips());
 
 try {
   const lang = (navigator.language || '').toLowerCase();

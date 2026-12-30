@@ -184,9 +184,16 @@ function downloadConfig() {
     options[field.dataset.dl] = field.type === 'checkbox' ? field.checked :
       field.type === 'number' ? field.valueAsNumber : field.value;
   }
-  const source = $('download-source').value.trim();
-  return {source: source ? grantPath(source) : '',
-    dest: $('download-dest').value.trim() ? grantPath($('download-dest').value.trim()) : '',
+  const sourceInput = $('download-source'), destInput = $('download-dest');
+  const source = sourceInput.value.trim(), destRaw = destInput.value.trim();
+  let sourcePath = '', dest = '', firstInvalid = null;
+  try { sourcePath = source ? grantPath(source) : ''; }
+  catch (e) { setFieldError(sourceInput, e.message); firstInvalid ||= sourceInput; }
+  try { dest = destRaw ? grantPath(destRaw) : ''; }
+  catch (e) { setFieldError(destInput, e.message); firstInvalid ||= destInput; }
+  if (firstInvalid) { firstInvalid.focus(); throw Error('请修正监控目录或输出目录的路径格式'); }
+  return {source: sourcePath,
+    dest,
     providers: selectedDownloadProviders(), recursive: source ? $('download-recursive').checked : true,
     seedPolicy: $('download-seed-policy').value,
     followGlobal, deleteOriginal: $('download-delete').checked, options};
@@ -249,9 +256,11 @@ function editDownload(rule) {
   $('download-form-title').textContent = rule ? '编辑监控' : '添加监控';
   $('download-save').textContent = rule ? '保存修改' : '保存并启用';
   for (const id of ['download-source-status','download-dest-status','download-form-error']) $(id).textContent = '';
+  clearFieldError($('download-source'));
+  clearFieldError($('download-dest'));
+  $('download-form').hidden = false;
   applyProviderAvailability();
   syncDownloadOptions();
-  $('download-form').hidden = false;
   const first = Object.keys(downloadNames).map(key => $('download-provider-' + key)).find(box => !box.disabled);
   (first || $('download-source')).focus();
 }
@@ -388,6 +397,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
       function add(label, click, disabled = false, title = '') {
         const b = document.createElement('button');
         b.className = 'ghost';
+        b.type = 'button';
         b.textContent = label;
         b.disabled = disabled;
         if (title) b.title = title;
@@ -431,7 +441,7 @@ function renderDownloads({connected, sessionSaved = connected, rules = [], provi
 
 async function refreshDownloads(request = {action:'list'}, rule) {
   if (downloadBusy) {
-    if (request.action !== 'interval') toast('正在处理上一个下载操作，请稍候');
+    if (request.action !== 'interval') toast('正在处理上一个下载操作，请稍候', 'info');
     else {
       $('download-interval').value = Number(downloadStatus?.checkInterval) || 3;
       toast('正在保存中，请稍候再试', 'info');
@@ -443,11 +453,21 @@ async function refreshDownloads(request = {action:'list'}, rule) {
   panel.setAttribute('aria-busy','true');
   const notice = $('download-notice');
   const action = request.action;
+  const busyText = {save:'正在确认目录权限并保存…', authorize:'正在获取授权链接…', connect:'正在验证授权码…',
+    probe:'正在检测下载器连接…', history:'正在读取历史下载…', disconnect:'正在断开连接…'};
   const quietAction = ['resume','check','pause','remove','move'].includes(action);
-  if (action !== 'probe' && action !== 'interval' && !quietAction) {
-    notice.textContent = '';
+  const controlIds = action === 'interval' ? ['download-interval'] :
+    action === 'probe' ? ['download-auth', 'download-test-' + request.provider] :
+      action === 'save' ? ['download-save'] :
+        action === 'authorize' ? ['download-auth'] :
+          action === 'connect' ? ['download-connect'] : [];
+  const controls = controlIds.map(id => $(id)).filter(Boolean);
+  for (const control of controls) control.disabled = true;
+  if (action !== 'probe' && action !== 'interval') {
     notice.classList.remove('download-error');
+    if (!quietAction) notice.textContent = busyText[action] || '正在处理…';
   }
+  // 规则按钮由 refreshDownloads 入口的 downloadBusy 互斥拦截，避免误改「上移/下移」的边界禁用态。
   try {
     if (action === 'save') {
       const config = downloadConfig();
@@ -484,11 +504,13 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       }
       $('download-url').href = url.href;
       $('download-login').hidden = false;
+      notice.textContent = '授权页已生成，请在新窗口完成授权后粘贴一次性授权码。';
       return;
     }
     if (action === 'connect' || action === 'disconnect') {
       hideDownloadLogin();
       $('download-report').textContent = '';
+      if (action === 'connect') { notice.textContent = '飞牛账号授权已完成。'; notice.classList.remove('download-error'); }
     }
     if (action === 'save' || (action === 'remove' && request.id === editingDownload)) {
       $('download-form').hidden = true;
@@ -511,8 +533,9 @@ async function refreshDownloads(request = {action:'list'}, rule) {
       notice.textContent = '';
       notice.classList.remove('download-error');
       $('download-form-error').textContent = e.message;
+      if (e.message === '配置已变化，请重新保存') toast(e.message, 'warning');
     } else if (quietAction) {
-      toast(e.message);
+      toast(e.message, 'warning');
     } else {
       notice.textContent = e.message;
       notice.classList.add('download-error');
@@ -531,11 +554,13 @@ async function refreshDownloads(request = {action:'list'}, rule) {
   } finally {
     downloadBusy = false;
     panel.removeAttribute('aria-busy');
+    for (const control of controls) control.disabled = false;
   }
 }
 
 for (const name of ['source','dest']) {
   $('download-' + name).oninput = () => {
+    clearFieldError($('download-' + name));
     $('download-' + name + '-status').textContent = '';
     syncDownloadOptions();
   };
@@ -612,8 +637,13 @@ $('download-connect').onclick = () => {
   const code = $('download-code').value.trim();
   if (!code) { setFieldError($('download-code'), '请先粘贴授权页给出的一次性授权码'); $('download-code').focus(); return toast('请先粘贴一次性授权码', 'error'); }
   clearFieldError($('download-code'));
-  $('download-code').value = '';
   refreshDownloads({action:'connect',code});
+};
+$('download-code').onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!$('download-connect').disabled) $('download-connect').click();
+  }
 };
 $('download-logout').onclick = () => showConfirm('断开后停止查询下载器，保留监控配置；可在飞牛授权管理中撤销设备授权。',
   () => refreshDownloads({action:'disconnect'}), { title: '断开下载联动', action: '断开', danger: true });

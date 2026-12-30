@@ -40,7 +40,7 @@ async function loadSourceStats() {
     cacheSourceStats(items, list);
     renderSources();
   } catch (e) {
-    if (srcStatGuard.isCurrent(seq)) toast('无法读取文件大小：' + e.message);
+    if (srcStatGuard.isCurrent(seq)) toast('无法读取文件大小：' + e.message, 'warning');
   }
 }
 
@@ -171,6 +171,12 @@ function renderSources() {
 function syncArchiveButton() {
   const typed = !!($('src-path').value || '').trim();
   const btn = $('btn-archive');
+  if (typeof archiving !== 'undefined' && archiving) {
+    btn.textContent = '正在提交压缩…';
+    btn.disabled = true;
+    $('btn-add-src').disabled = true;
+    return;
+  }
   btn.disabled = !(sources.length > 0 || typed);
   if (sources.length) {
     const stats = sources.map(p => sourceStats[p]);
@@ -181,7 +187,8 @@ function syncArchiveButton() {
   } else {
     btn.textContent = '开始压缩';
   }
-  $('btn-add-src').disabled = !typed;
+  $('btn-add-src').disabled = !typed || (typeof addingSources !== 'undefined' && addingSources);
+  $('btn-add-src').textContent = (typeof addingSources !== 'undefined' && addingSources) ? '添加中…' : '添加';
 }
 
 function currentDir() {

@@ -8,6 +8,7 @@ function onceOptions() {
 }
 let extracting = false;
 let archiving = false;
+let openingArchive = false;
 async function startExtractNow(automatic = false) {
   if (extracting || batchExtracting) {
     if (automatic) { setAutoStartPending(currentExtractPath()); toast('当前有任务进行中，请稍后手动开始'); }
@@ -147,21 +148,27 @@ function syncExtractMode() {
   // 「打开」只服务单个包：手输路径有内容，或已选列表恰好一个包；多选时走下方「批量解压」
   const canOpen = typedN > 0 || pickedN === 1;
   if (btn) {
-    btn.textContent = '打开';
-    btn.disabled = !canOpen || extracting || batchExtracting;
+    const busy = listingBusy || openingArchive;
+    btn.textContent = busy ? '正在打开…' : '打开';
+    btn.disabled = !canOpen || busy || extracting || batchExtracting;
     btn.title = !canOpen && pickedN >= 2 ? '已选多个包，请在下方点「批量解压」' : '';
   }
   if (exBtn) {
-    const empty = listing?.paged ? listing.empty : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
+    const pagedChosen = listing?.paged ? (listing.exclude ? (listing.fileCount || 0) - listing.selected.size : listing.selected.size) : 0;
+    const empty = listing?.paged ? (listing.empty || !pagedChosen) : listing && !listing.selectAll && listing.selected && !listing.selected.size && !listing.selected.length;
     let label = n >= 2 ? '批量解压' : empty ? '请选择文件' : listing?.selectAll ? '解压全部' : '解压所选';
     if (n >= 2) {
       const sizes = extractSelection().map(p => sourceStats[p]);
       const known = sizes.every(st => st && !st.error);
       label += '(' + n + ' 个包' + (known ? ' · ' + humanSize(sizes.reduce((a, st) => a + (st.size || 0), 0)) : '') + ')';
     } else if (n === 1 && !empty && listing) {
-      const size = selectedExtractBytes();
-      const count = listing.selectAll ? ((treeRoot && treeRoot._leafTotal) || listing.count) : 1;
-      label += '(' + count + ' 项' + (size ? ' · ' + humanSize(size) : '') + ')';
+      if (listing.paged) {
+        label = (listing.selectAll && !listing.exclude ? '解压全部' : '解压所选') + '(' + pagedChosen + ' 项' + (listing.selectedBytes ? ' · ' + humanSize(listing.selectedBytes) : '') + ')';
+      } else {
+        const size = selectedExtractBytes();
+        const count = listing.selectAll ? ((treeRoot && treeRoot._leafTotal) || listing.count) : listing.selected.size;
+        label += '(' + count + ' 项' + (size ? ' · ' + humanSize(size) : '') + ')';
+      }
     }
     exBtn.textContent = label;
     const ready = n === 1 && listing?.path === currentExtractPath() && (listing.paged || listing.entries?.length);
@@ -173,23 +180,29 @@ function syncExtractMode() {
       : '文件路径';
   }
 }
-function onExtractPrimary() {
+async function onExtractPrimary() {
+  if (openingArchive || listingBusy) return;
   const paths = extractSelection();
-  if (!paths.length) { toast('请先选择要解压的压缩包'); return; }
+  if (!paths.length) { toast('请先选择要解压的压缩包', 'warning'); return; }
   if (paths.length >= 2 && !extractTyped().length) {
-    toast('已在批量模式，请在下方点击「批量解压」开始');
+    toast('已在批量模式，请在下方点击「批量解压」开始', 'info');
     return;
   }
-  if (cfg?.canRequestAccess) {
-    const seq = listGuard.next();
-    return ensureAccess({files:[paths[0]]}).then(ok => {
+  openingArchive = true;
+  syncExtractMode();
+  try {
+    if (cfg?.canRequestAccess) {
+      const seq = listGuard.next();
+      const ok = await ensureAccess({files:[paths[0]]});
       if (!ok || !listGuard.isCurrent(seq) || currentExtractPath() !== paths[0]) return;
       extractStatKey = '';
       loadExtractStats();
-      return doList();
-    });
+    }
+    await doList();
+  } finally {
+    openingArchive = false;
+    syncExtractMode();
   }
-  doList();
 }
 
 
@@ -217,7 +230,7 @@ async function onBatchExtract() {
   const cachedEnc = cachedPwd ? sessionPasswordEncoding : '';
   batchExtracting = true; syncExtractMode();
   try {
-    if (paths.length > 200) { toast('单批最多 200 个压缩包'); return; }
+    if (paths.length > 200) { toast('单批最多 200 个压缩包', 'warning'); return; }
     const options = onceOptions();
     const dest = $('extract-dest').value.trim();
     if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest,
@@ -233,13 +246,20 @@ async function onBatchExtract() {
     try {
       pre = {needPassword:false,wrongPassword:[],splitVolumes:[]};
       const cancel = $('precheck-cancel');
-      let cancelled = false;
+      let cancelled = false, failed = false, doneParts = 0;
+      const precheckCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       cancel.hidden = false;
+      cancel.disabled = false;
+      cancel.textContent = '取消预检';
+      cancel.removeAttribute?.('title');
       const id = Date.now() + '-' + Math.random();
       cancel.onclick = () => {
+        if (cancelled || failed) return;
         cancelled = true;
+        cancel.disabled = true;
         cancel.textContent = '正在取消…';
-        api('/api/cancel-precheck','POST',{id}).catch(() => toast('当前预检结束后停止'));
+        precheckCtrl?.abort();
+        api('/api/cancel-precheck','POST',{id}).catch(() => toast('预检接口未确认取消，将在当前批次结束后停止', 'warning'));
       };
       try {
         const parts = [];
@@ -248,24 +268,45 @@ async function onBatchExtract() {
         let next = 0;
         // 与服务端单账号同步请求上限 4 对齐，分批并发但合并结果时保持顺序。
         const worker = async () => {
-          while (!cancelled && next < parts.length) {
+          while (!cancelled && !failed && next < parts.length) {
             const idx = next++;
             const part = parts[idx];
-            cancel.textContent = '取消预检 · ' + (idx * 4 + 1) + '–' + (idx * 4 + part.length) + ' / ' + paths.length;
-            cancel.title = part.join('\n');
-            results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id});
+            try {
+              results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id}, 30000, precheckCtrl?.signal || null);
+            } catch (err) {
+              if (cancelled) return;
+              // 单批需要密码不应中断其余批次，汇总后统一询问一次。
+              if (err.needPassword) {
+                results[idx] = {needPassword:true, wrongPassword:[], splitVolumes:[]};
+              } else {
+                failed = true;
+                precheckCtrl?.abort();
+                throw err;
+              }
+            }
+            doneParts++;
+            if (!cancelled && !failed) {
+              cancel.textContent = '取消预检 · ' + Math.round(doneParts / parts.length * 100) + '%';
+              cancel.title = '已完成 ' + doneParts + ' / ' + parts.length + ' 批';
+            }
           }
         };
         await Promise.all(Array.from({ length: Math.min(4, parts.length) }, worker));
-        if (cancelled) { toast('已取消预检'); return; }
+        if (cancelled) { toast('已取消预检', 'info'); return; }
         for (const r of results) {
+          if (!r) continue;
           pre.needPassword ||= !!r.needPassword;
           pre.wrongPassword.push(...(r.wrongPassword || []));
           pre.splitVolumes.push(...(r.splitVolumes || []));
         }
-      } finally { cancel.hidden = true; cancel.onclick = null; }
+      } finally {
+        cancel.hidden = true;
+        cancel.disabled = false;
+        cancel.onclick = null;
+        cancel.textContent = '取消预检';
+        cancel.removeAttribute?.('title');
+      }
     } catch (e) {
-      // 兼容后端把 needPassword 放 ok:false 响应的写法
       if (e.needPassword) { pre = pre || { needPassword:false, wrongPassword:[], splitVolumes:[] }; pre.needPassword = true; }
       else { showAlert('批量解压预检失败', e.message); return; }
     }
@@ -337,13 +378,23 @@ async function onBatchExtract() {
     syncExtractMode();
   }
 }
+let addingSources = false;
 async function addSourcesFromInput() {
+  if (addingSources) return;
   const input = $('src-path').value;
   const vals = normalizePathList(input);
-  if (!vals.length) return;
-  if (cfg?.canRequestAccess && (!await ensureAccess({sources:vals}) || input !== $('src-path').value)) return;
-  sources = mergePaths(sources, vals);
-  $('src-path').value = ''; refreshSources();
+  if (!vals.length) { toast('请先输入文件或文件夹路径', 'warning'); return; }
+  addingSources = true;
+  syncArchiveButton();
+  try {
+    if (cfg?.canRequestAccess && (!await ensureAccess({sources:vals}) || input !== $('src-path').value)) return;
+    sources = mergePaths(sources, vals);
+    $('src-path').value = ''; refreshSources();
+    clearFieldError($('src-path'));
+  } finally {
+    addingSources = false;
+    syncArchiveButton();
+  }
 }
 $('btn-add-src').onclick = addSourcesFromInput;
 $('src-path').addEventListener('keydown', (e) => {
@@ -360,7 +411,7 @@ $('volume').onchange = () => {
     $('volume').value = '0';
     $('volume-size').value = '';
     applyVolumePreset();
-    toast('加密 ZIP 不支持分卷；如需分卷请先清除密码或改用 7z');
+    toast('加密 ZIP 不支持分卷；如需分卷请先清除密码或改用 7z', 'warning');
     return;
   }
   syncArchiveFormatOptions();
@@ -490,7 +541,7 @@ function syncArchiveFormatOptions(opts) {
   const { notes, legacyCp, zip } = resetInvalidArchiveOptions(fmtCaps);
   const caps = capabilities();
   applyArchiveOptionWidgets(caps, archiveOptionTitles(fmt, fmtCaps, legacyCp, zip));
-  if (notes.length && !quiet) toast(notes.join('；'));
+  if (notes.length && !quiet) toast(notes.join('；'), 'warning');
   return caps;
 }
 function syncArchivePwdButton() {
@@ -554,7 +605,7 @@ $('btn-archive').onclick = async () => {
       }
       const anyDir = allSources.some(s => sourceStats[s] && sourceStats[s].dir);
       if (allSources.length > 1 || anyDir) {
-        toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt);
+        toast(curFmt + ' 只能压缩单个文件，目录或多个文件请改用 tar.' + curFmt, 'warning');
         return;
       }
     }
@@ -592,32 +643,45 @@ $('btn-archive').onclick = async () => {
     syncArchiveButton();   // 期间来源可能被删光，按当前状态重算启用
   }
 };
+let clearingTasks = false;
 $('btn-clear-tasks').onclick = async () => {
+  if (clearingTasks) return;
+  clearingTasks = true;
+  $('btn-clear-tasks').disabled = true;
   try {
     const {ids} = await api('/api/jobs/clear', 'POST', {preview:true});
-    if (!ids?.length) { toast('没有可清除的已结束任务'); return; }
+    if (!ids?.length) { toast('没有可清除的已结束任务', 'info'); return; }
     if (!(await confirmDialog('清除 ' + ids.length + ' 条已结束任务记录？待处理任务和磁盘文件将保留。',
       { title: '清除已结束任务', action: '清除', danger: true }))) return;
     const r = await api('/api/jobs/clear','POST',{ids});
     refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录', 'success');
   }
   catch (e) { toast('清除失败: ' + e.message, 'error'); }
+  finally { clearingTasks = false; $('btn-clear-tasks').disabled = false; }
 };
 if ($('parallel-limit').dataset && !$('parallel-limit').dataset.confirmedValue)
   $('parallel-limit').dataset.confirmedValue = $('parallel-limit').value;
+let parallelSaving = false;
 $('parallel-limit').onchange = async () => {
   const sel = $('parallel-limit');
   const oldValue = sel.dataset.confirmedValue || sel.value;
   const nextValue = sel.value;
+  if (parallelSaving) { sel.value = oldValue; toast('并行任务数正在保存，请稍候', 'info'); return; }
+  parallelSaving = true;
+  sel.disabled = true;
+  sel.title = '正在保存全局并行任务数…';
   try {
     const n = Number(nextValue);
     await api('/api/parallel', 'POST', { action: 'set', max: n });
     sel.dataset.confirmedValue = nextValue;
     toast('并行任务数已设为 ' + n, 'success');
-    refreshTasks();
   } catch (e) {
     sel.value = oldValue;
     toast('设置失败: ' + e.message, 'error');
+  } finally {
+    parallelSaving = false;
+    sel.disabled = cfg?.canSetParallel === false;
+    sel.title = sel.disabled ? '只有飞牛管理员可以修改全局并发' : '';
     refreshTasks();
   }
 };

@@ -115,7 +115,7 @@ function renderNestedDetails(row, j) {
         renderNestedDetails(row, r.job);
         const details = row.querySelector('.nested-details');
         if (details) details.open = true;
-      } catch (e) { toast(e.message); }
+      } catch (e) { btn.disabled = false; btn.textContent = '重新加载内层明细'; toast('读取内层明细失败: ' + e.message, 'error'); }
     };
     row.querySelector('.task-detail').after(btn);
     return;
@@ -149,7 +149,7 @@ function renderNestedDetails(row, j) {
           startMonitor();
         } catch (e) {
           retry.disabled = false;
-          toast('无法重试 ' + e.message);
+          toast('无法重试 ' + e.message, 'error');
         }
       };
       line.appendChild(retry);
@@ -176,43 +176,57 @@ const TASK_ACTIONS = {
       if (btn) btn.disabled = true;
       try {
         const r = await api('/api/job-retry', 'POST', { id: j.id });
-        toast(r && r.id ? '任务已重新提交' : '无法重试该任务');
+        toast(r && r.id ? '任务已重新提交' : '无法重试该任务', r && r.id ? 'success' : 'warning');
         startMonitor();
-        refreshTasks();
+        await refreshTasks();
       } catch (e) {
+        toast('重试失败: ' + e.message, 'error');
+      } finally {
         if (btn) btn.disabled = false;
-        toast('重试失败: ' + e.message);
       }
     },
   },
   stop: {
     cls: 'ghost danger task-stop', text: '停止任务',
-    onclick: j => async () => {
-      try {
-        const r = await api('/api/cancel', 'POST', { id: j.id });
-        toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束');
-        refreshTasks();
-      } catch (e) { toast('停止失败: ' + e.message); }
+    onclick: j => {
+      let stopping = false;
+      return async ev => {
+        const btn = ev?.currentTarget;
+        if (stopping) return;
+        stopping = true;
+        if (btn) { btn.disabled = true; btn.textContent = '停止中…'; }
+        try {
+          const r = await api('/api/cancel', 'POST', { id: j.id });
+          toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束', r && r.cancelled ? 'success' : 'info');
+          await refreshTasks();
+        } catch (e) { toast('停止失败: ' + e.message, 'error'); }
+        finally {
+          stopping = false;
+          if (btn) { btn.disabled = false; btn.textContent = '停止任务'; }
+        }
+      };
     },
   },
   remove: {
     cls: 'ghost danger task-remove', text: '删除记录',
     onclick: j => async (ev) => {
       const btn = ev && ev.currentTarget;
+      if (btn?.disabled) return;
       if (btn) btn.disabled = true;
-      if (!j.done) {
-        // 进行中的任务：先确认，删除记录会同时停止任务。
-        const ok = await confirmDialog('任务尚未结束，删除记录将停止该任务，是否继续？',
-          { title: '删除任务记录', action: '停止并删除', danger: true });
-        if (!ok) { if (btn) btn.disabled = false; return; }
-      }
       try {
+        if (!j.done) {
+          // 进行中的任务：先确认，删除记录会同时停止任务。
+          const ok = await confirmDialog('任务尚未结束，删除记录将停止该任务，是否继续？',
+            { title: '删除任务记录', action: '停止并删除', danger: true });
+          if (!ok) return;
+        }
         const r = await api('/api/job-delete', 'POST', { id: j.id });
-        toast(r && r.removed ? '记录已删除' : '已请求停止，任务结束后自动移除记录');
-        refreshTasks();
+        toast(r && r.removed ? '记录已删除' : '已请求停止，任务结束后自动移除记录', 'success');
+        await refreshTasks();
       } catch (e) {
+        toast('删除失败: ' + e.message, 'error');
+      } finally {
         if (btn) btn.disabled = false;
-        toast('删除失败: ' + e.message);
       }
     },
   },
@@ -273,6 +287,11 @@ function taskRow(j, expanded) {
 
   const bar = document.createElement('div');
   bar.className = 'progress task-bar';
+  bar.setAttribute('role', 'progressbar');
+  bar.setAttribute('aria-label', (j.title || '任务') + ' 进度');
+  bar.setAttribute('aria-valuemin', '0');
+  bar.setAttribute('aria-valuemax', '100');
+  bar.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, Math.round(j.progress || 0)))));
   const fill = document.createElement('div');
   fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
   fill.style.width = (j.progress || 0) + '%';
@@ -330,10 +349,13 @@ function taskRow(j, expanded) {
   if (canRetryFailed(j)) actions.appendChild(makeTaskAction('retryFailed', j));
   if (j.queued && !j.done) {
     const first = document.createElement('button');
-    first.className = 'ghost task-first'; first.textContent = '优先执行';
+    first.className = 'ghost task-first'; first.type = 'button'; first.textContent = '优先执行';
     first.onclick = async () => {
-      try { const r = await api('/api/prioritize','POST',{id:j.id}); toast(r.moved ? '已移至队首' : '任务已启动'); }
-      catch(e) { toast(e.message); }
+      if (first.disabled) return;
+      first.disabled = true;
+      try { const r = await api('/api/prioritize','POST',{id:j.id}); toast(r.moved ? '已移至队首' : '任务已启动', 'success'); await refreshTasks(); }
+      catch(e) { toast('调整顺序失败: ' + e.message, 'error'); }
+      finally { first.disabled = false; }
     };
     actions.appendChild(first);
   }
@@ -362,6 +384,8 @@ function updateTaskRow(row, j) {
     fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
     fill.style.width = (j.progress || 0) + '%';
   }
+  const progressBar = row.querySelector('.progress');
+  if (progressBar?.setAttribute) progressBar.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, Math.round(j.progress || 0)))));
   const meta = row.querySelector('.task-meta');
   if (meta) {
     const t = taskMetaText(j);
@@ -397,14 +421,19 @@ function updateTaskRow(row, j) {
 
 const taskLogFetchAt = new WeakMap();
 const taskLogText = new WeakMap();
+const taskLogSeq = new WeakMap();
+const taskLogErrorAt = new WeakMap();
 async function loadTaskLog(row, id) {
-  if (row.dataset.loading) return;
+  if (row.dataset.loading || row.isConnected === false) return;
   const now = Date.now();
   if (now - (taskLogFetchAt.get(row) || 0) < 1500) return;
   taskLogFetchAt.set(row, now);
+  const seq = (taskLogSeq.get(row) || 0) + 1;
+  taskLogSeq.set(row, seq);
   row.dataset.loading = '1';
   try {
     const r = await api('/api/job/log?id=' + encodeURIComponent(id));
+    if (taskLogSeq.get(row) !== seq || row.isConnected === false) return;
     const pre = row.querySelector('.task-console');
     const text = jobLogText(r);
     if (taskLogText.get(row) === text) return;
@@ -412,8 +441,14 @@ async function loadTaskLog(row, id) {
     const follow = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
     pre.textContent = text;
     if (follow) pre.scrollTop = pre.scrollHeight;
-  } catch (e) { toast(e.message); }
-  finally { delete row.dataset.loading; }
+  } catch (e) {
+    if (taskLogSeq.get(row) === seq && now - (taskLogErrorAt.get(row) || 0) > 10000) {
+      taskLogErrorAt.set(row, now);
+      toast('读取任务输出失败: ' + e.message, 'warning');
+    }
+  } finally {
+    if (taskLogSeq.get(row) === seq) delete row.dataset.loading;
+  }
 }
 
 const historyRows = new Map();
@@ -453,6 +488,8 @@ function drawTaskList(list, jobs) {
       const key = 'batch-' + id;
       const btn = elements.get(key) || document.createElement('button');
       btn.className = 'ghost batch-group';
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', String(!collapsedBatches.has(id)));
       btn.textContent = '批次 ' + id.slice(-5) +
         ' · 已结束 ' + (total?.done ?? rows.filter(j => j.done).length) + ' / ' + (total?.total ?? rows.length) + ' · 待处理 ' + rows.filter(j => category(j) === 'attention').length +
         (collapsedBatches.has(id) ? ' · 展开' : ' · 收起');
@@ -500,6 +537,12 @@ function drawTaskList(list, jobs) {
     }
   }
   for (const row of elements.values()) row.remove();
+  const empty = $('tasks-empty');
+  if (empty) {
+    empty.hidden = list.children.length > 0;
+    empty.textContent = jobs.length ? '当前筛选条件下没有任务，可切换上方筛选查看其他任务。' :
+      '还没有任务。开始解压或压缩后，进度会显示在这里。';
+  }
 }
 $('task-filter').onchange = () => refreshTasks();
 $('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
@@ -714,7 +757,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
       }, passwordModeForEndpoint(endpoint), () => toast('已取消，本次任务未提交'));
       return null;
     }
-    toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')));
+    toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')), 'error');
     return null;
   }
 }
@@ -756,5 +799,5 @@ async function loadRecoveries(notify = false) {
       list.appendChild(btn);
     }
     if (items.length && notify) toast('发现待恢复的旧文件，请在任务页核对');
-  } catch (e) { if (!notify) toast('无法检查待恢复文件 ' + e.message); }
+  } catch (e) { toast('无法检查待恢复文件: ' + e.message, 'warning'); }
 }

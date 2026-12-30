@@ -1,7 +1,18 @@
 // —— 职责：列目录与日志/大小格式化 ——
+let listingBusy = false;
+let listAbort = null;
+function setOpenError(message = '') {
+  const el = $('open-error');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = !message;
+}
 function invalidateListing() {
   // 手动改路径视为脱离文件管理器来源，清掉来源标记让提示回到通用文案
   listGuard.invalidate();
+  if (listAbort) { listAbort.abort?.(); listAbort = null; }
+  listingBusy = false;
+  setOpenError('');
   clearAutoStartPending();
   const hint = $('path-hint');
   if (hint && hint.dataset.source) delete hint.dataset.source;
@@ -28,11 +39,18 @@ async function doList(password, passwordEncoding) {
     ? (passwordEncoding || '')
     : cached.passwordEncoding;
   const seq = listGuard.next();
+  if (listAbort) listAbort.abort?.();
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  listAbort = ctrl;
+  listingBusy = true;
+  setOpenError('');
+  if (typeof clearFieldError === 'function') clearFieldError($('open-path'));
+  syncExtractMode();
   try {
     const result = await api('/api/list', 'POST', {
       path, paged: true, codepage: $('codepage').value,
       password: usePwd, passwordEncoding: useEnc
-    }, 60000);
+    }, 60000, ctrl?.signal || null);
     // 丢弃迟到请求，避免覆盖新包列表
     if (!listGuard.isCurrent(seq) || currentExtractPath() !== path) return;
     // 用输入框原值绑定（后端返回的是规范化路径）
@@ -56,9 +74,11 @@ async function doList(password, passwordEncoding) {
     consumeAutoStartAfterList(path, result);
   } catch (e) {
     if (!listGuard.isCurrent(seq) || currentExtractPath() !== path) return;
+    if (e.name === 'AbortError') return;
     if (e.needPassword) {
-      // 先清失效缓存再弹框，避免输错后无法重输
+      // 先清失效缓存再弹框，避免输错后无法重输；取消弹窗后页面仍保留原因
       clearSessionPassword();
+      setOpenError('需要密码：' + (e.message || '请输入解压密码'));
       askPassword(e.message, (pwd, encoding) => {
         if (listGuard.isCurrent(seq) && currentExtractPath() === path) doList(pwd, encoding);
         else clearAutoStartPending();
@@ -75,9 +95,17 @@ async function doList(password, passwordEncoding) {
       showAlert('无法打开', e.message + '。请选择压缩包文件。');
       listing = null;
       renderListing();
+      setOpenError(e.message + '。请选择压缩包文件。');
       return;
     }
-    toast('打开失败: ' + e.message);
+    toast('打开失败: ' + e.message, 'error');
+    setOpenError('打开失败: ' + e.message);
+  } finally {
+    if (listGuard.isCurrent(seq)) {
+      listingBusy = false;
+      if (listAbort === ctrl) listAbort = null;
+      syncExtractMode();
+    }
   }
 }
 

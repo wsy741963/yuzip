@@ -129,23 +129,21 @@ async function saveFeatureSettings(patch) {
     if (latestSettingsPatch === patch) {
       saveRetry('features');
       $('save-state').textContent = '已保存';
-      $('save-state').onclick = null;
       updateFoldSummaries();
       resetOnceOptions(true);
     }
   } catch (e) {
     if (latestSettingsPatch === patch) {
       renderSettingsForm();
-      $('save-state').textContent = '未保存，点击重试';
-      $('save-state').onclick = () => {
-        if (patch !== latestSettingsPatch) return;
-        $('save-state').onclick = null;
+      $('save-state').textContent = '未保存（可用顶部重试按钮恢复）';
+      saveRetry('features', '功能设置', () => {
+        if (patch !== latestSettingsPatch) return Promise.resolve();
         settingsSaveChain = settingsSaveChain.then(() => saveFeatureSettings(patch)).then(() => {
           if (patch === latestSettingsPatch) renderSettingsForm();
         });
-      };
-      saveRetry('features','功能设置',() => $('save-state').click());
-      toast('保存设置失败: ' + e.message);
+        return settingsSaveChain;
+      });
+      toast('保存设置失败: ' + e.message, 'error');
     }
   }
 }
@@ -154,14 +152,14 @@ function onSettingsChanged() {
   const limit = $('set-recursive-limit');
   if (!limit.validity.valid) {
     limit.value = limit.defaultValue;
-    toast('内层压缩包数量需为 ' + limit.min + ' 到 ' + limit.max + ' 之间的整数，已恢复原值');
+    toast('内层压缩包数量需为 ' + limit.min + ' 到 ' + limit.max + ' 之间的整数，已恢复原值', 'warning');
     return;
   }
   // 在事件发生时读取表单，避免等待上一次请求时把尚未输完的数字一并提交。
   const budget = $('set-nested-budget');
   if (!budget.validity.valid) {
     budget.value = budget.defaultValue;
-    toast('累计展开上限应为 0–1048576 MiB 的整数，已恢复原值');
+    toast('累计展开上限应为 0–1048576 MiB 的整数，已恢复原值', 'warning');
     return;
   }
   budget.defaultValue = budget.value;

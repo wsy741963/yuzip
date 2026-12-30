@@ -8,8 +8,8 @@ function updateDestination() {
   const home = $('extract-dest').value.trim() || parentPath(src);
   const root = treeRoot?.children.size === 1 ? treeRoot.children.values().next().value : null;
   const name = listing?.outputRoot || (root?.folder ? root.name : src.split('/').pop().replace(/(\.tar)?\.[^.]+$/i, ''));
-  $('target-preview').textContent = batch ? '分别按包名或顶层文件夹输出' :
-    '预计输出　' + home.replace(/\/$/, '') + '/' + name;
+  $('target-preview').textContent = !src && !batch ? '' : batch ? '预计输出：分别按包名或顶层文件夹输出到 ' + (home || '各压缩包所在目录') :
+    '预计输出：' + (listing?.outputRoot || name ? (home.replace(/\/$/, '') + '/' + (listing?.outputRoot || name)) : home);
   $('overwrite-warning').hidden = $('policy').value !== 'overwrite';
   $('delete-warning').hidden = $('once-keep').checked;
   $('once-nested').hidden = !$('once-recursive').checked;
@@ -19,7 +19,7 @@ function updateDestination() {
     ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
     ($('once-hidden').checked ? ' · 识别隐藏包' : '');
   $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
-  $('once-carriers').disabled = !$('once-clean').checked;
+  $('once-carriers').disabled = !$('once-hidden').checked || !$('once-clean').checked;
 }
 const onceEdited = new Set();
 for (const id of ['once-recursive','once-clean','once-protect-resources','once-pair-volumes',
@@ -63,8 +63,11 @@ function packSummary() {
   const known = !typed && sources.every(p => sourceStats[p] && !sourceStats[p].error);
   const dest = $('archive-out').value.trim() || defaultOut();
   const encrypted = archivePwd && capabilities().password;
-  $('pack-summary').textContent = (sources.length || typed ? (known ? humanSize(size) : '大小未知') +
-    ' · ' + dest + (selectedVolumeValue() ? '.001 …' : '') : '请先选择来源') +
+  const overwriteWarning = $('ar-overwrite-warning');
+  if (overwriteWarning) overwriteWarning.hidden = $('ar-policy').value !== 'overwrite';
+  const hasSources = !!(sources.length || typed);
+  $('pack-summary').textContent = (hasSources ? (known ? humanSize(size) : '大小未知') +
+    ' · ' + dest + (selectedVolumeValue() ? '.001 …' : '') : '请先选择文件或文件夹') +
     (encrypted ? ($('archive-fmt').value === '7z' ? ' · 加密并隐藏文件名' : ' · 加密内容') : ' · 未加密');
 }
 $('panel-create').addEventListener('input',packSummary);
@@ -86,7 +89,7 @@ function loadDefaults() {
           saveRetry(key);
         } catch (e) {
           if (el.value === value) saveRetry(key,label,() => { el.value = value; el.dispatchEvent(new Event('change')); });
-          toast('保存失败 ' + e.message);
+          toast('保存失败 ' + e.message, 'error');
         }
       });
     });

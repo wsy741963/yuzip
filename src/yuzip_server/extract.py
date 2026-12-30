@@ -1606,22 +1606,22 @@ def member_filters(members, codec=""):
 
 def _retry_aou_if_skipped(args, job, dest, archive_files,
                           overwrite, auto_rename, members, out, stdin_data=None, stage=None):
-    """-aos 无产出时改用 -aou 重试一次（仅未开覆盖/自动重命名、整包解压时）。"""
+    """-aos 无产出时改用 -aou 重试一次（仅未开覆盖/自动重命名、整包解压时）；返回 (out, auto_rename, retried)。"""
     if (overwrite or auto_rename or members or not archive_files
             or "-aos" not in args):
-        return out, auto_rename
+        return out, auto_rename, False
     files_after, dirs_after = (stage[0], stage[1]) if stage is not None else _snapshot_entries(dest)
     if files_after or dirs_after:
-        return out, auto_rename
+        return out, auto_rename, False
     retry_args = ["-aou" if a == "-aos" else a for a in args]
     _yz_core._job_log(job, "归档内有文件但常规解压未解出，已自动改用重命名方式重试")
     try:
         rc2, out2 = _yz_runner.run7z(retry_args, job=job, stdin_data=stdin_data)
     except RuntimeError:
-        return out, auto_rename
+        return out, auto_rename, True
     if rc2 != 0:
-        return out, auto_rename
-    return out2, True
+        return out, auto_rename, True
+    return out2, True, True
 
 
 def _archive_stem(path):
@@ -2445,10 +2445,11 @@ def _extract_7z_branch(job, ctx):
         raise RuntimeError("解压失败（退出码 %d）。若因文件名乱码，请在列表中切换编码后重试；若因加密请填写密码。" % rc)
     # 带前缀的伪装 ZIP 在 -aos 下会被全判为已存在而零解出，改勾自动重命名(-aou) 则正常；归档列表有文件、磁盘零产出时自动用 -aou 重试一次。
     raw_stage = _scan_stage(dest, job)
-    out, auto_rename = _retry_aou_if_skipped(
+    out, auto_rename, retried = _retry_aou_if_skipped(
         args, job, dest, archive_files, overwrite, auto_rename, members, out,
         stdin_data=pwd_stdin, stage=raw_stage)
-    if auto_rename:
+    if retried:
+        # 重试可能改变暂存目录（包括失败后留下的部分文件），提交前必须重新扫描。
         raw_stage = _scan_stage(dest, job)
     stage_dirs = set(raw_stage[1])
     renamed, used = repair_extracted_names(dest, codec, raw_entries=raw_stage[2])

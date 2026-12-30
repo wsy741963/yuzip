@@ -99,11 +99,11 @@ function showGrantError(e) {
       e.msg || e.message || '未能完成授权，请刷新列表后重试';
   $('grant-status').textContent = message;
   if (/本次保留原包/.test(message)) showAlert('无法删除原始压缩包', message);
-  else toast(message);
+  else toast(message, authorizationCancelled(e) ? 'warning' : 'error');
 }
 
 async function withGrantControls(work) {
-  if (grantBusy) { toast('正在处理目录授权，请稍后重试'); return false; }
+  if (grantBusy) { toast('正在处理目录授权，请稍后重试', 'info'); return false; }
   grantRefresh = null; // 作废在途的只读查询，迟到的结果或错误不能覆盖本次操作。
   grantBusy = true;
   updateGrantControls();
@@ -168,7 +168,13 @@ async function addGrant(shared) {
   const input = field.value.trim();
   let paths;
   if (input) {
-    const path = grantPath(input);
+    let path;
+    try { path = grantPath(input); }
+    catch (e) {
+      setFieldError(field, e.message);
+      throw e;
+    }
+    clearFieldError(field);
     await requestPath(path, shared);
     paths = [path];
   } else {
@@ -189,11 +195,20 @@ async function addGrant(shared) {
     throw Error('未确认目录授权。请确认输入的是文件夹，或刷新列表核对');
   }
   field.value = '';
-  toast('已更新目录授权');
+  clearFieldError(field);
+  toast('已更新目录授权', 'success');
 }
 $('grant-refresh').onclick = () => loadAuthorizations();
 $('grant-add').onclick = () => withGrantControls(() => addGrant(false));
 $('grant-shared').onclick = () => withGrantControls(() => addGrant(true));
+$('grant-path').onkeydown = (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    const primary = $('grant-add'), shared = $('grant-shared');
+    if (!primary.disabled) primary.click();
+    else if (!shared.disabled) shared.click();
+  }
+};
 
 async function verifyPaths(paths, action = 'verify') {
   const files = new Set();

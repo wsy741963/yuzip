@@ -191,7 +191,7 @@ function makeTreeRow(node, depth, sel) {
   row.className = 'file-row tree-row';
   row.dataset.path = node.path;
   row.dataset.depth = depth;
-  row.style.paddingLeft = (6 + Math.min(7, depth) * 16) + 'px';
+  if (row.style.setProperty) row.style.setProperty('--depth', String(Math.min(12, depth)));
   // 缓存行内引用，避免勾选/展开时再 querySelector 整树
   if (!sel) { sel = document.createElement('input'); sel.type = 'checkbox'; }
   const emptyDir = node.folder && !node._leafTotal;
@@ -268,7 +268,12 @@ function paintTree() {
   if (start) fragment.append(spacer(start));
   for (let i = start; i < stop; i++) fragment.append(makeTreeRow(...flatRows[i]));
   if (stop < flatRows.length) fragment.append(spacer(flatRows.length - stop));
-  if (!flatRows.length) fragment.append('没有匹配的文件');
+  if (!flatRows.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty tree-empty';
+    empty.textContent = $('tree-search').value.trim() ? '没有匹配搜索条件的文件' : ($('tree-only').checked ? '当前没有已勾选的文件' : '包内没有可解压的文件');
+    fragment.appendChild(empty);
+  }
   fl.replaceChildren(fragment);
 }
 function renderTree(reset = false) {
@@ -340,7 +345,8 @@ function renderListing() {
   if (justOpened) {
     requestAnimationFrame(() => {
       const card = $('list-card');
-      if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (card && card.scrollIntoView) card.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' });
     });
   }
   const fmt = listing.format ? (' · ' + listing.format.toUpperCase()) : (listing.zip ? ' · ZIP' : '');
@@ -419,17 +425,30 @@ function pathDetails(path) {
   btn.className = 'ghost path-details';
   btn.textContent = '…';
   btn.title = '查看完整路径';
+  btn.setAttribute('aria-label', '查看完整路径：' + path);
   btn.onclick = () => showAlert(btn.title, path);
   return btn;
 }
 
-let searchDelay;
+let searchDelay, pageLoading = false;
+function syncPageControls(loading = pageLoading) {
+  const {offset = 0, entries = [], matched = 0} = listing || {};
+  $('page-prev').disabled = loading || !offset;
+  $('page-next').disabled = loading || offset + entries.length >= matched;
+  $('page-toggle').disabled = loading || !entries.length;
+}
 async function loadPage(offset) {
   const current = listing;
+  if (!current) return;
   const request = current.pageRequest = {};
   if (current.pageAbort) current.pageAbort.abort();
   const abort = current.pageAbort = new AbortController();
   const only = $('tree-only').checked;
+  pageLoading = true;
+  let rendered = false;
+  $('filelist').setAttribute('aria-busy', 'true');
+  $('page-range').textContent = '正在加载…';
+  syncPageControls(true);
   try {
     const page = await api('/api/list-page','POST',{
       path: current.path, listingId: current.listingId, offset,
@@ -440,9 +459,17 @@ async function loadPage(offset) {
     Object.assign(current, {entries:page.entries, offset:page.offset, matched:page.matched});
     drawPage();
     $('filelist').scrollTop = 0;
+    rendered = true;
   } catch (err) {
-    if (err.name === 'AbortError') return;
-    if (listing === current && request === current.pageRequest) showAlert('分页加载失败',err.message);
+    if (err.name !== 'AbortError' && listing === current && request === current.pageRequest) {
+      showAlert('分页加载失败', err.message + '。当前页内容已保留，可重试。');
+    }
+  } finally {
+    if (listing === current && request === current.pageRequest) {
+      pageLoading = false;
+      $('filelist').setAttribute('aria-busy', 'false');
+      if (rendered) syncPageControls(); else drawPage();
+    }
   }
 }
 function drawPage() {
@@ -490,18 +517,22 @@ function drawPage() {
     row.append(box,name,pathDetails(e.Path),size);
     frag.appendChild(row);
   }
+  if (!entries.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty';
+    empty.textContent = '没有匹配的文件，可调整搜索词或关闭「只看已选」';
+    frag.appendChild(empty);
+  }
   fl.replaceChildren(frag);
-  toggle.disabled = !entries.length;
   toggle.onclick = () => {
     const check = !entries.every(chosen);
     for (const e of entries) change(e, check);
     drawPage();
     if ($('tree-only').checked) loadPage(offset);
   };
-  $('page-prev').disabled = !offset;
-  $('page-next').disabled = offset + entries.length >= matched;
-  $('page-prev').onclick = () => loadPage(offset - 200);
-  $('page-next').onclick = () => loadPage(offset + 200);
+  syncPageControls();
+  $('page-prev').onclick = () => { if (!pageLoading) loadPage(Math.max(0, offset - 200)); };
+  $('page-next').onclick = () => { if (!pageLoading) loadPage(offset + 200); };
   $('page-range').textContent = matched ? (offset + 1) + '–' + (offset + entries.length) + ' / ' + matched : '无匹配文件';
   update();
 }
