@@ -7,6 +7,8 @@
 #
 # 可选环境变量：
 #   YUZIP_ARCHS=x86        只构建指定架构（空格分隔，如 "x86" 或 "x86 arm"；默认两个都构建）
+#   YUZIP_SMOKE=1          Linux 下对未签名 x86 产物运行 tools/smoke_fpk.py 完整冒烟
+#                          （构建完成会自动做轻量整包自检；完整冒烟需服务启动，仅 Linux 支持）
 #
 # 依赖：bash、curl、tar、xz、python3，以及 fnOS 的
 # `fnpack` 工具（获取方式见 README）。
@@ -381,6 +383,44 @@ choose_sign_opt() {
 }
 choose_sign_opt
 
+# 轻量整包自检：FPK 是 gzip tar，外层含 manifest 与 app.tgz；
+# 校验结构完整、manifest 内嵌的 app.tgz MD5 与实际一致，防“能出包但内容是坏的”。
+verify_fpk() {
+  local fpk=$1
+  "$PY" - "$fpk" <<'PY'
+import tarfile, sys
+path = sys.argv[1]
+try:
+    with tarfile.open(path, "r:gz") as outer:
+        names = outer.getnames()
+        for req in ("manifest", "app.tgz", "ICON.PNG"):
+            if req not in names:
+                print(f"FPK lacks {req}: {path}", file=sys.stderr)
+                sys.exit(1)
+        manifest = outer.extractfile("manifest").read().decode("utf-8", "replace")
+        import hashlib, re
+        digest = hashlib.md5()
+        app_tgz = outer.extractfile("app.tgz")
+        if app_tgz is None:
+            print(f"FPK app.tgz is not a regular file: {path}", file=sys.stderr)
+            sys.exit(1)
+        while True:
+            chunk = app_tgz.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+        got = digest.hexdigest()
+        matched = re.search(r"(?m)^\s*checksum\s*=\s*([0-9a-fA-F]{32})\s*$", manifest)
+        if not matched or matched.group(1).lower() != got:
+            print(f"app.tgz md5 {got} does not match manifest checksum of {path}", file=sys.stderr)
+            sys.exit(1)
+except (tarfile.TarError, OSError) as exc:
+    print(f"bad FPK {path}: {exc}", file=sys.stderr)
+    sys.exit(1)
+print(f"FPK integrity ok: {path}")
+PY
+}
+
 build_one() {
   local st=$1 arch=$2 f out=""
   local st_dir="$ROOT/$st"
@@ -393,6 +433,7 @@ build_one() {
     out=$f
   done
   [ -n "$out" ] && [ -s "$out" ] || die "fnpack produced no package for $arch"
+  verify_fpk "$out"
   mv "$out" "dist/com.yu.yuzip-${VERSION}-${arch}.fpk"
   rm -rf "$FPK_TMPDIR"
   FPK_TMPDIR=""
@@ -401,6 +442,23 @@ build_one() {
 
 case " $ARCHS " in *" x86 "*) build_one stage-x86 x86 ;; esac
 case " $ARCHS " in *" arm "*) build_one stage-arm arm ;; esac
+
+# 可选完整冒烟：与 CI 同源的 smoke_fpk.py 会解包并真实启动服务（仅 Linux 支持），
+# 且要求未签名 x86 包；比上面的轻量自检严得多。
+if [ "${YUZIP_SMOKE:-0}" = "1" ]; then
+  case $(uname -s) in
+    Linux)
+      if [ -n "$SIGN_OPT" ]; then
+        die "YUZIP_SMOKE=1 requires UNSIGNED packages, but SIGN_OPT='$SIGN_OPT' (set YUZIP_NOSIGN=1 to disable signing)"
+      fi
+      log "running full FPK smoke via tools/smoke_fpk.py"
+      "$PY" "$ROOT/tools/smoke_fpk.py" "$ROOT/dist/com.yu.yuzip-${VERSION}-x86.fpk"
+      ;;
+    *)
+      log "YUZIP_SMOKE=1 ignored: full smoke (smoke_fpk.py) needs Linux, current is $(uname -s)"
+      ;;
+  esac
+fi
 
 echo
 ls -lh dist/*.fpk

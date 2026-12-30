@@ -16,6 +16,7 @@ _DOWNLOAD_STOP = threading.Event()
 _DOWNLOAD_LOCKS = [threading.Lock() for _ in range(64)]
 _DOWNLOAD_STATUS = {}
 _DOWNLOAD_VIEWS = {}
+_DOWNLOAD_VIEW_SIG = {}
 _DOWNLOAD_USERS = set()
 _DOWNLOAD_GUARD = threading.Lock()
 _DOWNLOAD_VERSION = 3
@@ -30,6 +31,7 @@ _DOWNLOAD_ACTIVE_LOCK = threading.Lock()
 _DOWNLOAD_POOL_SIZE = int(os.environ.get("YUZIP_DOWNLOAD_POOL_SIZE", "4"))
 _DOWNLOAD_BASELINE_ONCE = set()
 _DOWNLOAD_HISTORY = {}
+_DOWNLOAD_HISTORY_LOCK = threading.Lock()
 _HISTORY_TOKEN_TTL = 600
 _HISTORY_TOKEN_MAX = 32
 _SEED_POLICIES = ("keep", "skip", "normal")
@@ -95,12 +97,27 @@ def _join_lines(parts):
     return "\n".join(seen)
 
 
+def _next_check_for(uid):
+    key = str(int(uid))
+    if key in _DOWNLOAD_NEXT:
+        return _DOWNLOAD_NEXT[key]
+    return _DOWNLOAD_NEXT.get(uid)
+
+
+def _download_file_sig(uid):
+    try:
+        st = os.stat(_download_store(uid))
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def download_snapshot(uid, revision):
     # 任务页轮询只读内存快照，不等待下载器网络请求。
     with _DOWNLOAD_GUARD:
         view = _DOWNLOAD_VIEWS.get(str(int(uid)))
         if view and view["revision"] != revision:
-            return {**view, "serverNow": time.time()}
+            return {**view, "nextCheck": _next_check_for(uid), "serverNow": time.time()}
 
 
 def _check_provider(state, provider):
@@ -265,6 +282,8 @@ def _save_downloads(uid, state):
     state["version"] = _DOWNLOAD_VERSION
     _write_downloads(uid, state)
     with _DOWNLOAD_GUARD:
+        # 文件已变化：旧视图签名失效，下次 list 走一次加锁加载并重建视图。
+        _DOWNLOAD_VIEW_SIG.pop(str(int(uid)), None)
         if (("providerErrors" in state or state.get("connected"))
                 and any(r.get("enabled") for r in state.get("rules", []))):
             _DOWNLOAD_USERS.add(uid)
@@ -398,7 +417,7 @@ def _record_dedup(state, fingerprint, marker, path):
     paths[mkey] = path
     # 仅按插入顺序淘汰最旧记录，避免每次入队全量重建 keep 集合。
     while len(paths) > _DEDUP_LIMIT * 2:
-        paths.popitem(last=False)
+        del paths[next(iter(paths))]
 
 
 def verify_download(path, dest, uid, expected=None, remove=False):
@@ -512,8 +531,8 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
             core.JOBS[jid]["_settings_snapshot"] = dict(prefs)
         before = state["submitted"], state.get("delivered", [])
         before_paths = dict(state.get("dedupPaths") or {})
-        _record_dedup(state, fingerprint, marker, path)
         try:
+            _record_dedup(state, fingerprint, marker, path)
             _save_downloads(uid, state)
             jobs.submit_job(jid, extract.do_extract, params)
         except Exception:
@@ -997,14 +1016,15 @@ def _history_preview(uid, state, rule):
     token = ""
     if internal:
         now = time.time()
-        for stale in [key for key, value in _DOWNLOAD_HISTORY.items()
-                      if not isinstance(value, dict) or now - value.get("time", 0) > _HISTORY_TOKEN_TTL]:
-            _DOWNLOAD_HISTORY.pop(stale, None)
-        while len(_DOWNLOAD_HISTORY) >= _HISTORY_TOKEN_MAX:
-            oldest = min(_DOWNLOAD_HISTORY, key=lambda key: _DOWNLOAD_HISTORY[key].get("time", 0))
-            _DOWNLOAD_HISTORY.pop(oldest, None)
-        token = uuid.uuid4().hex
-        _DOWNLOAD_HISTORY[token] = {"uid": uid, "rule": rule["id"], "items": internal, "time": now}
+        with _DOWNLOAD_HISTORY_LOCK:
+            for stale in [key for key, value in _DOWNLOAD_HISTORY.items()
+                          if not isinstance(value, dict) or now - value.get("time", 0) > _HISTORY_TOKEN_TTL]:
+                _DOWNLOAD_HISTORY.pop(stale, None)
+            while len(_DOWNLOAD_HISTORY) >= _HISTORY_TOKEN_MAX:
+                oldest = min(_DOWNLOAD_HISTORY, key=lambda key: _DOWNLOAD_HISTORY[key].get("time", 0))
+                _DOWNLOAD_HISTORY.pop(oldest, None)
+            token = uuid.uuid4().hex
+            _DOWNLOAD_HISTORY[token] = {"uid": uid, "rule": rule["id"], "items": internal, "time": now}
     return {"token": token, "lines": lines, "candidates": candidates}
 
 
@@ -1012,7 +1032,8 @@ def _history_add(uid, state, rule, token, ids):
     """按预览令牌添加用户主动选择的压缩包；重新执行权限、格式和去重校验。"""
     if not isinstance(token, str) or not token:
         raise ValueError("补查结果已失效，请重新补查历史")
-    entry = _DOWNLOAD_HISTORY.get(token)
+    with _DOWNLOAD_HISTORY_LOCK:
+        entry = _DOWNLOAD_HISTORY.get(token)
     if (not isinstance(entry, dict) or entry.get("uid") != uid or entry.get("rule") != rule["id"]
             or time.time() - entry.get("time", 0) > _HISTORY_TOKEN_TTL):
         raise ValueError("补查结果已过期或不属于当前监控，请重新补查历史")
@@ -1057,7 +1078,8 @@ def _history_add(uid, state, rule, token, ids):
             break
         except (ValueError, OSError, RuntimeError) as exc:
             errors.append(str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "文件暂不可访问")
-    _DOWNLOAD_HISTORY.pop(token, None)
+    with _DOWNLOAD_HISTORY_LOCK:
+        _DOWNLOAD_HISTORY.pop(token, None)
     if added:
         _save_downloads(uid, state)
     return {"added": added, "already": already, "errors": _join_lines(errors)}
@@ -1087,14 +1109,17 @@ def _download_view(uid, state):
         result.append({**item, "checked": checked, "error": error, "summary": summary})
     view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
             "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", ""),
-            "checkInterval": _download_interval(state), "nextCheck": _DOWNLOAD_NEXT.get(uid)}
+            "checkInterval": _download_interval(state), "nextCheck": _next_check_for(uid)}
+    key = str(int(uid))
+    sig = _download_file_sig(uid)
     with _DOWNLOAD_GUARD:
-        previous = _DOWNLOAD_VIEWS.get(uid, {})
+        previous = _DOWNLOAD_VIEWS.get(key, {})
         if previous and _view_signature(previous) == _view_signature(view):
             view["revision"] = previous["revision"]
         else:
             view["revision"] = uuid.uuid4().hex
-        _DOWNLOAD_VIEWS[uid] = view
+        _DOWNLOAD_VIEWS[key] = view
+        _DOWNLOAD_VIEW_SIG[key] = sig
     return {**view, "serverNow": time.time()}
 
 
@@ -1132,6 +1157,15 @@ def download_action(uid, data):
         else:
             _validate_directories(data, uid)
         return {"verified": True}
+    if action == "list":
+        # 列表轮询优先返回已构建的内存视图：状态文件未变时无需排队等下载器网络检查，也不重复读盘。
+        key = str(int(uid))
+        sig = _download_file_sig(uid)
+        with _DOWNLOAD_GUARD:
+            view = _DOWNLOAD_VIEWS.get(key)
+            cached_sig = _DOWNLOAD_VIEW_SIG.get(key)
+        if view is not None and sig == cached_sig:
+            return {**view, "nextCheck": _next_check_for(uid), "serverNow": time.time()}
     lock = _DOWNLOAD_LOCKS[int(uid) % len(_DOWNLOAD_LOCKS)]
     with lock:
         state = _load_downloads(uid)

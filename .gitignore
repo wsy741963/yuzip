@@ -48,8 +48,9 @@ Icon?
 # 编辑器 / 系统杂项
 .idea/
 .vscode/
+.workbuddy/
+.trae/
 *.swp
 *~
 Thumbs.db
 desktop.ini
-.workbuddy/

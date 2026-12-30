@@ -649,13 +649,17 @@ def _compact_listing(result, uid, paged=False):
         sizes = {i: int(entries[i].get("Size") or 0) for i in indices}
         folded = [name.casefold() if name else "" for name in names]
         types = {i: os.path.splitext(names[i])[1].casefold() for i in indices}
-        pages = (sizes, sorted(indices, key=lambda i: folded[i]), folded, types)
+        order = sorted(indices, key=lambda i: folded[i])
+        # 预生成按大小/类型的稳定排序索引：分页请求只做过滤，不再每页全量重排。
+        by_size = sorted(order, key=sizes.get, reverse=True)
+        by_type = sorted(order, key=types.get)
+        pages = (sizes, order, folded, types, by_size, by_type)
         root, single = _yz_extract._top_folders(entries)
         result.update(paged=True, fileCount=len(indices), totalBytes=sum(sizes.values()),
                       outputRoot=root if single else _yz_extract._archive_stem(result["path"]))
         result.update(_page(names, pages, {}))
     with _SELECTION_LOCK:
-        estimate = sum(96 + 4 * len(name or "") for name in names) + (112 * len(indices) if pages else 0)
+        estimate = sum(96 + 4 * len(name or "") for name in names) + (128 * len(indices) if pages else 0)
         if estimate > 96 * 1024 * 1024:
             raise ValueError("目录索引超过 96 MiB，请拆分归档")
         _SELECTIONS[token] = (str(uid), identity, names, now + 1800, pages, estimate)
@@ -748,27 +752,40 @@ def _selection_row(data, uid, key):
 
 
 def _page(names, pages, data):
-    if len(pages) == 4:
+    if len(pages) == 6:
+        sizes, order, folded, types, by_size, by_type = pages
+    elif len(pages) == 4:
         sizes, order, folded, types = pages
+        by_size = by_type = None
     else:
         sizes, order = pages
-        folded = types = None
+        folded = types = by_size = by_type = None
     term = str(data.get("query", "")).strip().casefold()
-    if term:
-        if folded is None:
-            order = [i for i in order if term in names[i].casefold()]
-        else:
-            order = [i for i in order if term in folded[i]]
-    if data.get("only"):
-        selected = set(data["ids"])
-        order = [i for i in order if (i in selected) != bool(data.get("exclude"))]
+    only = bool(data.get("only"))
+    selected = set(data["ids"]) if only else None
+    exclude = bool(data.get("exclude"))
     if data.get("sort") == "size":
-        order = sorted(order, key=sizes.get, reverse=True)
+        base = by_size if by_size is not None else sorted(order, key=sizes.get, reverse=True)
     elif data.get("sort") == "type":
-        if types is None:
-            order = sorted(order, key=lambda i: os.path.splitext(names[i])[1].casefold())
+        if by_type is not None:
+            base = by_type
+        elif types is not None:
+            base = sorted(order, key=types.get)
         else:
-            order = sorted(order, key=types.get)
+            base = sorted(order, key=lambda i: os.path.splitext(names[i])[1].casefold())
+    else:
+        base = order
+    if term or only:
+        filtered = []
+        for i in base:
+            if term and term not in (folded[i] if folded is not None else names[i].casefold()):
+                continue
+            if only and ((i in selected) == exclude):
+                continue
+            filtered.append(i)
+        order = filtered
+    else:
+        order = base
     offset = min(max(0, int(data.get("offset", 0))), max(0, (len(order)-1)//200*200))
     return {"matched": len(order), "offset": offset, "entries": [
         {"Path": names[i], "Size": sizes[i], "memberId": i} for i in order[offset:offset+200]]}

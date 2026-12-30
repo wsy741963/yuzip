@@ -445,7 +445,7 @@ def _post_downloads(handler, data, uid):
         raise ValueError("下载联动只接受 JSON 请求")
     try:
         result = downloads.download_action(str(int(uid)), data)
-    except (OSError, TypeError, KeyError):
+    except (OSError, KeyError):
         raise ValueError("无法读取下载器或保存配置，请检查应用状态") from None
     _yz_http_helpers.json_response(handler, 200, {"ok": True, **result})
 
@@ -1411,6 +1411,9 @@ class Handler(BaseHTTPRequestHandler):
         data["uid"] = int(uid)
         # 禁止客户端提供内部的身份、临时文件或重试标记。
         data = {k: v for k, v in data.items() if not k.startswith("_")}
+        if path in ("/api/batch-precheck", "/api/batch-extract") and isinstance(data.get("paths"), list) and len(data["paths"]) > 200:
+            _yz_http_helpers.error(self, 400, "单批最多 200 个外包，请分批提交")
+            return
         try:
             if path not in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
                 return Handler._dispatch(self, path, data, uid)
@@ -1672,7 +1675,6 @@ def main():
     # 开发开关会跳过 ACL 并注入默认 uid，必须在启动日志里显眼提示，防止误入生产。
     if _yz_acl._dev_no_acl():
         _yz_http_helpers.log("WARNING: YUZIP_DEV_NO_ACL 已开启且无 TRIM_API_TOKEN —— ACL 已禁用、请求将使用默认 uid，切勿用于生产")
-    sweep_stale_tempfiles()
     sock_dir = os.path.dirname(_yz_config.SOCKET_PATH)
     os.makedirs(sock_dir, exist_ok=True, mode=0o700)
     # 单实例锁：防止重复启动时第二个进程删掉正在运行实例的 Unix socket 文件。
@@ -1683,6 +1685,8 @@ def main():
         os.close(lock_fd)
         _yz_http_helpers.log("ERROR: another yuzip server is already running")
         sys.exit(1)
+    # 取得单实例锁后再清理残留临时文件，避免重复启动误删运行中实例的临时产物。
+    sweep_stale_tempfiles()
     if os.path.lexists(_yz_config.SOCKET_PATH):
         # 只清理真正的 socket 文件，避免跟随/误删预置的普通文件或符号链接。
         if not stat.S_ISSOCK(os.lstat(_yz_config.SOCKET_PATH).st_mode):

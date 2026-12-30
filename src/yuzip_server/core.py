@@ -219,7 +219,7 @@ _RUNNING_LIGHT = 0
 _MEM_CACHE = None      # (monotonic, 可用内存 MB)，避免轮询反复读 /proc
 # 以下缓存用 OrderedDict 实现 LRU，均在 _CACHE_LOCK 下访问。
 _FORMAT_CACHE = collections.OrderedDict()
-_FORMAT_CACHE_MAX = 256  # 缓存上限，防止长期运行后无限增长
+_FORMAT_CACHE_MAX = 2048  # 缓存上限，防止长期运行后无限增长；覆盖大目录下载联动的内容探测结果
 # 前缀探测要读尾部 64 KiB，按 (大小, mtime_ns) 缓存。
 _ZIP_PREFIX_CACHE = collections.OrderedDict()
 _ZIP_PREFIX_CACHE_MAX = 256

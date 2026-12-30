@@ -20,7 +20,8 @@ def smoke(package):
         with tarfile.open(package) as outer:
             outer.extractall(root, filter="data")
         manifest = (root / "manifest").read_text(encoding="utf-8")
-        assert hashlib.md5((root / "app.tgz").read_bytes()).hexdigest() in manifest
+        checksum = re.search(r"(?m)^\s*checksum\s*=\s*([0-9a-fA-F]{32})\s*$", manifest)
+        assert checksum and checksum.group(1).lower() == hashlib.md5((root / "app.tgz").read_bytes()).hexdigest()
         app = root / "app"
         with tarfile.open(root / "app.tgz") as inner:
             inner.extractall(app, filter="data")

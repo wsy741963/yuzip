@@ -43,22 +43,38 @@ def _still_owned(path, files):
 
 def _stage_inventory(source, final, job):
     files, dirs, size = {}, [], 0
-    for folder, children, names in os.walk(source, onerror=_raise_walk_error):
+
+    def walk(folder, dest):
+        nonlocal size
         if job.get("cancelled"):
             raise RuntimeError("任务已取消")
-        dest = os.path.join(final, os.path.relpath(folder, source)) if folder != source else final
         dirs.append(dest)
-        for name in children:
-            if os.path.islink(os.path.join(folder, name)):
-                raise ValueError("拒绝提交符号链接目录")
-        for name in names:
-            src = os.path.join(folder, name)
-            if os.path.islink(src) or not os.path.isfile(src):
+        with os.scandir(folder) as it:
+            entries = list(it)
+        folder_size = 0
+        subdirs = []
+        for entry in entries:
+            if entry.is_symlink():
+                try:
+                    isdir = entry.is_dir()
+                except OSError:
+                    isdir = False
+                raise ValueError("拒绝提交符号链接目录" if isdir else "拒绝提交特殊文件")
+            if entry.is_dir(follow_symlinks=False):
+                subdirs.append((entry.path, os.path.join(dest, entry.name)))
+            elif entry.is_file(follow_symlinks=False):
+                st = entry.stat(follow_symlinks=False)
+                files[os.path.join(dest, entry.name)] = (
+                    st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                folder_size += st.st_size
+            else:
                 raise ValueError("拒绝提交特殊文件")
-            stamp = _stamp(src)
-            files[os.path.join(dest, name)] = stamp
-            size += stamp[2]
+        size += folder_size
         _check_budget(job, size)
+        for path, child_dest in subdirs:
+            walk(path, child_dest)
+
+    walk(source, final)
     return files, dirs, size
 
 
@@ -102,13 +118,16 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
     backup = record = recovery = journal = None
     keep = False
     try:
+        verified_dirs = set()
         for directory in dirs:
             _yz_pathutil.recheck_path(directory)
+            verified_dirs.add(directory)
             if not os.path.lexists(directory):
                 os.mkdir(directory)
                 created.append(directory)
             elif not os.path.isdir(directory):
                 raise ValueError("目标位置被同名文件占用：" + directory)
+        prefix = final if final.endswith(os.sep) else final + os.sep
         pending = list(files.items())
         pos = 0
         while pos < len(pending):
@@ -118,8 +137,15 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             for dest, stamp in chunk:
                 if job.get("cancelled"):
                     raise RuntimeError("任务已取消")
-                src = os.path.join(source, os.path.relpath(dest, final))
-                _yz_pathutil.recheck_path(dest)
+                src = source + dest[len(final):] if dest.startswith(prefix) else os.path.join(
+                    source, os.path.relpath(dest, final))
+                # 目录已在上面逐个复核 realpath；文件只需确认父目录已复核且自身不是符号链接。
+                parent = os.path.dirname(dest)
+                if parent not in verified_dirs:
+                    _yz_pathutil.recheck_path(parent)
+                    verified_dirs.add(parent)
+                if os.path.islink(dest):
+                    raise ValueError("目标路径在校验后发生变化，已取消: %s" % dest)
                 old = None
                 if os.path.lexists(dest):
                     if not overwrite:

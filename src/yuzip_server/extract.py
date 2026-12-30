@@ -1019,10 +1019,8 @@ def extract_tar_stream(job, path, dest, members, overwrite, threads, password, c
     _set_cleanup_allowed(job, None if tar_entries is None else
                          [e.get("Path") or e.get("Name") for e in tar_entries],
                          prefix, codec)
-    if tar_entries:
-        expected = _yz_listing.check_targets(tar_entries, members, None if job.get("_expected_files") else job)
-        if not job.get("_expected_files"):
-            job["_expected_files"] = expected
+    if tar_entries and not job.get("_expected_files"):
+        job["_expected_files"] = _yz_listing.check_targets(tar_entries, members, job)
     _yz_commit._check_budget(job, _tar_total)
     _yz_acl._check_free_space(dest, _tar_total, job=job)
     tar_files = sum(1 for e in tar_entries if not e.get("Folder")) if tar_entries else None
@@ -1200,6 +1198,8 @@ def _auto_rename_note(before, dest, after_files=None):
 
 def _raw_name_candidate(name):
     """磁盘名为非 UTF-8 字节或旧版 PUA 转义时返回原始字节名，否则 None。"""
+    if name.isascii():
+        return None
     try:
         text = name.decode("utf-8")
     except UnicodeDecodeError:
@@ -2349,10 +2349,8 @@ def _extract_7z_branch(job, ctx):
     _total, entries = _yz_listing._archive_size_guard(zpath, job=job, password=pwd_arg, forced_type=forced_type,
                                           size_confirmed=size_confirmed, members=members)
     _yz_core._job_speed_total(job, _total)
-    if entries:
-        expected = _yz_listing.check_targets(entries, members, None if job.get("_expected_files") else job)
-        if not job.get("_expected_files"):
-            job["_expected_files"] = expected
+    if entries and not job.get("_expected_files"):
+        job["_expected_files"] = _yz_listing.check_targets(entries, members, job)
     _yz_commit._check_budget(job, _total)
     _yz_acl._check_free_space(dest, _total, job=job)
     # 归档内文件总数（不含目录），用于精确计算被跳过的同名文件数。
