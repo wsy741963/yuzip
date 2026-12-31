@@ -80,7 +80,7 @@ def _make_samples(size_mb):
     return samples
 
 
-MIN_ABS_CPU = 0.05  # CPU 比较的最小绝对容差（秒），避免基线接近 0 时阈值过严
+MIN_ABS_CPU = 0.02  # CPU 比较的最小绝对容差（秒），保留 20ms 抖动余量同时避免基线近 0 时放大数十倍
 _METRICS = ("seconds", "cpu", "child_cpu")
 
 
@@ -109,9 +109,9 @@ def evaluate_baseline(doc, results, size_mb, max_regress, max_cpu_regress, allow
     """返回 (回归消息列表, 需重建写回的基线文档或 None, 提示列表)。默认不匹配即失败，避免门禁被静默跳过。"""
     meta, base_samples, is_new = _split_baseline(doc)
     cur_meta = _bench_meta(size_mb)
-    meta_match = (is_new and meta.get("size_mb") == size_mb
-                  and meta.get("machine") == cur_meta["machine"]
-                  and meta.get("os", cur_meta["os"]) == cur_meta["os"])
+    meta_match = (is_new and all(
+        key in meta and meta[key] == cur_meta[key] for key in ("os", "machine", "size_mb")
+    ))
     missing = sorted(n for n in results if n not in base_samples)
     if not meta_match or missing:
         reason = []

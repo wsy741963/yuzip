@@ -59,6 +59,8 @@ class _UnsupportedScope(ValueError):
 
 
 _FRESH_SCOPE = threading.local()
+# 记录本线程最近一次 check_acl 是否因网关异常/超时返回 False，供统计区分明确拒绝与瞬时故障。
+_ACL_TLS = threading.local()
 
 
 class fresh_scope:
@@ -124,6 +126,7 @@ def _trim_file(method, data):
 
 def check_acl(path, uid, mode="read", *, fresh=False):
     """调 trim.file.checkUserACL：True 允许 / False 拒绝，默认失败关闭；开发开关且无 token 时返回 None。"""
+    _ACL_TLS.transient = False
     token = os.environ.get("TRIM_API_TOKEN", "")
     if not token:
         if _dev_no_acl(token):
@@ -149,6 +152,7 @@ def check_acl(path, uid, mode="read", *, fresh=False):
         if isinstance(data, list) and data:
             data = data[0]
         if not isinstance(data, dict):
+            _ACL_TLS.transient = True
             _yz_http_helpers.log("ACL check: unexpected response shape, denying")
             return False
         key = {"read": "readable", "write": "writable", "delete": "deletable"}.get(mode, "readable")
@@ -160,8 +164,104 @@ def check_acl(path, uid, mode="read", *, fresh=False):
         return result
     except Exception as exc:
         # ACL 不可达必须拒绝，不能退化成所有人可读写。
+        _ACL_TLS.transient = True
         _yz_http_helpers.log("ACL check failed (%s), denying" % exc)
         return False
+
+
+def check_acl_batch(paths, uid, mode="read", *, fresh=False):
+    """批量查询权限并回填缓存：优先 checkUserACL 的 path 数组参数（每批 100 条）。
+
+    返回 {path: True/False/None}；按返回项 path 严格映射，未返回项一律 False（fail-closed）；
+    批量接口报错或不支持时安全回退逐条 check_acl，绝不 fail-open。
+    """
+    ordered, seen = [], set()
+    for p in paths or ():
+        if isinstance(p, str) and p and p not in seen:
+            seen.add(p)
+            ordered.append(p)
+    token = os.environ.get("TRIM_API_TOKEN", "")
+    if not token:
+        if _dev_no_acl(token):
+            return {p: None for p in ordered}
+        _yz_http_helpers.log("ACL check: missing TRIM_API_TOKEN, denying")
+        return {p: False for p in ordered}
+    if not _yz_core.valid_uid(uid):
+        _yz_http_helpers.log("ACL check: missing or invalid X-Trim-Userid, denying")
+        return {p: False for p in ordered}
+
+    result = {}
+    key = {"read": "readable", "write": "writable", "delete": "deletable"}.get(mode, "readable")
+    memo = getattr(_FRESH_SCOPE, "memo", None)
+    cacheable = mode == "read"
+
+    def _memo_key(p):
+        return ("acl", mode, p, uid) if memo is not None and (fresh or mode != "read") else None
+
+    def _store(p, verdict):
+        if cacheable:
+            _acl_cache_store(("read", p, uid), verdict)
+        mk = _memo_key(p)
+        if mk is not None:
+            memo[mk] = verdict
+        result[p] = verdict
+
+    todo = []
+    for p in ordered:
+        mk = _memo_key(p)
+        if mk is not None and mk in memo:
+            result[p] = memo[mk]
+            continue
+        if cacheable and not fresh:
+            cached = _acl_cached(("read", p, uid))
+            if cached is not None:
+                result[p] = cached
+                continue
+        todo.append(p)
+
+    for start in range(0, len(todo), 100):
+        batch = todo[start:start + 100]
+        try:
+            data = _trim_file("trim.file.checkUserACL", {"uid": int(uid), "path": list(batch)})
+            if not isinstance(data, list):
+                raise ValueError("批量 ACL 响应非列表")
+            # 多路径却返回无 path 字段的非空列表，说明网关未按数组模式回包，回退逐条核对。
+            if len(batch) > 1 and data and not any(
+                    isinstance(item, dict) and isinstance(item.get("path"), str) for item in data):
+                raise _UnsupportedScope("网关未返回批量 path 映射")
+            by_path = {}
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                item_path = item.get("path")
+                if isinstance(item_path, str):
+                    by_path.setdefault(item_path, item)
+                elif len(batch) == 1 and len(data) == 1:
+                    # 与单路径 check_acl 的 data.get("path", path) 缺省行为一致。
+                    by_path.setdefault(batch[0], item)
+            for p in batch:
+                item = by_path.get(p)
+                if item is None:
+                    # 网关漏返回项不写共享缓存，回退单条核验，避免误拒持续整个 TTL。
+                    result[p] = check_acl(p, uid, mode, fresh=fresh)
+                    continue
+                verdict = bool(item.get(key) is True and item.get("path", p) == p)
+                _store(p, verdict)
+        except Exception as exc:
+            # 含 _UnsupportedScope、网络/网关错误：回退逐条 check_acl（内部同样 fail-closed 且复用缓存）。
+            if not isinstance(exc, _UnsupportedScope):
+                _yz_http_helpers.log("ACL batch check failed (%s), fallback to single" % exc)
+            for p in batch:
+                verdict = check_acl(p, uid, mode, fresh=fresh)
+                # check_acl 内部已缓存真实判定；瞬时网关失败返回的 fail-closed False 绝不写缓存或 memo，
+                # 避免把 10s 缓存污染成“明确无权限”。
+                if not getattr(_ACL_TLS, "transient", False):
+                    mk = _memo_key(p)
+                    if mk is not None:
+                        memo[mk] = verdict
+                result[p] = verdict
+    return result
+
 
 def nearest_existing(path):
     """向上找到第一个已存在的目录；用于在目标目录尚未创建时检查写权限。"""
@@ -613,6 +713,13 @@ def acl_denied(path, uid, mode="read"):
     """网关 ACL 明确拒绝即拦下；新目标问最近已存在父目录；不做属主/进程权限兜底。"""
     with fresh_scope():
         return _acl_denied(path, uid, mode)
+
+
+def acl_denied_status(path, uid, mode="read"):
+    """返回 (denied, transient_error)：网关查询异常/超时导致拒绝时 transient_error=True。"""
+    _ACL_TLS.transient = False
+    denied = acl_denied(path, uid, mode)
+    return denied, bool(getattr(_ACL_TLS, "transient", False))
 
 
 def _acl_denied(path, uid, mode="read"):

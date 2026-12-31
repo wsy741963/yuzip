@@ -152,17 +152,17 @@ pub fn ctr_xor_be(cipher: &Cipher, iv: &[u8; 16], data: &mut [u8]) {
 
 /// PBKDF2-HMAC-SHA1（WinZip AES 固定 1000 轮）。
 pub fn pbkdf2_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    let base_mac = <Hmac<Sha1> as Mac>::new_from_slice(password)
+        .expect("HMAC accepts keys of any length");
     let mut block_index: u32 = 1;
     for chunk in out.chunks_mut(20) {
-        let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(password)
-            .expect("HMAC accepts keys of any length");
+        let mut mac = base_mac.clone();
         mac.update(salt);
         mac.update(&block_index.to_be_bytes());
         let mut u = mac.finalize().into_bytes();
         let mut t = u;
         for _ in 1..iterations {
-            let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(password)
-                .expect("HMAC accepts keys of any length");
+            let mut mac = base_mac.clone();
             mac.update(&u);
             u = mac.finalize().into_bytes();
             for (dst, src) in t.iter_mut().zip(u.iter()) {
@@ -196,6 +196,38 @@ mod tests {
         );
         let hex: String = out.iter().map(|b| format!("{:02x}", b)).collect();
         assert_eq!(hex, expected);
+    }
+
+    #[test]
+    fn pbkdf2_rfc6070_and_multiblock_vectors() {
+        // RFC 6070 官方向量（iters=1/2/4096 与 dkLen=25 跨块非整除）及 AES-256 66B 派生向量。
+        let cases: &[(&[u8], &[u8], u32, &str)] = &[
+            (b"password", b"salt", 1, "0c60c80f961f0e71f3a9b524af6012062fe037a6"),
+            (b"password", b"salt", 2, "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"),
+            (b"password", b"salt", 4096, "4b007901b765489abead49d926f721d065a429c1"),
+            (
+                b"passwordPASSWORDpassword",
+                b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+                4096,
+                "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038",
+            ),
+        ];
+        for &(password, salt, iterations, expected) in cases {
+            let mut out = vec![0u8; expected.len() / 2];
+            pbkdf2_sha1(password, salt, iterations, &mut out);
+            let hex: String = out.iter().map(|b| format!("{:02x}", b)).collect();
+            assert_eq!(hex, expected, "PBKDF2 向量不匹配 iters={iterations}");
+        }
+        let mut dk66 = [0u8; 66];
+        pbkdf2_sha1(b"password", b"saltsaltsaltsalt", 1000, &mut dk66);
+        let hex66: String = dk66.iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(
+            hex66,
+            concat!(
+                "d855b0fe80bb4d092c922cc2fbcd655a598500c3f37ee514f6349d3c02d2f7",
+                "92c8cb9a3bcdc1e379bdce459284c26244c511d04891458cb47ad91be6f659af07f6bc"
+            )
+        );
     }
 
     #[test]

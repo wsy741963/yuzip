@@ -58,8 +58,10 @@ def stat_sources(paths, uid):
                 limit = _yz_core.STAT_MAX_FILES
                 stack = [p]
                 truncated = False
+                partial_acl_error = False
                 while stack and not truncated:
                     current = stack.pop()
+                    subdirs = []
                     try:
                         with os.scandir(current) as entries:
                             for entry in entries:
@@ -68,7 +70,7 @@ def stat_sources(paths, uid):
                                     break
                                 try:
                                     if entry.is_dir(follow_symlinks=False):
-                                        stack.append(entry.path)
+                                        subdirs.append(entry.path)
                                         continue
                                     # 与 os.walk 默认行为一致：指向目录的符号链接不计入文件统计
                                     if entry.is_symlink() and entry.is_dir(follow_symlinks=True):
@@ -82,8 +84,32 @@ def stat_sources(paths, uid):
                                     pass
                     except OSError:
                         continue
+                    if truncated or not subdirs:
+                        continue
+                    # 子目录批量预热 ACL 缓存（内部每 100 条一次批量 RPC），避免逐子目录串行 RPC。
+                    for start in range(0, len(subdirs), 500):
+                        try:
+                            _yz_acl.check_acl_batch(subdirs[start:start + 500], uid, "read")
+                        except Exception:
+                            pass
+                    for sub in subdirs:
+                        try:
+                            denied, transient = _yz_acl.acl_denied_status(sub, uid)
+                        except Exception:
+                            denied, transient = True, True
+                        if denied:
+                            # 明确无权限的子目录跳过属正常行为；网关异常导致的跳过需标注结果不完整。
+                            if transient:
+                                partial_acl_error = True
+                            continue
+                        stack.append(sub)
+                errors = []
                 if truncated:
-                    item["error"] = "目录文件过多，仅统计前 %d 个" % limit
+                    errors.append("目录文件过多，仅统计前 %d 个" % limit)
+                if partial_acl_error:
+                    errors.append("部分子目录权限查询异常，统计结果可能不完整")
+                if errors:
+                    item["error"] = "；".join(errors)
             else:
                 item["size"] = os.path.getsize(p)
                 item["files"] = 1
@@ -91,8 +117,12 @@ def stat_sources(paths, uid):
             item["error"] = str(exc)
         return item
 
-    # ACL 查询是网络往返：多个源路径并行核对，避免逐个串行拖慢批量统计。
+    # ACL 查询是网络往返：多个源路径先批量预热缓存再并行统计，避免逐个串行拖慢批量统计。
     if len(paths) > 1:
+        try:
+            _yz_acl.check_acl_batch([raw for raw in paths if isinstance(raw, str)], uid, "read")
+        except Exception:
+            pass
         out = list(_io_pool().map(_stat_one, paths))
     else:
         out = [_stat_one(raw) for raw in paths]
@@ -175,11 +205,19 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 200 or (offset and not limit):
         raise ValueError("无效的目录分页参数")
     todo = scanned[offset:offset+limit] if limit else scanned
-    if len(todo) > 1:
-        entries = [e for e in _io_pool().map(_visible, todo) if e]
-    else:
-        entries = [e for e in (_visible(t) for t in todo) if e]
-    result = {"path": real, "entries": entries}
+    entries = []
+    # 每 200 项一批预热 ACL 读缓存（内部每 100 条一次批量 RPC），仍走 acl_denied 保留授权根边界检查。
+    for start in range(0, len(todo), 200):
+        part = todo[start:start + 200]
+        try:
+            _yz_acl.check_acl_batch([child for _name, child, _is_dir in part], uid, "read")
+        except Exception:
+            pass
+        if len(part) > 1:
+            entries.extend(e for e in _io_pool().map(_visible, part) if e)
+        else:
+            entries.extend(e for e in (_visible(t) for t in part) if e)
+    result = {"path": real, "entries": entries, "ok": True}
     if limit and offset + limit < len(scanned):
         result["next"] = offset + limit
     return result

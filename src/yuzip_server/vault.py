@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import threading
@@ -201,6 +202,60 @@ def _backup_corrupt_key():
         pass
 
 
+_VAULT_CORRUPT_BACKED_UP = set()
+
+
+def _backup_corrupt_vault():
+    """非空损坏库复制一份 .corrupt- 备份（copy2 保留原文件现场）；同一文件状态只备一次，最多留 5 份。"""
+    try:
+        st = os.lstat(VAULT_FILE)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            return
+        sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return
+    if sig in _VAULT_CORRUPT_BACKED_UP:
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    backup = "%s.corrupt-%s" % (VAULT_FILE, stamp)
+    seq = 0
+    while os.path.lexists(backup):
+        seq += 1
+        backup = "%s.corrupt-%s-%d" % (VAULT_FILE, stamp, seq)
+    try:
+        shutil.copy2(VAULT_FILE, backup)
+        try:
+            os.chmod(backup, 0o600)
+        except OSError:
+            pass
+        _VAULT_CORRUPT_BACKED_UP.add(sig)
+        if len(_VAULT_CORRUPT_BACKED_UP) > 32:
+            _VAULT_CORRUPT_BACKED_UP.clear()
+            _VAULT_CORRUPT_BACKED_UP.add(sig)
+        _yz_http_helpers.log("密码库文件损坏，已复制备份到 %s（原文件保留未动）" % backup)
+    except OSError as exc:
+        _yz_http_helpers.log("备份损坏密码库失败: %s" % exc)
+        return
+
+    def _mtime(p):
+        try:
+            return os.lstat(p).st_mtime
+        except OSError:
+            return 0
+
+    try:
+        backups = sorted(glob.glob(VAULT_FILE + ".corrupt-*"), key=lambda p: (_mtime(p), p))
+        for old in backups[:-5]:
+            try:
+                st_old = os.lstat(old)
+                if stat.S_ISREG(st_old.st_mode) and st_old.st_uid == os.geteuid():
+                    os.unlink(old)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _read_vault_key_file():
     """读取已存在的 .key：拒绝软链/非普通文件/非本人文件，权限宽于 0600 时自动收紧。"""
     st = os.lstat(VAULT_KEY_FILE)
@@ -338,7 +393,7 @@ def _vault_mac(key, iv, cipher):
     return hmac.new(key, _VAULT_MAC_DOMAIN + iv + cipher, hashlib.sha256).digest()
 
 def _vault_dec(value):
-    """v2 密文为 base64(iv+HMAC-SHA256+密文)，篡改即拒；旧 enc: 为 base64(iv+密文)，明文兼容旧库。"""
+    """v2 密文为 base64(iv+HMAC-SHA256+密文)，篡改即拒；解密失败抛错而非返回 ""，由调用方保留原密文。"""
     if not isinstance(value, str):
         return value
     if not value.startswith("enc:"):
@@ -356,14 +411,14 @@ def _vault_dec(value):
                 raise ValueError("v2 密文完整性校验失败（可能被篡改）")
         else:
             if len(raw) <= 16:
-                return ""
+                raise ValueError("旧格式密文过短")
             iv, body = raw[:16], raw[16:]
         return _vault_ctr_xor(key, iv, body).decode("utf-8")
     except VaultKeyError:
         raise
     except Exception as exc:
-        _yz_http_helpers.log("密码库条目解密失败，按空密码处理: %s" % exc)
-        return ""
+        _yz_http_helpers.log("密码库条目解密失败，保留原密文: %s" % exc)
+        raise ValueError("密码库条目解密失败") from exc
 
 def _vault_enc(text):
     if not isinstance(text, str) or not text:
@@ -379,6 +434,12 @@ _pending_hits = {}
 _hit_timer = None
 
 
+def _data_has_bad_items(data):
+    return any(isinstance(it, dict) and it.get("_vault_bad")
+               for items in (data or {}).values() if isinstance(items, list)
+               for it in items)
+
+
 def _flush_vault_hits():
     global _hit_timer
     with VAULT_LOCK:
@@ -386,8 +447,13 @@ def _flush_vault_hits():
         if not _pending_hits:
             return
         try:
-            _vault_save(_vault_load())
-        except (OSError, ValueError, TypeError, VaultKeyError):
+            data = _vault_load()
+            # 有未解密成功的条目时不为统计回写整库，避免覆盖磁盘原密文；命中计数留待下次正常保存合并
+            if _data_has_bad_items(data):
+                _yz_http_helpers.log("密码库存在未解密成功条目，跳过本次命中统计回写")
+                return
+            _vault_save(data)
+        except Exception:
             _yz_http_helpers.log("无法保存密码库使用统计")
 
 
@@ -401,7 +467,7 @@ def _vault_file_sig():
         return None
 
 def _vault_load():
-    """读库并把密码解成明文，兼容旧版未加密的条目。"""
+    """读库并把密码解成明文；仅文件不存在返回 {}，IO/JSON 损坏抛错，单条解密失败保留原密文并标 _vault_bad。"""
     sig = _vault_file_sig()
     cached = _VAULT_CACHE.get("data") if sig is not None and _VAULT_CACHE.get("sig") == sig else None
     if cached is not None:
@@ -410,25 +476,43 @@ def _vault_load():
         try:
             with open(VAULT_FILE, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
+        except ValueError as exc:
+            _backup_corrupt_vault()
+            raise ValueError("密码库文件 JSON 损坏，已拒绝加载以免覆盖原数据") from exc
         if not isinstance(data, dict):
-            return {}
+            _backup_corrupt_vault()
+            raise ValueError("密码库文件结构损坏，已拒绝加载以免覆盖原数据")
         for items in data.values():
             if not isinstance(items, list):
                 continue
             for it in items:
                 if isinstance(it, dict) and "password" in it:
-                    it["password"] = _vault_dec(it["password"])
+                    raw_pwd = it["password"]
                     it["encoding"] = vault_entry_encoding(it)
+                    try:
+                        it["password"] = _vault_dec(raw_pwd)
+                        it.pop("_vault_bad", None)
+                    except Exception:
+                        # 含 VaultKeyError：坏项保留原始密文串，供 _vault_save 原样写回
+                        it["password"] = raw_pwd
+                        it["_vault_bad"] = True
         _vault_migrate_labels(data)
-        if sig is not None:
+        has_bad = _data_has_bad_items(data)
+        if sig is not None and not has_bad:
+            # 只缓存全量解密成功的快照，密钥/故障恢复后下次读取能立即自愈
             _VAULT_CACHE["sig"] = sig
             _VAULT_CACHE["data"] = copy.deepcopy(data)
+        elif has_bad:
+            _VAULT_CACHE["sig"] = None
+            _VAULT_CACHE["data"] = None
     for owner, items in data.items():
         if not isinstance(items, list):
             continue
         for item in items:
+            if not isinstance(item, dict):
+                continue
             pending = _pending_hits.get((owner, item.get("id")))
             if pending:
                 item["hits"] = int(item.get("hits") or 0) + pending[0]
@@ -436,33 +520,53 @@ def _vault_load():
     return data
 
 def _vault_save(data):
-    """落盘前把密码加密，磁盘上不保留明文。"""
+    """落盘前把密码加密；带 _vault_bad 且仍为 enc: 密文的条目原样写回，不二次加密、不写成空串。"""
     directory = os.path.dirname(VAULT_FILE)
     _ensure_vault_dir(directory)
     stored = {}
+    has_bad = False
     for key, items in data.items():
         if not isinstance(items, list):
             stored[key] = items
             continue
         entry_list = []
         for it in items:
-            if isinstance(it, dict) and "password" in it:
+            if isinstance(it, dict):
                 clone = dict(it)
-                clone["password"] = _vault_enc(it["password"])
+                keep_raw = bool(clone.pop("_vault_bad", False)) and isinstance(
+                    clone.get("password"), str) and clone["password"].startswith("enc:")
+                if "password" in clone:
+                    if keep_raw:
+                        has_bad = True
+                    else:
+                        clone["password"] = _vault_enc(it["password"])
                 entry_list.append(clone)
             else:
                 entry_list.append(it)
         stored[key] = entry_list
     fd, tmp = tempfile.mkstemp(prefix=".YuZip-vault-", dir=directory)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(stored, fh, ensure_ascii=False, indent=2)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, VAULT_FILE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            json.dump(stored, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, VAULT_FILE)
+    except BaseException:
+        if os.path.lexists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    _fsync_dir(directory)
     _pending_hits.clear()
-    _VAULT_CACHE["sig"] = _vault_file_sig()
-    _VAULT_CACHE["data"] = copy.deepcopy(data)
+    if has_bad:
+        _VAULT_CACHE["sig"] = None
+        _VAULT_CACHE["data"] = None
+    else:
+        _VAULT_CACHE["sig"] = _vault_file_sig()
+        _VAULT_CACHE["data"] = copy.deepcopy(data)
     try:
         os.chmod(VAULT_FILE, 0o600)
     except OSError:
@@ -472,11 +576,34 @@ def _vault_key(uid):
     return str(uid or 0)
 
 def vault_list(uid):
-    """某个用户已保存的密码条目（包含密码：用户自己拥有这些密码）。"""
+    """某个用户已保存的密码条目；单条解密失败的脱敏为空密码且不泄露密文/_vault_bad，密钥整体失效仍抛 VaultKeyError。"""
     with VAULT_LOCK:
         items = _vault_load().get(_vault_key(uid)) or []
-    return [dict(it, encoding=vault_entry_encoding(it))
-            for it in items if isinstance(it, dict) and it.get("password")]
+        if any(isinstance(it, dict) and it.get("_vault_bad") for it in items):
+            # 密钥文件缺失/损坏时 _vault_key_bytes 抛 VaultKeyError；仅单条损坏时正常返回
+            _vault_key_bytes()
+    out = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        clean = {k: v for k, v in it.items() if k != "_vault_bad"}
+        clean["encoding"] = vault_entry_encoding(it)
+        if it.get("_vault_bad"):
+            clean["password"] = ""
+            out.append(clean)
+        elif it.get("password"):
+            out.append(clean)
+    return out
+
+
+def vault_entry_is_bad(uid, entry_id):
+    """内部判断某条目是否解密失败（_vault_bad）；不泄露密文，供 vaultId 引用拒绝坏项。"""
+    if not entry_id:
+        return False
+    with VAULT_LOCK:
+        items = _vault_load().get(_vault_key(uid)) or []
+    return any(isinstance(it, dict) and it.get("id") == entry_id and it.get("_vault_bad")
+               for it in items)
 
 def vault_remember(uid, password, label="", encoding="utf-8"):
     """保存一次密码；密码与编码组合已存在则保留原条目及备注，不覆盖用户自定义备注。"""
@@ -490,7 +617,8 @@ def vault_remember(uid, password, label="", encoding="utf-8"):
         items = data.get(key) or []
         entry = None
         for it in items:
-            if (isinstance(it, dict) and it.get("password") == password
+            if (isinstance(it, dict) and not it.get("_vault_bad")
+                    and it.get("password") == password
                     and vault_entry_encoding(it) == enc):
                 entry = it
                 break
@@ -529,16 +657,19 @@ def vault_update(uid, entry_id, password, label, *, merge=True, encoding=None):
         new_enc = old_enc if encoding is None else vault_normalize_encoding(encoding, password)
         if encoding is None:
             vault_normalize_encoding(new_enc, password)
-        if not merge and any(it is not target and it.get("password") == password
+        if not merge and any(it is not target and isinstance(it, dict)
+                             and not it.get("_vault_bad") and it.get("password") == password
                              and vault_entry_encoding(it) == new_enc for it in items):
             raise ValueError("该密码与编码组合已存在，请保留或手动删除重复条目")
-        items = [it for it in items if it is target or
-                 not (it.get("password") == password and vault_entry_encoding(it) == new_enc)]
-        if target.get("password") != password or old_enc != new_enc:
+        items = [it for it in items if it is target or not (isinstance(it, dict)
+                 and not it.get("_vault_bad") and it.get("password") == password
+                 and vault_entry_encoding(it) == new_enc)]
+        if target.get("password") != password or old_enc != new_enc or target.get("_vault_bad"):
             target.pop("hits", None)
             target.pop("lastHit", None)
         target["password"] = password
         target["encoding"] = new_enc
+        target.pop("_vault_bad", None)
         if label is not None:
             target["label"] = _vault_unique_label(_vault_normalize_label(label), items, exclude=target)
         data[key] = items
@@ -554,7 +685,8 @@ def vault_match(uid, password, encoding=""):
     with VAULT_LOCK:
         items = _vault_load().get(_vault_key(uid)) or []
     for it in items:
-        if (isinstance(it, dict) and it.get("password") == password
+        if (isinstance(it, dict) and not it.get("_vault_bad")
+                and it.get("password") == password
                 and vault_entry_encoding(it) == enc):
             return {"id": it.get("id"), "label": it.get("label"), "encoding": enc}
     return None

@@ -3,6 +3,7 @@ import collections
 import ctypes
 import os
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -239,7 +240,7 @@ def precheck_batch(paths, password="", password_encoding="", uid=None, codepage=
             params = {"path": path, "password": password, "uid": uid,
                       "codepage": codepage, "passwordEncoding": password_encoding}
             job["_cancel_event"] = cancel
-            with _yz_jobs.sync_slot(cancel, timeout=30):
+            with _yz_jobs.sync_slot(cancel, timeout=30, uid=uid):
                 if cancel and cancel.is_set():
                     raise RuntimeError("预检已取消")
                 _yz_settings.auto_list_with_password(job, params)
@@ -1615,12 +1616,41 @@ def _retry_aou_if_skipped(args, job, dest, archive_files,
         return out, auto_rename, False
     retry_args = ["-aou" if a == "-aos" else a for a in args]
     _yz_core._job_log(job, "归档内有文件但常规解压未解出，已自动改用重命名方式重试")
+
+    def _clean_retry_partial():
+        # 重试前已确认暂存零产出，失败残留全部由本次重试产生；外层还会整棵丢弃暂存目录。
+        try:
+            with os.scandir(dest) as it:
+                targets = [entry.path for entry in it]
+        except OSError:
+            return
+        for target in targets:
+            try:
+                if os.path.isdir(target) and not os.path.islink(target):
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    os.unlink(target)
+            except OSError:
+                pass
+
     try:
         rc2, out2 = _yz_runner.run7z(retry_args, job=job, stdin_data=stdin_data)
     except RuntimeError:
-        return out, auto_rename, True
+        _clean_retry_partial()
+        raise
     if rc2 != 0:
-        return out, auto_rename, True
+        _clean_retry_partial()
+        err2 = _inspect_7z_errors(out2)
+        if err2["has_pw_hint"]:
+            raise _yz_http_helpers.PasswordRequired(
+                "密码错误或压缩包已损坏，请检查密码后重试（自动重命名重试退出码 %d）" % rc2)
+        if err2["no_space"]:
+            raise ExtractLimitExceeded(
+                "解压失败：目标磁盘剩余空间不足（7-Zip 报告磁盘已满，重试退出码 %d）。已中止，"
+                "请先清理磁盘或更换输出目录后重试。" % rc2)
+        if err2["data_error"]:
+            raise RuntimeError("解压失败：重试数据校验未通过，压缩包可能已损坏或被截断（重试退出码 %d）" % rc2)
+        raise RuntimeError("解压失败（自动重命名重试退出码 %d）。若因文件名乱码，请在列表中切换编码后重试；若因加密请填写密码。" % rc2)
     return out2, True, True
 
 
@@ -1917,6 +1947,9 @@ def _extract_with_auto_password(job, params, settings, nested=False):
         _set_task_password(job, params.get("password"),
                            params.get("passwordEncoding"), "input")
     try:
+        deadline = getattr(_yz_config.SLOT_TLS, "deadline", None)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("同步请求执行超时，请稍后重试")
         got = _extract_once(job, params)
         if not nested:
             _yz_settings.remember_verified_password(params.get("uid"), params.get("path"),
@@ -1956,6 +1989,9 @@ def _retry_extract_password(job, params, settings, nested, path, uid, first_exc,
             tried.add(_yz_settings.candidate_raw(cand))
             if job.get("cancelled"):
                 raise RuntimeError("任务已取消")
+            deadline = getattr(_yz_config.SLOT_TLS, "deadline", None)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("同步请求执行超时，请稍后重试")
             label = "正在尝试候选密码（%d/%d）" % (idx + 1, len(candidates))
             _set_stage(job, label)
             prev_attempt = job.get("_attempt_label")

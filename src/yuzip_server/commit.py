@@ -1,6 +1,8 @@
+import errno
 import json
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import uuid
@@ -108,24 +110,88 @@ def _restore_entry(dest, old, stamp, written_stamp=None, unique=False):
             raise OSError("目标已被其他进程修改")
         os.unlink(dest)
     if old:
-        os.replace(old, dest)
+        _commit_move(old, dest)
     return dest
+
+
+def _commit_safe_parent(parent):
+    """每次落盘/移走前复核父目录 realpath、类型且非软链，防提交中途换链越界。"""
+    _yz_pathutil.recheck_path(parent)
+    st = os.lstat(parent)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("目标父目录在校验后发生变化，已取消: %s" % parent)
+
+
+def _commit_move(src, dst):
+    """同盘 rename 优先；EXDEV 跨盘回退复制刷盘后删源，失败清理副本且不动源文件。"""
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        try:
+            shutil.copy2(src, dst)
+            with open(dst, "rb") as fh:
+                os.fsync(fh.fileno())
+            os.unlink(src)
+        except BaseException:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+
+
+def _commit_place(src, dest):
+    """把暂存文件落到 dest，返回是否硬链接落位；跨盘/不支持硬链时排他创建复制并刷盘，不覆盖已有目标。"""
+    try:
+        os.link(src, dest)
+    except FileExistsError:
+        raise
+    except OSError:
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        st0 = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "wb") as out_f, open(src, "rb") as in_f:
+                shutil.copyfileobj(in_f, out_f, 1024 * 1024)
+                out_f.flush()
+                os.fsync(out_f.fileno())
+            shutil.copystat(src, dest, follow_symlinks=False)
+        except BaseException:
+            try:
+                cur = os.lstat(dest)
+                if (cur.st_dev, cur.st_ino) == (st0.st_dev, st0.st_ino):
+                    os.unlink(dest)
+            except OSError:
+                pass
+            raise
+        return False
+    try:
+        os.unlink(src)
+    except OSError:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def _merge_stage_into(source, final, overwrite, job, files, dirs):
     # 备份独立于暂存区，回滚失败或异常断电时保留原件及路径映射。
-    undo, created, written = [], [], {}
+    undo, created, written = {}, [], {}
+    orig_stamps = {}
     backup = record = recovery = journal = None
     keep = False
+    good_rec = good_j = 0
+    backup_seq = 0
     try:
-        verified_dirs = set()
         for directory in dirs:
             _yz_pathutil.recheck_path(directory)
-            verified_dirs.add(directory)
             if not os.path.lexists(directory):
                 os.mkdir(directory)
                 created.append(directory)
-            elif not os.path.isdir(directory):
+            elif not os.path.isdir(directory) or os.path.islink(directory):
                 raise ValueError("目标位置被同名文件占用：" + directory)
         prefix = final if final.endswith(os.sep) else final + os.sep
         pending = list(files.items())
@@ -134,16 +200,14 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             chunk = pending[pos:pos + 128]
             pos += len(chunk)
             records = []
+            rec_marks, j_marks = [], []
             for dest, stamp in chunk:
                 if job.get("cancelled"):
                     raise RuntimeError("任务已取消")
                 src = source + dest[len(final):] if dest.startswith(prefix) else os.path.join(
                     source, os.path.relpath(dest, final))
-                # 目录已在上面逐个复核 realpath；文件只需确认父目录已复核且自身不是符号链接。
                 parent = os.path.dirname(dest)
-                if parent not in verified_dirs:
-                    _yz_pathutil.recheck_path(parent)
-                    verified_dirs.add(parent)
+                _commit_safe_parent(parent)
                 if os.path.islink(dest):
                     raise ValueError("目标路径在校验后发生变化，已取消: %s" % dest)
                 old = None
@@ -153,27 +217,43 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
                     if not os.path.isfile(dest):
                         raise ValueError("目标位置被目录占用：" + dest)
                     if backup is None:
+                        _commit_safe_parent(os.path.dirname(final) or ".")
                         backup = tempfile.mkdtemp(prefix=".yuzip-restore-", dir=os.path.dirname(final))
-                        record = open(os.path.join(backup, "restore.jsonl"), "x", encoding="utf-8")
+                        record = open(os.path.join(backup, "restore.jsonl"), "xb")
                         recovery = _open_recovery(backup, job.get("uid"))
-                        journal = open(os.path.join(_registry(), recovery), "a", encoding="utf8")
-                    old = os.path.join(backup, str(len(undo) + len(records)))
-                    record.write(json.dumps([os.path.basename(old), dest]) + "\n")
-                    journal.write(json.dumps([os.path.basename(old), dest, _stamp(dest)[:4]]) + "\n")
+                        journal = open(os.path.join(_registry(), recovery), "ab")
+                    old = os.path.join(backup, str(backup_seq))
+                    backup_seq += 1
+                    orig_stamps[dest] = _stamp(dest)[:4]
+                    record.write((json.dumps([os.path.basename(old), dest]) + "\n").encode("utf-8"))
+                    journal.write((json.dumps([os.path.basename(old), dest, orig_stamps[dest]]) + "\n").encode("utf-8"))
+                    rec_marks.append(record.tell())
+                    j_marks.append(journal.tell())
+                else:
+                    rec_marks.append(None)
+                    j_marks.append(None)
                 records.append((dest, stamp, src, old))
             # 恢复记录先落盘，再移动原文件；同批文件共用一次 fsync，减少逐文件刷盘。
-            if records and record:
+            if records and record and any(old for _, _, _, old in records):
                 record.flush()
                 os.fsync(record.fileno())
-            if records and journal:
                 journal.flush()
                 os.fsync(journal.fileno())
             backed = []
-            for dest, stamp, src, old in records:
+            for (dest, stamp, src, old), mr, mj in zip(records, rec_marks, j_marks):
                 if old:
-                    os.replace(dest, old)
-                    undo.append((dest, old, stamp))
+                    _commit_safe_parent(os.path.dirname(dest))
+                    _commit_move(dest, old)
+                    undo[dest] = [old, stamp]
                     backed.append(dest)
+                    good_rec, good_j = mr, mj
+                    # EXDEV 复制回退会生成新 inode，补记真实备份指纹供恢复索引匹配。
+                    moved = _stamp(old)[:4]
+                    if orig_stamps.get(dest) != moved:
+                        journal.write((json.dumps([os.path.basename(old), dest, moved]) + "\n").encode("utf-8"))
+                        journal.flush()
+                        os.fsync(journal.fileno())
+                        good_j = journal.tell()
             if backed:
                 _sync_dir(backup)
                 for directory in {os.path.dirname(dest) for dest in backed}:
@@ -181,34 +261,22 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             for dest, stamp, src, old in records:
                 if job.get("cancelled"):
                     raise RuntimeError("任务已取消")
-                if not old:
-                    undo.append((dest, None, stamp))
-                # 排他创建，检查后并发出现的文件不允许被覆盖。
+                _commit_safe_parent(os.path.dirname(dest))
                 try:
-                    os.link(src, dest)
+                    linked = _commit_place(src, dest)
                 except FileExistsError:
+                    # 不覆盖时外部并发出现的同名文件直接跳过；非本任务创建，不进 undo/written。
+                    if not overwrite:
+                        continue
                     raise
-                except OSError:
-                    if os.path.lexists(dest):
-                        raise
-                    with open(dest, "xb"):
-                        pass
-                    try:
-                        os.replace(src, dest)
-                    except BaseException:
-                        os.unlink(dest)
-                        raise
+                landed = _stamp(dest)
+                written[dest] = landed
+                if old:
+                    undo[dest][1] = landed
                 else:
-                    try:
-                        os.unlink(src)
-                    except OSError:
-                        try:
-                            os.unlink(dest)
-                        except OSError:
-                            pass
-                        raise
-                written[dest] = _stamp(dest)
-                if written[dest][:4] != stamp[:4]:
+                    undo[dest] = [None, landed]
+                same = (landed[:4] == stamp[:4]) if linked else (landed[2] == stamp[2])
+                if not same:
                     raise RuntimeError("目标文件在提交期间被其他程序修改")
             if records:
                 for directory in {os.path.dirname(dest) for dest, _, _, _ in records}:
@@ -217,8 +285,23 @@ def _merge_stage_into(source, final, overwrite, job, files, dirs):
             raise RuntimeError("已停止提交，正在恢复")
         return written
     except BaseException as cause:
+        # 回滚前剔除备份移动失败或未移动项的映射，避免恢复索引指向不存在的备份。
+        if record is not None:
+            try:
+                record.truncate(good_rec)
+                record.flush()
+                os.fsync(record.fileno())
+            except OSError:
+                pass
+        if journal is not None:
+            try:
+                journal.truncate(good_j)
+                journal.flush()
+                os.fsync(journal.fileno())
+            except OSError:
+                pass
         leftovers = []
-        for dest, old, stamp in reversed(undo):
+        for dest, (old, stamp) in reversed(list(undo.items())):
             try:
                 _restore_entry(dest, old, stamp, written.get(dest))
             except (OSError, ValueError):

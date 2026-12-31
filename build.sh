@@ -369,7 +369,7 @@ case " $ARCHS " in *" arm "*) make_stage arm arm "$SEVENZ_ARM64" "$PY_ARM64" ;; 
 NO_CERT_RE='((developer )?certificate|private key)( file)? (is )?not (configured|found)|no certificate'
 choose_sign_opt() {
   SIGN_OPT=""
-  if [ -n "${YUZIP_NOSIGN:-}" ]; then
+  if [ "${YUZIP_NOSIGN:-0}" = "1" ]; then
     SIGN_OPT="--nosign"
     log "building UNSIGNED packages (YUZIP_NOSIGN set)"
     return
@@ -400,8 +400,9 @@ choose_sign_opt
 verify_fpk() {
   local fpk=$1
   "$PY" - "$fpk" <<'PY'
-import tarfile, sys
+import tarfile, sys, io, hashlib, re
 path = sys.argv[1]
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 try:
     with tarfile.open(path, "r:gz") as outer:
         names = outer.getnames()
@@ -409,24 +410,44 @@ try:
             if req not in names:
                 print(f"FPK lacks {req}: {path}", file=sys.stderr)
                 sys.exit(1)
+        for icon in ("ICON.PNG", "ICON_256.PNG"):
+            if icon not in names:
+                continue
+            f = outer.extractfile(icon)
+            head = f.read(8) if f is not None else b""
+            if head != PNG_MAGIC:
+                print(f"FPK {icon} is not a real PNG (bad magic): {path}", file=sys.stderr)
+                sys.exit(1)
+        cmd_files = [m for m in outer.getmembers() if m.name.startswith("cmd/") and m.isfile()]
+        if not any(m.name == "cmd/main" for m in cmd_files):
+            print(f"FPK lacks regular cmd/main: {path}", file=sys.stderr)
+            sys.exit(1)
+        for m in cmd_files:
+            if not (m.mode & 0o111) or (m.mode & 0o002):
+                print(f"FPK {m.name} bad mode {oct(m.mode)} (need exec, no world-write): {path}", file=sys.stderr)
+                sys.exit(1)
         manifest = outer.extractfile("manifest").read().decode("utf-8", "replace")
-        import hashlib, re
-        digest = hashlib.md5()
         app_tgz = outer.extractfile("app.tgz")
         if app_tgz is None:
             print(f"FPK app.tgz is not a regular file: {path}", file=sys.stderr)
             sys.exit(1)
-        while True:
-            chunk = app_tgz.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-        got = digest.hexdigest()
+        app_tgz_bytes = app_tgz.read()
+        got = hashlib.md5(app_tgz_bytes).hexdigest()
         matched = re.search(r"(?m)^\s*checksum\s*=\s*([0-9a-fA-F]{32})\s*$", manifest)
         if not matched or matched.group(1).lower() != got:
             print(f"app.tgz md5 {got} does not match manifest checksum of {path}", file=sys.stderr)
             sys.exit(1)
-except (tarfile.TarError, OSError) as exc:
+        with tarfile.open(fileobj=io.BytesIO(app_tgz_bytes), mode="r:gz") as inner:
+            for req in ("bin/7zzs", "bin/fnos-cli"):
+                try:
+                    info = inner.getmember(req)
+                except KeyError:
+                    print(f"app.tgz lacks {req}: {path}", file=sys.stderr)
+                    sys.exit(1)
+                if not info.isfile() or not (info.mode & 0o111):
+                    print(f"app.tgz {req} missing exec bit: {path}", file=sys.stderr)
+                    sys.exit(1)
+except (tarfile.TarError, OSError, EOFError) as exc:
     print(f"bad FPK {path}: {exc}", file=sys.stderr)
     sys.exit(1)
 print(f"FPK integrity ok: {path}")
@@ -460,7 +481,7 @@ case " $ARCHS " in *" arm "*) build_one stage-arm arm ;; esac
 if [ "${YUZIP_SMOKE:-0}" = "1" ]; then
   case $(uname -s) in
     Linux)
-      if [ -n "$SIGN_OPT" ]; then
+      if [ "$SIGN_OPT" != "--nosign" ]; then
         die "YUZIP_SMOKE=1 requires UNSIGNED packages, but SIGN_OPT='$SIGN_OPT' (set YUZIP_NOSIGN=1 to disable signing)"
       fi
       log "running full FPK smoke via tools/smoke_fpk.py"
@@ -473,4 +494,18 @@ if [ "${YUZIP_SMOKE:-0}" = "1" ]; then
 fi
 
 echo
-ls -lh dist/*.fpk
+# 只列出本次构建的产物，避免混入另一架构的旧包。
+for a in $ARCHS; do
+  ls -lh "dist/com.yu.yuzip-${VERSION}-${a}.fpk"
+done
+for f in dist/com.yu.yuzip-*.fpk; do
+  [ -f "$f" ] || continue
+  built=0
+  for a in $ARCHS; do
+    if [ "$f" = "dist/com.yu.yuzip-${VERSION}-${a}.fpk" ]; then built=1; break; fi
+  done
+  if [ "$built" = "0" ]; then
+    log "note: other-arch packages in dist/ may be from earlier builds (e.g. $f); not listed above"
+    break
+  fi
+done

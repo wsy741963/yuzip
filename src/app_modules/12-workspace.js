@@ -79,7 +79,7 @@ function loadDefaults() {
     ['defaultPolicy','policy','同名处理'],['defaultThreads','ex-threads','线程数']]) {
     const el = $(id);
     if (s[key]) el.value = s[key];
-    el.addEventListener('change', () => {
+    el.onchange = () => {
       const value = el.value;
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {
@@ -92,7 +92,7 @@ function loadDefaults() {
           toast('保存失败 ' + e.message, 'error');
         }
       });
-    });
+    };
   }
   $('ar-threads').value = $('ex-threads').value;
   syncArchiveFormatOptions({quiet:true});

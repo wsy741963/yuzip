@@ -14,6 +14,7 @@ let downloadRules = [];
 let downloadStatus = null;
 let downloadPollTimer = null;
 let downloadPollInFlight = false;
+let downloadPollFailures = 0;
 
 function applyDownloadCollapsed() {
   $('download-body').hidden = downloadCollapsed;
@@ -57,7 +58,9 @@ function scheduleDownloadPoll(view = downloadStatus, overrideDelay) {
     // 刚启用或刚修改间隔时后台会在下一轮登记 nextCheck。
     delay = 300;
   }
-  delay = Math.max(120, Math.min(delay, interval + 1000));
+  // 失败退避由 overrideDelay 显式指定，不受常规检查间隔上限二次截断。
+  delay = typeof overrideDelay === 'number' ? Math.max(120, delay)
+    : Math.max(120, Math.min(delay, interval + 1000));
   downloadPollTimer = setTimeout(() => { downloadPollTimer = null; pollDownloadStatus(); }, delay);
 }
 
@@ -71,6 +74,7 @@ async function pollDownloadStatus() {
   const revision = downloadRevision;
   try {
     const result = await api('/api/downloads', 'POST', {action:'list', revision});
+    downloadPollFailures = 0;
     if ((typeof document !== 'undefined' && document.hidden) ||
         (typeof activeTab !== 'undefined' && activeTab !== 'tasks')) return;
     if (downloadBusy || revision !== downloadRevision) {
@@ -78,7 +82,15 @@ async function pollDownloadStatus() {
       return;
     }
     if (result.unchanged) {
-      if (downloadStatus) downloadStatus = {...downloadStatus, nextCheck: result.nextCheck, serverNow: result.serverNow};
+      if (downloadStatus) {
+        downloadStatus = {...downloadStatus, nextCheck: result.nextCheck, serverNow: result.serverNow};
+        if (result.checked && typeof result.checked === 'object' && Array.isArray(downloadStatus.rules)) {
+          for (const rule of downloadStatus.rules) {
+            if (rule && Object.prototype.hasOwnProperty.call(result.checked, rule.id)) rule.checked = result.checked[rule.id];
+          }
+        }
+        syncDownloadRuleDetails(downloadStatus.rules || []);
+      }
       scheduleDownloadPoll(downloadStatus);
       return;
     }
@@ -87,9 +99,10 @@ async function pollDownloadStatus() {
     syncDownloadRuleDetails(result.rules || []);
     scheduleDownloadPoll(result);
   } catch (e) {
+    downloadPollFailures += 1;
     if (downloadStatus) {
-      const interval = Math.max(1, Math.min(3600, Number(downloadStatus.checkInterval) || 3)) * 1000;
-      scheduleDownloadPoll({...downloadStatus, nextCheck: null}, Math.min(5000, interval));
+      const backoff = Math.max(1000, Math.min(10000, 1000 * Math.pow(2, downloadPollFailures - 1)));
+      scheduleDownloadPoll({...downloadStatus, nextCheck: null}, backoff);
     }
   } finally {
     downloadPollInFlight = false;

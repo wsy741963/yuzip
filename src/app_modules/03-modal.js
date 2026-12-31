@@ -16,6 +16,8 @@ $('toast').addEventListener('click', () => {
   clearTimeout(toastTimer);
   $('toast').hidden = true;
 });
+// 值快照只存内存，避免密码经 dataset 落进 DOM 属性
+const fieldErrorValues = new WeakMap();
 function setFieldError(input, message) {
   if (!input) return;
   clearFieldError(input);
@@ -29,18 +31,18 @@ function setFieldError(input, message) {
   const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
   if (!ids.includes(err.id)) ids.push(err.id);
   input.setAttribute('aria-describedby', ids.join(' '));
-  input.dataset.fieldErrorValue = input.value ?? '';
+  fieldErrorValues.set(input, input.value ?? '');
   if (!input.dataset.fieldErrorBound) {
     input.addEventListener('input', () => clearFieldError(input));
     input.addEventListener('change', () => {
-      if (input.value !== input.dataset.fieldErrorValue) clearFieldError(input);
+      if (input.value !== fieldErrorValues.get(input)) clearFieldError(input);
     });
     input.dataset.fieldErrorBound = '1';
   }
 }
 function clearFieldError(input) {
   if (!input) return;
-  delete input.dataset.fieldErrorValue;
+  fieldErrorValues.delete(input);
   const id = (input.id || 'field') + '-error';
   input.removeAttribute('aria-invalid');
   const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(token => token && token !== id);

@@ -177,6 +177,33 @@ def test_g5_content_type_and_cross_site():
     status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
                           extra={"Origin": "http://NAS.local:80", "Host": "nas.local"})
     assert status == 200, (status, body)
+    # fnOS 远程中继/Nginx $host 去端口转发：Origin 与 Host 端口不同但主机名一致时放行。
+    for origin, host in (
+        ("https://office.example.com:33085", "office.example.com"),
+        ("https://office.example.com:33085", "office.example.com:5666"),
+        ("https://office.example.com", "office.example.com:33085"),
+        ("https://OFFICE.example.com:41559", "office.example.com"),
+        ("http://[::1]:33085", "[::1]:5666"),
+    ):
+        status, body, raw = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
+                                 extra={"Origin": origin, "Host": host})
+        assert status == 200, (origin, host, status, raw)
+    # 主机名不同、Origin 非 http(s)/解析失败仍拒绝。
+    status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
+                           extra={"Origin": "https://evil.example.com:33085", "Host": "office.example.com"})
+    assert status == 403, (status, body)
+    for bad_origin, bad_host in (("ftp://office.example.com:21", "office.example.com"),
+                                 ("null", "office.example.com"),
+                                 ("https://office.example.com:bad", "office.example.com"),
+                                 ("https://office.example.com:33085", "")):
+        status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
+                               extra={"Origin": bad_origin, "Host": bad_host})
+        assert status == 403, (bad_origin, bad_host, status, body)
+    # 相同主机名但 Sec-Fetch-Site: cross-site 仍 403。
+    status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
+                           extra={"Origin": "https://office.example.com:33085",
+                                  "Host": "office.example.com", "Sec-Fetch-Site": "cross-site"})
+    assert status == 403, (status, body)
     # 无 Origin、无 Sec-Fetch-Site 的 curl 同源/本地工具调用不误拒。
     status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"})
     assert status == 200, (status, body)
@@ -370,7 +397,7 @@ def test_sync_quota_429_and_timeout_503():
     import contextlib
 
     @contextlib.contextmanager
-    def timeout_slot(timeout=None):
+    def timeout_slot(*args, **kwargs):
         raise TimeoutError("slot acquire timeout")
         yield
 
@@ -649,6 +676,78 @@ def test_joint_contract_and_isolation():
         core.STAT_MAX_FILES = orig_max
 
 
+def test_vaultid_bad_entry_rejected():
+    # 单条解密失败条目仍按契约在 vault_list/reveal 中脱敏为空串，但通过 vaultId 引用时必须明确 400 拒绝。
+    import base64
+    import hashlib
+
+    def stub_xor(key, iv, data):
+        out = bytearray()
+        counter = 0
+        while len(out) < len(data):
+            out.extend(hashlib.sha256(key + iv + counter.to_bytes(4, "big")).digest())
+            counter += 1
+        return bytes(a ^ b for a, b in zip(data, out))
+
+    vf = vault.VAULT_FILE
+    orig_bytes = open(vf, "rb").read() if os.path.exists(vf) else None
+    orig_xor = vault._vault_ctr_xor
+    vault._vault_ctr_xor = stub_xor
+    try:
+        good_enc = vault._vault_enc("secret-pwd-123")
+    finally:
+        vault._vault_ctr_xor = orig_xor
+
+    bad_enc = "enc:" + base64.b64encode(b"tiny").decode("ascii")
+    db = vault._vault_load()
+    good_id, bad_id = "vault-good-joint", "vault-bad-joint"
+    key = vault._vault_key("1000")
+    db[key] = [
+        {"id": good_id, "password": good_enc, "label": "good"},
+        {"id": bad_id, "password": bad_enc, "label": "bad"},
+    ]
+    with open(vf, "w", encoding="utf-8") as fh:
+        json.dump(db, fh, ensure_ascii=False)
+    os.chmod(vf, 0o600)
+    vault._VAULT_CACHE["sig"] = None
+    vault._VAULT_CACHE["data"] = None
+
+    seen_passwords = []
+    orig_route = http_server._POST_ROUTES.get("/api/list")
+
+    def fake_list(handler, data, uid):
+        seen_passwords.append(data.get("password"))
+        http_server._yz_http_helpers.json_response(handler, 200, {"ok": True})
+
+    http_server._POST_ROUTES["/api/list"] = fake_list
+    vault._vault_ctr_xor = stub_xor
+    try:
+        assert vault.vault_entry_is_bad("1000", bad_id) is True
+        assert vault.vault_entry_is_bad("1000", good_id) is False
+
+        st, body, _ = jreq("POST", "/api/list", body={"path": "/vol1/x/a.zip", "password": {"vaultId": bad_id}}, uid="1000")
+        assert st == 400 and "已损坏" in body.get("error", ""), (st, body)
+        assert seen_passwords == [], seen_passwords
+
+        st, body, _ = jreq("POST", "/api/list", body={"path": "/vol1/x/a.zip", "password": {"vaultId": good_id}}, uid="1000")
+        assert st == 200 and seen_passwords == ["secret-pwd-123"], (st, body, seen_passwords)
+
+        # 原有 list/reveal 脱敏契约保持不变。
+        st, body, _ = jreq("POST", "/api/vault", body={"action": "reveal", "id": bad_id}, uid="1000")
+        assert st == 200 and body.get("password") == "", (st, body)
+    finally:
+        vault._vault_ctr_xor = orig_xor
+        if orig_route is not None:
+            http_server._POST_ROUTES["/api/list"] = orig_route
+        if orig_bytes is not None:
+            with open(vf, "wb") as fh:
+                fh.write(orig_bytes)
+        elif os.path.exists(vf):
+            os.unlink(vf)
+        vault._VAULT_CACHE["sig"] = None
+        vault._VAULT_CACHE["data"] = None
+
+
 def main():
     srv = http_server.UnixServer(SOCK_PATH, http_server.Handler)
     os.chmod(SOCK_PATH, 0o600)
@@ -664,6 +763,7 @@ def main():
         test_g2_concurrent_retry_claim,
         test_journal_and_vault_hygiene,
         test_joint_contract_and_isolation,
+        test_vaultid_bad_entry_rejected,
     ]
     try:
         for fn in tests:

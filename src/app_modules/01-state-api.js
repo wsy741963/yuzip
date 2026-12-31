@@ -59,7 +59,92 @@ const BASE = (() => {
   return p.endsWith('/') ? p : p + '/';
 })();
 
+// 受后端单账号并发配额限制的接口：最多占 3 个槽，留 1 槽给未走闸门的请求
+const QUOTA_API_PATHS = new Set(['/api/list', '/api/preview', '/api/probe', '/api/batch-precheck']);
+const QUOTA_MAX_CONCURRENCY = 3;
+let quotaActiveCount = 0;
+const quotaWaiters = [];
+
+function callerAbortError() {
+  const err = new Error('请求已取消');
+  err.name = 'AbortError';
+  return err;
+}
+function pumpQuotaQueue() {
+  while (quotaActiveCount < QUOTA_MAX_CONCURRENCY && quotaWaiters.length) {
+    const item = quotaWaiters.shift();
+    if (item.signal) item.signal.removeEventListener('abort', item.onAbort);
+    if (item.timer != null) clearTimeout(item.timer);
+    if (item.signal && item.signal.aborted) { item.reject(callerAbortError()); continue; }
+    quotaActiveCount++;
+    item.resolve();
+  }
+}
+function acquireQuotaSlot(signal, waitMs) {
+  if (signal && signal.aborted) return Promise.reject(callerAbortError());
+  return new Promise((resolve, reject) => {
+    const item = { signal, resolve, reject, onAbort: null, timer: null };
+    const finish = (fn, value) => {
+      const i = quotaWaiters.indexOf(item);
+      if (i >= 0) quotaWaiters.splice(i, 1);
+      if (item.timer != null) clearTimeout(item.timer);
+      if (signal) signal.removeEventListener('abort', item.onAbort);
+      fn(value);
+    };
+    item.onAbort = () => finish(reject, callerAbortError());
+    if (signal) signal.addEventListener('abort', item.onAbort, { once: true });
+    if (Number.isFinite(waitMs) && waitMs >= 0) {
+      item.timer = setTimeout(() => finish(reject, new Error('请求超时，请稍后重试')), waitMs);
+    }
+    quotaWaiters.push(item);
+    pumpQuotaQueue();
+  });
+}
+function releaseQuotaSlot() {
+  if (quotaActiveCount > 0) quotaActiveCount--;
+  pumpQuotaQueue();
+}
+function waitQuotaRetry(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) { reject(callerAbortError()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(callerAbortError()); };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function api(path, method = 'GET', payload = null, timeoutMs = 30000, signal = null) {
+  const limited = QUOTA_API_PATHS.has(String(path).split('?')[0]);
+  const maxAttempts = limited ? 3 : 1;
+  const deadline = Date.now() + timeoutMs;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const remaining = Math.max(0, deadline - Date.now());
+    if (limited) await acquireQuotaSlot(signal, remaining);
+    let data, failure, failed = false;
+    try {
+      data = await apiOnce(path, method, payload, Math.max(1, deadline - Date.now()), signal);
+    } catch (e) {
+      failed = true;
+      failure = e;
+    } finally {
+      if (limited) releaseQuotaSlot();
+    }
+    if (!failed) return data;
+    if (!limited || failure.status !== 429 || attempt >= maxAttempts - 1) throw failure;
+    if (signal && signal.aborted) throw callerAbortError();
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error('请求超时，请稍后重试');
+    // 仅配额接口的 429 自动重试最多 2 次，退避带随机抖动且不突破总超时
+    const delay = Math.min(left, Math.round(attempt === 0 ? 200 + Math.random() * 250 : 450 + Math.random() * 350));
+    await waitQuotaRetry(delay, signal);
+  }
+  throw new Error('请求失败');
+}
+
+async function apiOnce(path, method, payload, timeoutMs, signal) {
   const init = { method, headers: {} };
   if (payload) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(payload); }
   // NAS 网络请求可能长时间挂起，故设超时
@@ -111,6 +196,7 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000, sign
       503: '服务繁忙，请稍后重试', 504: '服务响应超时，请稍后重试',
     };
     const err = new Error((data && data.error) || statusText[r.status] || ('HTTP ' + r.status));
+    err.status = r.status;
     err.needPassword = !!(data && data.needPassword);
     err.errorCode = (data && data.errorCode) || '';
     throw err;

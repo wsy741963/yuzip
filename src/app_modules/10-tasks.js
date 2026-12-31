@@ -26,7 +26,9 @@ function handleActiveJobPrompt(j) {
       });
   });
 }
-let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询
+let jobsInFlight = false;     // 上一个任务请求未回来时复用其结果
+let jobsInFlightPromise = null;
+let monitorScheduleGen = 0;   // 防止等待在途请求期间新排的定时器被旧轮询覆盖
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
 let monitorKick = false;
@@ -515,7 +517,7 @@ function drawTaskList(list, jobs) {
           }
           stop.disabled = false;
           if (failed) toast(failed + ' 个任务停止失败，请检查任务状态');
-          refreshTasks();
+          refreshTasks(true);
         };
         place(stop,stopKey);
       }
@@ -544,14 +546,26 @@ function drawTaskList(list, jobs) {
       '还没有任务。开始解压或压缩后，进度会显示在这里。';
   }
 }
-$('task-filter').onchange = () => refreshTasks();
-$('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
+$('task-filter').onchange = () => refreshTasks(true);
+$('task-more').onclick = () => {
+  if (historyLimit >= 200) { toast('最多显示最近 200 条任务', 'info'); return; }
+  historyLimit = Math.min(200, historyLimit + 40);
+  $('task-more').title = historyLimit >= 200 ? '最多显示最近 200 条任务' : '';
+  refreshTasks(true);
+};
 
-// 并发调用时立即返回 null（避免乱序），但记录尾随刷新确保用户点「更多历史」/切换筛选不被静默吞掉
+// 在途请求共享同一 Promise；仅用户主动操作登记尾随刷新，经 scheduleMonitor 排队补发
 let jobsRefreshAgain = false;
-async function refreshTasks() {
-  if (jobsInFlight) { jobsRefreshAgain = true; return null; }
+function refreshTasks(fromUser = false) {
+  if (jobsInFlight) {
+    if (fromUser) jobsRefreshAgain = true;
+    return jobsInFlightPromise;
+  }
   jobsInFlight = true;
+  jobsInFlightPromise = runRefreshTasks();
+  return jobsInFlightPromise;
+}
+async function runRefreshTasks() {
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
@@ -568,6 +582,7 @@ async function refreshTasks() {
     historyRows.clear();
     for (const j of jobs) if (j.clearable) historyRows.set(j.id,j);
     $('task-more').hidden = !r.more;
+    $('task-more').title = historyLimit >= 200 ? '最多显示最近 200 条任务' : '';
     const active = jobs.filter(j => !j.done || j.state === 'settling').length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
@@ -639,12 +654,14 @@ async function refreshTasks() {
     return jobs;
   } catch (e) {
     setStatus(false, '任务监测连接失败: ' + e.message);
-    return null;   
+    return null;
   } finally {
     jobsInFlight = false;
+    jobsInFlightPromise = null;
     if (jobsRefreshAgain) {
       jobsRefreshAgain = false;
-      refreshTasks();
+      if (monitorRunning) scheduleMonitor(0);
+      else refreshTasks();
     }
   }
 }
@@ -682,7 +699,7 @@ async function resolveSizeConfirm(id, action) {
     const r = await api('/api/resolve-confirm', 'POST', { id, action });
     // 继续后的新任务不登记 seenJobs，否则它首次需要密码时不会弹框
     if (action === 'continued' && r.id) { startMonitor(); }
-    refreshTasks();
+    refreshTasks(true);
     if (action === 'cancelled') toast('已取消解压');
   } catch (e) {
     toast('处理失败: ' + e.message);
@@ -704,28 +721,37 @@ function anyActiveJobs(jobs) {
 function stopMonitor() {
   monitorRunning = false;
   monitorKick = false;
+  monitorScheduleGen++;
   clearTimeout(monitorTimer); monitorTimer = null;
 }
 function scheduleMonitor(delay) {
+  monitorScheduleGen++;
   clearTimeout(monitorTimer);
   monitorTimer = setTimeout(monitorTick, delay);
 }
-// 空闲/后台逐级退避到5s，别一直空转
+// 空闲/后台逐级退避到5s，失败指数退避到30s，别一直空转
 async function monitorTick() {
   monitorTimer = null;
   if (!monitorRunning) return;
   if (document.hidden) { scheduleMonitor(Math.max(monitorDelay, 3000)); return; }
-  let idle = false;
+  const gen = monitorScheduleGen;
+  let jobs = null;
   try {
-    const jobs = await refreshTasks();
-    idle = !anyActiveJobs(jobs);
-    // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
-    if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
-    monitorKick = false;
+    jobs = await refreshTasks();
   } catch (e) {
-    idle = true;
+    jobs = null;
     setStatus(false, '任务监测连接失败: ' + e.message);
   }
+  if (!monitorRunning || monitorScheduleGen !== gen) return;
+  if (!jobs) {
+    monitorDelay = Math.min(Math.max(monitorDelay || 1200, 1200) * 2, 30000);
+    scheduleMonitor(monitorDelay);
+    return;
+  }
+  const idle = !anyActiveJobs(jobs);
+  // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
+  if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
+  monitorKick = false;
   monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);
 }

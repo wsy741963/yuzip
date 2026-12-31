@@ -59,7 +59,92 @@ const BASE = (() => {
   return p.endsWith('/') ? p : p + '/';
 })();
 
+// 受后端单账号并发配额限制的接口：最多占 3 个槽，留 1 槽给未走闸门的请求
+const QUOTA_API_PATHS = new Set(['/api/list', '/api/preview', '/api/probe', '/api/batch-precheck']);
+const QUOTA_MAX_CONCURRENCY = 3;
+let quotaActiveCount = 0;
+const quotaWaiters = [];
+
+function callerAbortError() {
+  const err = new Error('请求已取消');
+  err.name = 'AbortError';
+  return err;
+}
+function pumpQuotaQueue() {
+  while (quotaActiveCount < QUOTA_MAX_CONCURRENCY && quotaWaiters.length) {
+    const item = quotaWaiters.shift();
+    if (item.signal) item.signal.removeEventListener('abort', item.onAbort);
+    if (item.timer != null) clearTimeout(item.timer);
+    if (item.signal && item.signal.aborted) { item.reject(callerAbortError()); continue; }
+    quotaActiveCount++;
+    item.resolve();
+  }
+}
+function acquireQuotaSlot(signal, waitMs) {
+  if (signal && signal.aborted) return Promise.reject(callerAbortError());
+  return new Promise((resolve, reject) => {
+    const item = { signal, resolve, reject, onAbort: null, timer: null };
+    const finish = (fn, value) => {
+      const i = quotaWaiters.indexOf(item);
+      if (i >= 0) quotaWaiters.splice(i, 1);
+      if (item.timer != null) clearTimeout(item.timer);
+      if (signal) signal.removeEventListener('abort', item.onAbort);
+      fn(value);
+    };
+    item.onAbort = () => finish(reject, callerAbortError());
+    if (signal) signal.addEventListener('abort', item.onAbort, { once: true });
+    if (Number.isFinite(waitMs) && waitMs >= 0) {
+      item.timer = setTimeout(() => finish(reject, new Error('请求超时，请稍后重试')), waitMs);
+    }
+    quotaWaiters.push(item);
+    pumpQuotaQueue();
+  });
+}
+function releaseQuotaSlot() {
+  if (quotaActiveCount > 0) quotaActiveCount--;
+  pumpQuotaQueue();
+}
+function waitQuotaRetry(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) { reject(callerAbortError()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(callerAbortError()); };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function api(path, method = 'GET', payload = null, timeoutMs = 30000, signal = null) {
+  const limited = QUOTA_API_PATHS.has(String(path).split('?')[0]);
+  const maxAttempts = limited ? 3 : 1;
+  const deadline = Date.now() + timeoutMs;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const remaining = Math.max(0, deadline - Date.now());
+    if (limited) await acquireQuotaSlot(signal, remaining);
+    let data, failure, failed = false;
+    try {
+      data = await apiOnce(path, method, payload, Math.max(1, deadline - Date.now()), signal);
+    } catch (e) {
+      failed = true;
+      failure = e;
+    } finally {
+      if (limited) releaseQuotaSlot();
+    }
+    if (!failed) return data;
+    if (!limited || failure.status !== 429 || attempt >= maxAttempts - 1) throw failure;
+    if (signal && signal.aborted) throw callerAbortError();
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error('请求超时，请稍后重试');
+    // 仅配额接口的 429 自动重试最多 2 次，退避带随机抖动且不突破总超时
+    const delay = Math.min(left, Math.round(attempt === 0 ? 200 + Math.random() * 250 : 450 + Math.random() * 350));
+    await waitQuotaRetry(delay, signal);
+  }
+  throw new Error('请求失败');
+}
+
+async function apiOnce(path, method, payload, timeoutMs, signal) {
   const init = { method, headers: {} };
   if (payload) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(payload); }
   // NAS 网络请求可能长时间挂起，故设超时
@@ -111,6 +196,7 @@ async function api(path, method = 'GET', payload = null, timeoutMs = 30000, sign
       503: '服务繁忙，请稍后重试', 504: '服务响应超时，请稍后重试',
     };
     const err = new Error((data && data.error) || statusText[r.status] || ('HTTP ' + r.status));
+    err.status = r.status;
     err.needPassword = !!(data && data.needPassword);
     err.errorCode = (data && data.errorCode) || '';
     throw err;
@@ -344,6 +430,8 @@ $('toast').addEventListener('click', () => {
   clearTimeout(toastTimer);
   $('toast').hidden = true;
 });
+// 值快照只存内存，避免密码经 dataset 落进 DOM 属性
+const fieldErrorValues = new WeakMap();
 function setFieldError(input, message) {
   if (!input) return;
   clearFieldError(input);
@@ -357,18 +445,18 @@ function setFieldError(input, message) {
   const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
   if (!ids.includes(err.id)) ids.push(err.id);
   input.setAttribute('aria-describedby', ids.join(' '));
-  input.dataset.fieldErrorValue = input.value ?? '';
+  fieldErrorValues.set(input, input.value ?? '');
   if (!input.dataset.fieldErrorBound) {
     input.addEventListener('input', () => clearFieldError(input));
     input.addEventListener('change', () => {
-      if (input.value !== input.dataset.fieldErrorValue) clearFieldError(input);
+      if (input.value !== fieldErrorValues.get(input)) clearFieldError(input);
     });
     input.dataset.fieldErrorBound = '1';
   }
 }
 function clearFieldError(input) {
   if (!input) return;
-  delete input.dataset.fieldErrorValue;
+  fieldErrorValues.delete(input);
   const id = (input.id || 'field') + '-error';
   input.removeAttribute('aria-invalid');
   const ids = (input.getAttribute('aria-describedby') || '').split(/\s+/).filter(token => token && token !== id);
@@ -2838,6 +2926,7 @@ let downloadRules = [];
 let downloadStatus = null;
 let downloadPollTimer = null;
 let downloadPollInFlight = false;
+let downloadPollFailures = 0;
 
 function applyDownloadCollapsed() {
   $('download-body').hidden = downloadCollapsed;
@@ -2881,7 +2970,9 @@ function scheduleDownloadPoll(view = downloadStatus, overrideDelay) {
     // 刚启用或刚修改间隔时后台会在下一轮登记 nextCheck。
     delay = 300;
   }
-  delay = Math.max(120, Math.min(delay, interval + 1000));
+  // 失败退避由 overrideDelay 显式指定，不受常规检查间隔上限二次截断。
+  delay = typeof overrideDelay === 'number' ? Math.max(120, delay)
+    : Math.max(120, Math.min(delay, interval + 1000));
   downloadPollTimer = setTimeout(() => { downloadPollTimer = null; pollDownloadStatus(); }, delay);
 }
 
@@ -2895,6 +2986,7 @@ async function pollDownloadStatus() {
   const revision = downloadRevision;
   try {
     const result = await api('/api/downloads', 'POST', {action:'list', revision});
+    downloadPollFailures = 0;
     if ((typeof document !== 'undefined' && document.hidden) ||
         (typeof activeTab !== 'undefined' && activeTab !== 'tasks')) return;
     if (downloadBusy || revision !== downloadRevision) {
@@ -2902,7 +2994,15 @@ async function pollDownloadStatus() {
       return;
     }
     if (result.unchanged) {
-      if (downloadStatus) downloadStatus = {...downloadStatus, nextCheck: result.nextCheck, serverNow: result.serverNow};
+      if (downloadStatus) {
+        downloadStatus = {...downloadStatus, nextCheck: result.nextCheck, serverNow: result.serverNow};
+        if (result.checked && typeof result.checked === 'object' && Array.isArray(downloadStatus.rules)) {
+          for (const rule of downloadStatus.rules) {
+            if (rule && Object.prototype.hasOwnProperty.call(result.checked, rule.id)) rule.checked = result.checked[rule.id];
+          }
+        }
+        syncDownloadRuleDetails(downloadStatus.rules || []);
+      }
       scheduleDownloadPoll(downloadStatus);
       return;
     }
@@ -2911,9 +3011,10 @@ async function pollDownloadStatus() {
     syncDownloadRuleDetails(result.rules || []);
     scheduleDownloadPoll(result);
   } catch (e) {
+    downloadPollFailures += 1;
     if (downloadStatus) {
-      const interval = Math.max(1, Math.min(3600, Number(downloadStatus.checkInterval) || 3)) * 1000;
-      scheduleDownloadPoll({...downloadStatus, nextCheck: null}, Math.min(5000, interval));
+      const backoff = Math.max(1000, Math.min(10000, 1000 * Math.pow(2, downloadPollFailures - 1)));
+      scheduleDownloadPoll({...downloadStatus, nextCheck: null}, backoff);
     }
   } finally {
     downloadPollInFlight = false;
@@ -3505,7 +3606,9 @@ function handleActiveJobPrompt(j) {
       });
   });
 }
-let jobsInFlight = false;     // 上一个任务请求未回来时跳过本次轮询
+let jobsInFlight = false;     // 上一个任务请求未回来时复用其结果
+let jobsInFlightPromise = null;
+let monitorScheduleGen = 0;   // 防止等待在途请求期间新排的定时器被旧轮询覆盖
 let monitorTimer = null;      // 面板打开时轮询任务列表（setTimeout 链，空闲退避）
 let monitorRunning = false;
 let monitorKick = false;
@@ -3994,7 +4097,7 @@ function drawTaskList(list, jobs) {
           }
           stop.disabled = false;
           if (failed) toast(failed + ' 个任务停止失败，请检查任务状态');
-          refreshTasks();
+          refreshTasks(true);
         };
         place(stop,stopKey);
       }
@@ -4023,14 +4126,26 @@ function drawTaskList(list, jobs) {
       '还没有任务。开始解压或压缩后，进度会显示在这里。';
   }
 }
-$('task-filter').onchange = () => refreshTasks();
-$('task-more').onclick = () => { historyLimit += 40; refreshTasks(); };
+$('task-filter').onchange = () => refreshTasks(true);
+$('task-more').onclick = () => {
+  if (historyLimit >= 200) { toast('最多显示最近 200 条任务', 'info'); return; }
+  historyLimit = Math.min(200, historyLimit + 40);
+  $('task-more').title = historyLimit >= 200 ? '最多显示最近 200 条任务' : '';
+  refreshTasks(true);
+};
 
-// 并发调用时立即返回 null（避免乱序），但记录尾随刷新确保用户点「更多历史」/切换筛选不被静默吞掉
+// 在途请求共享同一 Promise；仅用户主动操作登记尾随刷新，经 scheduleMonitor 排队补发
 let jobsRefreshAgain = false;
-async function refreshTasks() {
-  if (jobsInFlight) { jobsRefreshAgain = true; return null; }
+function refreshTasks(fromUser = false) {
+  if (jobsInFlight) {
+    if (fromUser) jobsRefreshAgain = true;
+    return jobsInFlightPromise;
+  }
   jobsInFlight = true;
+  jobsInFlightPromise = runRefreshTasks();
+  return jobsInFlightPromise;
+}
+async function runRefreshTasks() {
   try {
     // 请求发出后才提交的新任务可能不在本次响应中，必须保留其密码重试参数。
     const tracked = [...jobParams.keys()];
@@ -4047,6 +4162,7 @@ async function refreshTasks() {
     historyRows.clear();
     for (const j of jobs) if (j.clearable) historyRows.set(j.id,j);
     $('task-more').hidden = !r.more;
+    $('task-more').title = historyLimit >= 200 ? '最多显示最近 200 条任务' : '';
     const active = jobs.filter(j => !j.done || j.state === 'settling').length;
     const badge = $('task-badge');
     badge.hidden = active === 0;
@@ -4118,12 +4234,14 @@ async function refreshTasks() {
     return jobs;
   } catch (e) {
     setStatus(false, '任务监测连接失败: ' + e.message);
-    return null;   
+    return null;
   } finally {
     jobsInFlight = false;
+    jobsInFlightPromise = null;
     if (jobsRefreshAgain) {
       jobsRefreshAgain = false;
-      refreshTasks();
+      if (monitorRunning) scheduleMonitor(0);
+      else refreshTasks();
     }
   }
 }
@@ -4161,7 +4279,7 @@ async function resolveSizeConfirm(id, action) {
     const r = await api('/api/resolve-confirm', 'POST', { id, action });
     // 继续后的新任务不登记 seenJobs，否则它首次需要密码时不会弹框
     if (action === 'continued' && r.id) { startMonitor(); }
-    refreshTasks();
+    refreshTasks(true);
     if (action === 'cancelled') toast('已取消解压');
   } catch (e) {
     toast('处理失败: ' + e.message);
@@ -4183,28 +4301,37 @@ function anyActiveJobs(jobs) {
 function stopMonitor() {
   monitorRunning = false;
   monitorKick = false;
+  monitorScheduleGen++;
   clearTimeout(monitorTimer); monitorTimer = null;
 }
 function scheduleMonitor(delay) {
+  monitorScheduleGen++;
   clearTimeout(monitorTimer);
   monitorTimer = setTimeout(monitorTick, delay);
 }
-// 空闲/后台逐级退避到5s，别一直空转
+// 空闲/后台逐级退避到5s，失败指数退避到30s，别一直空转
 async function monitorTick() {
   monitorTimer = null;
   if (!monitorRunning) return;
   if (document.hidden) { scheduleMonitor(Math.max(monitorDelay, 3000)); return; }
-  let idle = false;
+  const gen = monitorScheduleGen;
+  let jobs = null;
   try {
-    const jobs = await refreshTasks();
-    idle = !anyActiveJobs(jobs);
-    // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
-    if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
-    monitorKick = false;
+    jobs = await refreshTasks();
   } catch (e) {
-    idle = true;
+    jobs = null;
     setStatus(false, '任务监测连接失败: ' + e.message);
   }
+  if (!monitorRunning || monitorScheduleGen !== gen) return;
+  if (!jobs) {
+    monitorDelay = Math.min(Math.max(monitorDelay || 1200, 1200) * 2, 30000);
+    scheduleMonitor(monitorDelay);
+    return;
+  }
+  const idle = !anyActiveJobs(jobs);
+  // 请求在飞期间启动过新任务：即使旧响应显示空闲，也不能停轮询。
+  if (idle && activeTab !== 'tasks' && !monitorKick) { stopMonitor(); return; }
+  monitorKick = false;
   monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);
 }
@@ -5529,7 +5656,7 @@ function loadDefaults() {
     ['defaultPolicy','policy','同名处理'],['defaultThreads','ex-threads','线程数']]) {
     const el = $(id);
     if (s[key]) el.value = s[key];
-    el.addEventListener('change', () => {
+    el.onchange = () => {
       const value = el.value;
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {
@@ -5542,7 +5669,7 @@ function loadDefaults() {
           toast('保存失败 ' + e.message, 'error');
         }
       });
-    });
+    };
   }
   $('ar-threads').value = $('ex-threads').value;
   syncArchiveFormatOptions({quiet:true});

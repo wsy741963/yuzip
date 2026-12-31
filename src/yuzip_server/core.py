@@ -255,31 +255,32 @@ def get_parallel():
     return _PARALLEL_CACHE
 
 def set_parallel(n):
+    global _PARALLEL_CACHE
     try:
         n = max(PARALLEL_MIN, min(PARALLEL_MAX, int(n)))
     except (TypeError, ValueError):
         raise ValueError("并行任务数必须是 %d-%d 的整数" % (PARALLEL_MIN, PARALLEL_MAX))
-    directory = os.path.dirname(PARALLEL_FILE)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".YuZip-parallel-", dir=directory)
-    replaced = False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"max": n}, fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, PARALLEL_FILE)
-        replaced = True
-    finally:
-        if not replaced:
-            try:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
-            except OSError:
-                pass
-    global _PARALLEL_CACHE
-    _PARALLEL_CACHE = n
+    with PARALLEL_LOCK:
+        directory = os.path.dirname(PARALLEL_FILE)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".YuZip-parallel-", dir=directory)
+        replaced = False
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"max": n}, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, PARALLEL_FILE)
+            replaced = True
+        finally:
+            if not replaced:
+                try:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                except OSError:
+                    pass
+        _PARALLEL_CACHE = n
     return n
 
 def cpu_count():
@@ -290,8 +291,16 @@ def cpu_count():
         n = os.cpu_count() or 4
     return max(1, n)
 
+def _read_first_int(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return None
+
+
 def available_mb():
-    """Linux 可用内存 MB，取不到返回 None；缓存 2 秒。"""
+    """Linux 可用内存 MB（优先受 cgroup 限额约束），取不到返回 None；缓存 2 秒。"""
     global _MEM_CACHE
     now = time.monotonic()
     with _yz_config._CACHE_LOCK:
@@ -304,8 +313,29 @@ def available_mb():
                 if line.startswith("MemAvailable:"):
                     value = int(line.split()[1]) // 1024
                     break
-    except (OSError, ValueError, IndexError):
+    except Exception:
         value = None
+    cgroup_mb = None
+    try:
+        with open("/sys/fs/cgroup/memory.max", "r", encoding="utf-8") as fh:
+            raw_max = fh.read().strip()
+        if raw_max and raw_max != "max":
+            limit_b = int(raw_max)
+            cur_b = _read_first_int("/sys/fs/cgroup/memory.current")
+            if limit_b > 0 and cur_b is not None:
+                # 余量不足 1MiB 时收敛到 1MB，避免返回 0 被 free>0 判断跳过限流。
+                cgroup_mb = max(1, max(0, limit_b - max(0, cur_b)) // (1024 * 1024))
+    except Exception:
+        cgroup_mb = None
+    if cgroup_mb is None:
+        # v2 未限额或不可用时回退 v1；默认无限额值（接近 2^63）不采纳。
+        limit_b = _read_first_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        if limit_b is not None and 0 < limit_b < (1 << 60):
+            usage_b = _read_first_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+            if usage_b is not None:
+                cgroup_mb = max(1, max(0, limit_b - max(0, usage_b)) // (1024 * 1024))
+    if cgroup_mb is not None:
+        value = cgroup_mb if value is None else min(value, cgroup_mb)
     with _yz_config._CACHE_LOCK:
         _MEM_CACHE = (now, value)
     return value

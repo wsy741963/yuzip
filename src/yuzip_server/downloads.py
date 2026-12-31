@@ -1,4 +1,5 @@
 """下载联动。共享每个下载器的轮询结果，按监控任务匹配并提交解压。"""
+import contextlib
 import hashlib
 import json
 import os
@@ -22,9 +23,50 @@ def _download_lock(uid):
     with _DOWNLOAD_LOCKS_GUARD:
         lock = _DOWNLOAD_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _DOWNLOAD_LOCKS[key] = lock
         return lock
+
+
+_DOWNLOAD_CHECK_LOCKS = {}
+
+
+@contextlib.contextmanager
+def _bounded_lock(lock, timeout=15, message="下载状态正在更新，请稍后重试"):
+    """循环短超时 acquire，总等待超 timeout 抛 ValueError 让请求快速失败而非占住线程。"""
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    acquired = False
+    try:
+        while not acquired:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError(message)
+                acquired = lock.acquire(timeout=min(0.2, remaining))
+            else:
+                acquired = lock.acquire(timeout=0.2)
+        yield lock
+    finally:
+        if acquired:
+            lock.release()
+
+
+@contextlib.contextmanager
+def _locked_downloads(uid, timeout=15):
+    with _bounded_lock(_download_lock(uid), timeout) as lock:
+        yield lock
+
+
+def _download_check_lock(uid):
+    key = str(int(uid))
+    with _DOWNLOAD_LOCKS_GUARD:
+        lock = _DOWNLOAD_CHECK_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _DOWNLOAD_CHECK_LOCKS[key] = lock
+        return lock
+
+
 _DOWNLOAD_STATUS = {}
 _DOWNLOAD_VIEWS = {}
 _DOWNLOAD_VIEW_SIG = {}
@@ -59,6 +101,10 @@ _FULL_DISK_SKIP_MARKERS = (
 
 class DownloadPermissionError(ValueError):
     """下载路径或目标目录缺少读写授权。全盘监控下这类记录静默跳过。"""
+
+
+class DownloadRuleChanged(ValueError):
+    """提交前锁内复核发现规则已暂停/修改：本次未提交，不能与去重命中一样标记为已处理。"""
 
 
 class DownloadQueueFull(RuntimeError):
@@ -537,22 +583,45 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
                   "options": {"keepOriginal": not prefs["deleteOriginal"], "pairVolumes": False}}
         # 先保存去重记录，崩溃重启也不会自动重放不可确认的提交。
         title = sources.PROVIDERS[provider] + " · " + os.path.basename(path)
-        jid = jobs.new_job("extract", title, uid, params)
-        with core.JOBS_LOCK:
-            core.JOBS[jid]["_settings_snapshot"] = dict(prefs)
-        before = state["submitted"], state.get("delivered", [])
-        before_paths = dict(state.get("dedupPaths") or {})
-        try:
-            _record_dedup(state, fingerprint, marker, path)
-            _save_downloads(uid, state)
-            jobs.submit_job(jid, extract.do_extract, params)
-        except Exception:
+        with _locked_downloads(uid, timeout=15):
+            # 锁内基于最新磁盘状态复核去重与规则现状，避免慢检查期间用户暂停/改设置后仍按旧策略提交。
+            disk = _load_downloads(uid)
+            if marker in disk.get("delivered", ()) or fingerprint in disk.get("submitted", []):
+                return False
+            rid = rule.get("id")
+            live = next((r for r in disk.get("rules", [])
+                         if isinstance(r, dict) and r.get("id") == rid), None) if rid is not None else None
+            if live is None or not live.get("enabled"):
+                raise DownloadRuleChanged("监控规则已暂停或删除，本次未提交")
+            if ((live.get("dest") or os.path.dirname(path)) != dest
+                    or provider not in (live.get("providers") or ())):
+                raise DownloadRuleChanged("监控规则保存目录或下载器已变更，本次未按旧设置提交")
+            live_prefs = _effective_settings(live, uid)
+            live_prefs.pop("deleteOriginal", None)
+            old_prefs = dict(prefs)
+            old_prefs.pop("deleteOriginal", None)
+            if live_prefs != old_prefs:
+                raise DownloadRuleChanged("监控解压设置已变更，本次未按旧设置提交")
+            jid = jobs.new_job("extract", title, uid, params)
             with core.JOBS_LOCK:
-                core.JOBS.pop(jid, None)
-            state["submitted"], state["delivered"] = before
-            state["dedupPaths"] = before_paths
-            _save_downloads(uid, state)
-            raise
+                core.JOBS[jid]["_settings_snapshot"] = dict(prefs)
+            before_d = (list(disk["submitted"]), list(disk.get("delivered", [])))
+            before_paths_d = dict(disk.get("dedupPaths") or {})
+            try:
+                _record_dedup(disk, fingerprint, marker, path)
+                _record_dedup(state, fingerprint, marker, path)
+                _save_downloads(uid, disk)
+                jobs.submit_job(jid, extract.do_extract, params)
+            except Exception:
+                with core.JOBS_LOCK:
+                    core.JOBS.pop(jid, None)
+                disk["submitted"], disk["delivered"] = before_d
+                disk["dedupPaths"] = before_paths_d
+                _save_downloads(uid, disk)
+                state["submitted"] = list(disk["submitted"])
+                state["delivered"] = list(disk["delivered"])
+                state["dedupPaths"] = dict(before_paths_d)
+                raise
         return True
     finally:
         http_server._release_admission(uid, 1)
@@ -734,6 +803,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 problem = str(exc) if isinstance(exc, ValueError) else "下载明细暂不可用"
         task_pending = []
         queue_full = False
+        rule_changed = False
         for path, size in items:
             if _DOWNLOAD_STOP.is_set():
                 return dirty
@@ -768,6 +838,10 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                     run["added"] += 1
                 else:
                     run["already"] += 1
+            except DownloadRuleChanged:
+                # 规则并发暂停/修改导致未提交：不计 already 也不消耗重试次数，保留待下轮按新规则处理。
+                rule_changed = True
+                continue
             except (ValueError, OSError, RuntimeError) as exc:
                 if isinstance(exc, DownloadQueueFull):
                     run["queue_full"] += 1
@@ -800,7 +874,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 run["reasons"].append(problem)
                 task_pending.append((rule["id"], problem))
         folder_active = False
-        if (not task_pending and not queue_full and provider == "baidu"
+        if (not task_pending and not queue_full and not rule_changed and provider == "baidu"
                 and row.get("isDir") in (True, 1)):
             try:
                 folder_active = sources.baidu_folder_active(uid, row)
@@ -820,8 +894,8 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
             entry[1] = _TASK_PENDING if keep_pending else _TASK_DONE
             entry[2:] = [next_tries] if keep_pending else []
             dirty = True
-        elif queue_full:
-            # 队列暂满不消耗重试次数，保留为待处理，下一轮继续提交。
+        elif queue_full or rule_changed:
+            # 队列暂满或规则并发变更均不消耗重试次数，保留为待处理，下一轮继续提交。
             if entry[1] == _TASK_PENDING:
                 entry[1] = _TASK_NEW
                 entry[2:] = []
@@ -840,13 +914,96 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
     return dirty
 
 
-def _download_check(uid, state, rules, *, providers=None, full=False):
+def _merge_monitor_tasks(disk_m, work_m, base_seq):
+    old_tasks = disk_m.get("tasks") or {}
+    work_tasks = work_m.get("tasks") or {}
+    merged = {}
+    for key, entry in work_tasks.items():
+        prev = old_tasks.get(key)
+        if (isinstance(prev, list) and len(prev) >= 2 and isinstance(prev[0], int)
+                and isinstance(entry, list) and entry):
+            # 沿用磁盘已分配的 seq，避免并发基线登记后序号回退。
+            merged[key] = [prev[0]] + list(entry[1:])
+        else:
+            merged[key] = list(entry) if isinstance(entry, list) else entry
+    for key, entry in old_tasks.items():
+        if key not in merged and isinstance(entry, list) and entry and entry[0] > base_seq:
+            # 检查期间由 save/resume 基线新登记的任务予以保留。
+            merged[key] = list(entry)
+    new_seq = max(disk_m.get("seq", 0) or 0, work_m.get("seq", 0) or 0)
+    changed = merged != old_tasks or new_seq != disk_m.get("seq")
+    disk_m["tasks"] = merged
+    disk_m["seq"] = new_seq
+    return changed
+
+
+def _finalize_check_state(uid, state, rules, processed_providers, initial_seq,
+                          err_changes, recovered, full=False):
+    """短持账号锁把本轮检查结果合并进最新磁盘状态，保留期间用户的暂停/增删/改间隔操作。"""
+    with _locked_downloads(uid, timeout=15):
+        disk = _load_downloads(uid)
+        changed = False
+        for provider in processed_providers:
+            wm = state.get("monitors", {}).get(provider)
+            if not isinstance(wm, dict):
+                continue
+            dm = _monitor_for(disk, provider)
+            if _merge_monitor_tasks(dm, wm, initial_seq.get(provider, 0)):
+                changed = True
+        work_by_id = {r["id"]: r for r in rules if isinstance(r, dict) and "id" in r}
+        for dr in disk.get("rules", []):
+            wr = work_by_id.get(dr.get("id"))
+            if wr is None:
+                continue
+            if "last" in wr and dr.get("last") != wr["last"]:
+                dr["last"] = wr["last"]
+                changed = True
+            wb = wr.get("born")
+            if isinstance(wb, dict):
+                db = dr.setdefault("born", {})
+                for p, val in wb.items():
+                    if db.get(p) is None and val is not None:
+                        db[p] = val
+                        changed = True
+        if "providerErrors" in disk:
+            errs = disk.setdefault("providerErrors", {})
+            for p, val in err_changes.items():
+                if val is None:
+                    if p in errs:
+                        errs.pop(p, None)
+                        changed = True
+                elif errs.get(p) != val:
+                    errs[p] = val
+                    changed = True
+            if recovered:
+                if "loginError" in disk:
+                    disk.pop("loginError", None)
+                    changed = True
+                if not disk.get("connected"):
+                    disk["connected"] = True
+                    changed = True
+        if _cleanup_dedup_paths(uid, disk, full=full):
+            changed = True
+        if changed:
+            _save_downloads(uid, disk)
+        state.clear()
+        state.update(disk)
+
+
+def _download_check(uid, state, rules, *, providers=None, full=False, _skip_view=False):
     """每个下载器只取一次完整快照，所有订阅它的启用监控共享处理。"""
     selected = [p for p in sources.PROVIDERS if providers is None or p in providers]
     order = {rule["id"]: index for index, rule in enumerate(rules)}
     runs = {rule["id"]: _new_run() for rule in rules}
     dirty = False
     prefs_cache = {}
+    processed_providers = []
+    initial_seq = {}
+    err_changes = {}
+    recovered = False
+    for p in selected:
+        m = state.get("monitors", {}).get(p)
+        initial_seq[p] = m.get("seq", 0) if isinstance(m, dict) and isinstance(m.get("seq"), int) else 0
     for provider in selected:
         if _DOWNLOAD_STOP.is_set():
             break
@@ -865,12 +1022,15 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
                 if state["providerErrors"].get(provider) != text:
                     state["providerErrors"][provider] = text
                     dirty = True
+                err_changes[provider] = text
                 for rule in provider_rules:
                     run = runs[rule["id"]]
                     run["touched"] = True
                     # 错误已写入 state["providerErrors"]，视图中按下载器单独一行展示，避免重复。
                 continue
             state["providerErrors"].pop(provider, None)
+            err_changes[provider] = None
+            recovered = True
             state["connected"] = True
             state.pop("loginError", None)
             for rule in provider_rules:
@@ -886,6 +1046,7 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
             continue
         try:
             baseline = (uid, provider) in _DOWNLOAD_BASELINE_ONCE
+            processed_providers.append(provider)
             dirty = _reconcile_provider(uid, state, provider, provider_rules,
                                         runs, order, prefs_cache,
                                         full=full or baseline, baseline=baseline) or dirty
@@ -896,8 +1057,6 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
                 run = runs[rule["id"]]
                 run["touched"] = True
                 run["provider_errors"].append(message)
-    if _cleanup_dedup_paths(uid, state, full=full):
-        dirty = True
     now = time.time()
     for rule in rules:
         run = runs[rule["id"]]
@@ -929,9 +1088,10 @@ def _download_check(uid, state, rules, *, providers=None, full=False):
         error_text = _join_lines(errors)
         summary = _join_lines(run["summaries"])
         _DOWNLOAD_STATUS[(uid, rule["id"])] = (now, error_text, summary)
-    if dirty:
-        _save_downloads(uid, state)
-    _download_view(uid, state)
+    _finalize_check_state(uid, state, rules, processed_providers, initial_seq,
+                          err_changes, recovered, full=full)
+    if not _skip_view:
+        _download_view(uid, state)
 
 
 _HISTORY_POLICY_LABELS = {"rename": "同名文件自动重命名", "skip": "同名文件跳过", "overwrite": "同名文件覆盖"}
@@ -1178,11 +1338,15 @@ def download_action(uid, data):
         if view is not None and sig == cached_sig:
             # 前端轮询携带已持有的 revision 时，版本未变只回轻量心跳，避免重复序列化整份规则视图。
             if data.get("revision") is not None and data.get("revision") == view.get("revision"):
+                checked_map = {item["id"]: _DOWNLOAD_STATUS.get((uid, item["id"]), (None, "", ""))[0]
+                               for item in view.get("rules", ()) if isinstance(item, dict) and "id" in item}
                 return {"unchanged": True, "revision": view.get("revision"),
-                        "nextCheck": _next_check_for(uid), "serverNow": time.time()}
+                        "nextCheck": _next_check_for(uid), "serverNow": time.time(),
+                        "checked": checked_map}
             return {**view, "nextCheck": _next_check_for(uid), "serverNow": time.time()}
-    lock = _download_lock(uid)
-    with lock:
+    if action == "check":
+        return _manual_download_check(uid, data.get("id"))
+    with _locked_downloads(uid, timeout=15):
         state = _load_downloads(uid)
         rules = state["rules"]
         if action == "list":
@@ -1270,17 +1434,13 @@ def download_action(uid, data):
                 _DOWNLOAD_NEXT.pop(uid, None)
             elif not state["connected"]:
                 raise ValueError("请先连接当前飞牛账号")
-            elif action in ("check", "history", "history_add"):
+            elif action in ("history", "history_add"):
                 if not old["enabled"]:
                     raise ValueError("请先启用监控任务")
                 if action == "history":
                     return {"history": _history_preview(uid, state, old)}
-                if action == "history_add":
-                    result = _history_add(uid, state, old, data.get("token"), data.get("ids"))
-                    return {**_download_view(uid, state), **result}
-                _download_check(uid, state, rules, providers=old["providers"], full=True)
-                _DOWNLOAD_NEXT[uid] = time.time() + _download_interval(state)
-                return _download_view(uid, state)
+                result = _history_add(uid, state, old, data.get("token"), data.get("ids"))
+                return {**_download_view(uid, state), **result}
             elif action in ("save", "resume"):
                 if not old and len(rules) >= 32:
                     raise ValueError("每个账号最多添加 32 项监控")
@@ -1347,20 +1507,51 @@ def download_action(uid, data):
         return _download_view(uid, state)
 
 
+def _manual_download_check(uid, rid):
+    """手动立即检查：同账号检查串行，账号锁只在读写快照时短暂持有，网络/ACL 检查在锁外执行。"""
+    with _bounded_lock(_download_check_lock(uid), timeout=15):
+        with _locked_downloads(uid, timeout=15):
+            state = _load_downloads(uid)
+            rules = state["rules"]
+            old = next((r for r in rules if r["id"] == rid), None)
+            if not old:
+                raise ValueError("监控任务已不存在，请刷新")
+            if not state["connected"]:
+                raise ValueError("请先连接当前飞牛账号")
+            if not old["enabled"]:
+                raise ValueError("请先启用监控任务")
+            providers = list(old["providers"])
+        with acl.fresh_scope():
+            _download_check(uid, state, state["rules"], providers=providers, full=True,
+                            _skip_view=True)
+        with _locked_downloads(uid, timeout=15):
+            fresh = _load_downloads(uid)
+            _DOWNLOAD_NEXT[uid] = time.time() + _download_interval(fresh)
+            return _download_view(uid, fresh)
+
+
 def _download_check_uid(uid):
     from . import http_helpers
     try:
-        with _download_lock(uid):
-            state = _load_downloads(uid)
-            if not (("providerErrors" in state or state.get("connected"))
-                    and any(r.get("enabled") for r in state.get("rules", []))):
-                _DOWNLOAD_NEXT.pop(uid, None)
-                return
-            # 一轮监控内复用 fresh ACL 查询，避免逐候选文件重复请求网关。
+        try:
+            check_ctx = _bounded_lock(_download_check_lock(uid), timeout=0.5)
+            check_ctx.__enter__()
+        except ValueError:
+            return
+        try:
+            with _locked_downloads(uid, timeout=5):
+                state = _load_downloads(uid)
+                if not (("providerErrors" in state or state.get("connected"))
+                        and any(r.get("enabled") for r in state.get("rules", []))):
+                    _DOWNLOAD_NEXT.pop(uid, None)
+                    return
+            # 慢检查在账号锁外执行；一轮监控内复用 fresh ACL 查询，避免逐候选文件重复请求网关。
             with acl.fresh_scope():
                 _download_check(uid, state, state["rules"])
                 interval = _download_interval(state)
-                _DOWNLOAD_NEXT[uid] = time.time() + interval
+            _DOWNLOAD_NEXT[uid] = time.time() + interval
+        finally:
+            check_ctx.__exit__(None, None, None)
     except Exception as exc:
         interval = _download_interval({})
         _DOWNLOAD_NEXT[uid] = time.time() + interval

@@ -398,6 +398,8 @@ def do_volume_set(job, params):
     _yz_acl._check_free_space(folder, estimate, job=job)
     stage = tempfile.mkdtemp(prefix=".yuzip-stage-", dir=folder)
     _yz_vault._temp_journal_add(stage)
+    # 外层分卷暂存目录独立于内层解压 _stage_dir 登记，防止每小时周期清扫在内层覆盖 _stage_dir 后误删。
+    job["_batch_stage_dir"] = stage
     try:
         for i, path in enumerate(paths):
             _yz_pathutil.recheck_path(path)
@@ -452,4 +454,7 @@ def do_volume_set(job, params):
         return result
     finally:
         _yz_acl._release_space(job)
-        _yz_commit._discard_stage(stage)
+        try:
+            _yz_commit._discard_stage(stage)
+        finally:
+            job.pop("_batch_stage_dir", None)

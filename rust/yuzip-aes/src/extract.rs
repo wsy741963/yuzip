@@ -323,14 +323,23 @@ fn drain_ready(
     results: &mut std::collections::BTreeMap<usize, Vec<u8>>,
     next: &mut usize,
     sink: &mut Sink,
+    expected_size: u64,
+    pool: &mut Vec<Vec<u8>>,
     callback: Option<ChunkCallback>,
     ctx: *mut c_void,
 ) -> Result<(), Failure> {
-    while let Some(data) = results.remove(next) {
-        sink.write_plain(&data)?;
+    while let Some(mut data) = results.remove(next) {
+        if sink.written.saturating_add(data.len() as u64) > expected_size {
+            return Err(Failure::new(CODE_DATA, "解压后大小超过中央目录记录"));
+        }
         let length = data.len() as u64;
+        sink.write_plain(&data)?;
         call_callback(callback, ctx, length, length)?;
         *next += 1;
+        if data.capacity() <= MAX_CHUNK {
+            data.clear();
+            pool.push(data);
+        }
     }
     Ok(())
 }
@@ -367,6 +376,9 @@ fn extract_stored(
         let mut offset = 0u64;
         while offset < data_len {
             let length = (data_len - offset).min(chunk as u64) as usize;
+            if sink.written.saturating_add(length as u64) > expected_size {
+                return Err(Failure::new(CODE_DATA, "解压后大小超过中央目录记录"));
+            }
             input.read_exact_at(cipher_offset + offset, &mut buffer[..length])?;
             hmac.update(&buffer[..length]);
             let start_block = 1u128 + (offset / 16) as u128;
@@ -410,6 +422,8 @@ fn extract_stored(
     let work = (|| -> Result<(), Failure> {
         let mut results: std::collections::BTreeMap<usize, Vec<u8>> =
             std::collections::BTreeMap::new();
+        // 空闲缓冲池只在主线程读写，窗口外任务数有界，池内缓冲总数同样受 window 约束。
+        let mut pool: Vec<Vec<u8>> = Vec::new();
         let mut seq = 0usize;
         let mut next = 0usize;
         let mut offset = 0u64;
@@ -420,11 +434,20 @@ fn extract_stored(
                     .recv()
                     .map_err(|_| Failure::new(CODE_INTERNAL, "AES 工作线程异常退出"))??;
                 results.insert(item_seq, data);
-                drain_ready(&mut results, &mut next, &mut sink, callback, ctx)?;
+                drain_ready(
+                    &mut results,
+                    &mut next,
+                    &mut sink,
+                    expected_size,
+                    &mut pool,
+                    callback,
+                    ctx,
+                )?;
             }
             let length = (data_len - offset).min(chunk as u64) as usize;
-            let mut buffer = vec![0u8; length];
-            input.read_exact_at(cipher_offset + offset, &mut buffer)?;
+            let mut buffer = pool.pop().unwrap_or_else(|| Vec::with_capacity(length));
+            buffer.resize(length, 0);
+            input.read_exact_at(cipher_offset + offset, &mut buffer[..])?;
             hmac.update(&buffer);
             task_tx
                 .send(WorkerTask {
@@ -444,14 +467,30 @@ fn extract_stored(
                     Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                 }
             }
-            drain_ready(&mut results, &mut next, &mut sink, callback, ctx)?;
+            drain_ready(
+                &mut results,
+                &mut next,
+                &mut sink,
+                expected_size,
+                &mut pool,
+                callback,
+                ctx,
+            )?;
         }
         while next < seq {
             let (item_seq, data) = result_rx
                 .recv()
                 .map_err(|_| Failure::new(CODE_INTERNAL, "AES 工作线程异常退出"))??;
             results.insert(item_seq, data);
-            drain_ready(&mut results, &mut next, &mut sink, callback, ctx)?;
+            drain_ready(
+                &mut results,
+                &mut next,
+                &mut sink,
+                expected_size,
+                &mut pool,
+                callback,
+                ctx,
+            )?;
         }
         verify_hmac(input, cipher_offset + data_len, hmac)?;
         sink.finish_checks(expected_size, expected_crc, vendor >= 2)?;
@@ -740,13 +779,12 @@ impl<'a> SinkWriter<'a> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let data = std::mem::take(&mut self.buf);
-        let len = data.len() as u64;
-        self.sink.write_plain(&data)?;
+        let len = self.buf.len() as u64;
+        self.sink.write_plain(&self.buf)?;
         let packed = if self.first { self.packed_total } else { 0 };
         self.first = false;
         call_callback(self.callback, self.ctx, len, packed)?;
-        self.buf = Vec::with_capacity(256 * 1024);
+        self.buf.clear();
         Ok(())
     }
 
@@ -1035,6 +1073,9 @@ fn extract_plain_zip(
             let mut offset = 0u64;
             while offset < compressed_size {
                 let length = (compressed_size - offset).min(chunk as u64) as usize;
+                if sink.written.saturating_add(length as u64) > file_size {
+                    return Err(Failure::new(CODE_DATA, "解压后大小超过中央目录记录"));
+                }
                 input.read_exact_at(data_offset + offset, &mut buffer[..length])?;
                 sink.write_plain(&buffer[..length])?;
                 call_callback(callback, ctx, length as u64, length as u64)?;

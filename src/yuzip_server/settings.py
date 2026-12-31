@@ -153,6 +153,8 @@ def update_settings(patch, uid=None):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(updated, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
             try:
                 os.chmod(tmp, 0o600)
             except OSError:
@@ -277,7 +279,8 @@ def _vault_has_entry(uid, password, encoding=""):
     """密码库中是否存在同一密码与编码组合。"""
     try:
         enc = _normalize_password_encoding(encoding)
-        return any(isinstance(it, dict) and it.get("password") == password
+        return any(isinstance(it, dict) and not it.get("_vault_bad")
+                   and isinstance(it.get("password"), str) and it.get("password") == password
                    and _normalize_password_encoding(it.get("encoding")) == enc
                    for it in _yz_vault.vault_list(uid))
     except Exception:
@@ -307,8 +310,10 @@ def _password_sources(uid, password, settings, password_encoding=""):
                 items.sort(key=rank, reverse=True)
             seen = {(text, enc) for text, _src, enc in sources}
             for item in items:
-                pwd = item.get("password") if isinstance(item, dict) else ""
-                if not isinstance(pwd, str) or not pwd:
+                if not isinstance(item, dict) or item.get("_vault_bad"):
+                    continue
+                pwd = item.get("password")
+                if not isinstance(pwd, str) or not pwd or pwd.startswith("enc:"):
                     continue
                 enc = _normalize_password_encoding(item.get("encoding"))
                 if (pwd, enc) in seen:
@@ -606,17 +611,35 @@ def _list_with_verified_password(job, params):
 
 
 def _verify_zipcrypto_with_7z(job, path, password, encoding):
-    """ZipCrypto ZIP 的候选密码校验交给 7-Zip 实测（不自行解密）。"""
+    """ZipCrypto ZIP 候选密码只实测最小的非 AES 加密非目录成员，避免整包测试拖慢预筛。"""
     pwd_stdin = sevenz_password_stdin(password, encoding)
     if pwd_stdin is None:
         return None
+    member = None
+    try:
+        with _yz_splitstream.zip_open(path) as zf:
+            pool = [zi for zi in zf.infolist()
+                    if (zi.flag_bits & 1) and not zi.is_dir() and zi.compress_type != 99]
+        if pool:
+            member = min(pool, key=lambda zi: (zi.compress_size, zi.file_size)).filename
+    except Exception:
+        # zip_open 失败时回退原整包测试语义
+        member = None
     try:
         zpath, forced_type = _yz_splitstream.sfx_archive_path(path, job)
-        args = ["t", "-bsp0"]
+        args = ["t", "-spd", "-bsp0"]
         if forced_type:
             args.append("-t" + forced_type)
-        rc, _out = _yz_runner.run7z(args + ["--", zpath], job=job, capture_log=False,
-                                    stdin_data=pwd_stdin)
+        run_args = args + ["--", zpath]
+        if member is not None:
+            run_args.append(member)
+        rc, out = _yz_runner.run7z(run_args, job=job, capture_log=False,
+                                   stdin_data=pwd_stdin)
+        if member is not None and rc == 0 and (
+                re.search(r"^No files to process\s*$", out or "", re.I | re.M)
+                or _yz_extract._reported_files(out) == 0):
+            # 过滤器未命中成员（如非 UTF-8 名编码差异）时不能把 7z 的 rc=0 当成密码正确
+            return None
     except Exception:
         return None
     return rc == 0
@@ -675,6 +698,9 @@ def auto_list_with_password(job, params):
             raise first_exc from None
         uid = params.get("uid")
         for cand in _retry_passwords(uid, path, params, settings, job=job):
+            slot_deadline = getattr(_yz_config.SLOT_TLS, "deadline", None)
+            if slot_deadline is not None and time.monotonic() >= slot_deadline:
+                raise TimeoutError("同步请求执行超时，请稍后重试")
             if job is not None and job.get("cancelled"):
                 raise RuntimeError("任务已取消")
             if _yz_format.is_zip(path) and candidate_password_ok(job, path, cand, uid, settings=settings) is False:

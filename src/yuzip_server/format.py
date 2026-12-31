@@ -1,5 +1,8 @@
 # —— 职责：格式探测：tar/gzip/7z/zip 头部识别与回退 ——
 
+import bz2
+import gzip
+import lzma
 import os
 import struct
 
@@ -42,8 +45,20 @@ def is_tar_header(header):
     signed = sum(b - 256 if b >= 128 else b for b in with_space)
     return stored == unsigned or stored == signed
 
+def _fallback_stream_head(path, kind, n=512):
+    """无原生库时的纯 Python 限量流式解压：只取前 n 字节，IO 或压缩流损坏返回 None。"""
+    opener = {0: gzip.open, 1: bz2.open, 2: lzma.open}.get(kind)
+    if opener is None:
+        return None
+    try:
+        with opener(path, "rb") as fh:
+            return fh.read(n)
+    except Exception:
+        return None
+
+
 def is_gzip_tar(path):
-    """gzip/bzip2/xz 流解压后是 tar 时为 True；只解前 512 字节（Rust 内核）。"""
+    """gzip/bzip2/xz 流解压后是 tar 时为 True；只解前 512 字节（优先 Rust 内核，缺库回退标准库）。"""
     # 必须读满 6 字节，xz 魔数就是 6 字节。
     head = _head_bytes(path, 6)
     if head[:2] == b"\x1f\x8b":
@@ -57,7 +72,10 @@ def is_gzip_tar(path):
     try:
         inner = _yz_extract._native_stream_head(path, kind, 512)
     except Exception:
-        return ""
+        # 原生库缺失/加载失败不能当成「非 tar」；回退纯 Python 限量解压保持一致结果。
+        inner = _fallback_stream_head(path, kind, 512)
+        if inner is None:
+            return ""
     return "tar" if is_tar_header(inner) else ""
 
 def detect_format(path):

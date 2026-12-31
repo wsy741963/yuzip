@@ -76,35 +76,53 @@ def _kill_procs(procs):
         if p is None:
             continue
         try:
-            p.wait()
+            p.wait(timeout=5)
         except Exception:
             pass
 
 
-def _spawn_reader(stream, queue, binary=True, close=False):
-    """后台线程把流喂进队列：binary 按块读，否则逐行读；结束时放入 None 哨兵。"""
+def _spawn_reader(stream, queue, binary=True, close=False, stop_event=None):
+    """后台线程把流喂进队列：binary 按块读，否则逐行读；结束时放入 None 哨兵。
+
+    队列满时用短超时循环投递并检查 stop_event，防止消费方退出后 reader 永久卡死。
+    """
+    def _put(item):
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return False
+            try:
+                queue.put(item, timeout=0.2)
+                return True
+            except _queue.Full:
+                continue
+
     def _reader():
         try:
             if binary:
-                while True:
+                while stop_event is None or not stop_event.is_set():
                     chunk = stream.read(_yz_config.LOG_CHUNK)
                     if not chunk:
                         break
                     if isinstance(chunk, str):
                         chunk = chunk.encode("utf-8", "surrogateescape")
-                    queue.put(chunk)
+                    if not _put(chunk):
+                        break
             else:
                 for line in stream:
-                    queue.put(line)
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    if not _put(line):
+                        break
         except Exception as exc:
-            _yz_http_helpers.log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
+            if stop_event is None or not stop_event.is_set():
+                _yz_http_helpers.log("reader thread failed: %s" % exc)  # 静默吞异常会掩盖中途读失败
         finally:
             if close:
                 try:
                     stream.close()
                 except Exception:
                     pass
-            queue.put(None)
+            _put(None)
 
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
@@ -120,6 +138,10 @@ def _watch_queue(job, queue, timeout, on_item, kill, fixed_deadline=None):
     while True:
         remaining = ((fixed_deadline if fixed_deadline is not None else last + timeout) - time.monotonic())
         if remaining <= 0:
+            try:
+                kill()
+            except Exception:
+                pass
             raise subprocess.TimeoutExpired("pipeline", timeout)
         # 兜底取消进程表写入竞态，确保 0.5 秒内杀掉子进程。
         if _cancelled(job):
@@ -140,6 +162,9 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     cmd = [_yz_config.SEVENZ, args[0], "-y"] + args[1:]
     _yz_http_helpers.log("7z job=%s action=%s" % ((job or {}).get("id", "preview"), args[0] if args else "-"))
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
+    slot_deadline = getattr(_yz_config.SLOT_TLS, "deadline", None)
+    if not isinstance(slot_deadline, (int, float)) or isinstance(slot_deadline, bool):
+        slot_deadline = None
     if stdin_data is not None and len(stdin_data) > MAX_STDIN_DATA:
         raise ValueError("stdin 数据超过大小上限")
     # 统一二进制块读取：capture_log=False 时不解析进度、整块累积；
@@ -151,6 +176,8 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     queue = _queue.Queue(maxsize=64)
     writer_done = threading.Event()
     writer_done.set()
+    stop_reader = threading.Event()
+    reader_thread = None
     lines = []
     chunks = []
     live_log = bool(capture_log) and job is not None
@@ -174,7 +201,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
     def _write_stdin():
         try:
             proc.stdin.write(stdin_data)
-        except (BrokenPipeError, OSError):
+        except (BrokenPipeError, OSError, ValueError):
             pass
         finally:
             try:
@@ -184,7 +211,7 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
             writer_done.set()
 
     try:
-        _spawn_reader(proc.stdout, queue, binary=True, close=True)
+        reader_thread = _spawn_reader(proc.stdout, queue, binary=True, close=True, stop_event=stop_reader)
         if stdin_data is not None:
             if not stdin_data:
                 proc.stdin.close()
@@ -192,25 +219,44 @@ def run7z(args, job=None, timeout=None, capture_log=True, progress_base=0, progr
                 writer_done.clear()
                 threading.Thread(target=_write_stdin, daemon=True).start()
                 deadline = time.monotonic() + timeout
+                if slot_deadline is not None:
+                    deadline = min(deadline, slot_deadline)
                 while not writer_done.wait(0.1):
                     if _cancelled(job):
                         raise RuntimeError("任务已取消")
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired("pipeline", timeout)
-        last = _watch_queue(job, queue, timeout, _on_chunk, lambda: _kill_procs([proc]))
+        last = _watch_queue(job, queue, timeout, _on_chunk, lambda: _kill_procs([proc]),
+                            fixed_deadline=slot_deadline)
         if acc is not None:
             for line in acc.flush():
                 _flush_line(line)
-        proc.wait(timeout=max(0.001, last + timeout - time.monotonic()))
+        wait_rem = last + timeout - time.monotonic()
+        if slot_deadline is not None:
+            wait_rem = min(wait_rem, slot_deadline - time.monotonic())
+        proc.wait(timeout=max(0.001, wait_rem))
     except subprocess.TimeoutExpired:
         _kill_procs([proc])
+        stop_reader.set()
+        if slot_deadline is not None and time.monotonic() >= slot_deadline - 0.05:
+            raise TimeoutError("同步请求执行超时，请稍后重试") from None
         raise RuntimeError("7-Zip 处理停滞超时（超过 %d 秒没有任何输出）" % timeout)
     except BaseException:
         _kill_procs([proc])
+        stop_reader.set()
         raise
     finally:
         if proc.poll() is None:
             _kill_procs([proc])
+        stop_reader.set()
+        for stream in (proc.stdout, proc.stdin):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        if reader_thread is not None:
+            reader_thread.join(timeout=2)
         _yz_core._job_update(job, proc=None, procs=[])
     if _cancelled(job):
         raise RuntimeError("任务已取消")
@@ -228,8 +274,10 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
                    progress_base=0, progress_span=100, on_line=None):
     """多进程管道的带 deadline 等待（连续无输出才判卡死）；超时 kill 全部并抛 RuntimeError。"""
     timeout = timeout if timeout is not None else RUN7Z_TIMEOUT
-    # deadline 显式传入时退化为绝对时限（保持原有调用方语义），不随输出续期。
-    fixed_deadline = deadline
+    # deadline 显式传入或同步槽位时限存在时退化为绝对时限，不随输出续期。
+    slot_deadline = getattr(_yz_config.SLOT_TLS, "deadline", None)
+    fixed_deadline = min(deadline, slot_deadline) if deadline is not None and slot_deadline is not None else (
+        deadline if deadline is not None else slot_deadline)
     lines = []
 
     def _remaining(last):
@@ -256,11 +304,13 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
         else:
             _append_line(item.rstrip("\r\n"))
 
+    stop_reader = threading.Event()
+    reader_thread = None
     try:
         if stream is not None:
             q = _queue.Queue(maxsize=64)
             # 二进制块读避免进度积压；text 管道逐行读，进度解析时 str 统一转 bytes。
-            _spawn_reader(stream, q, binary=parse_percent)
+            reader_thread = _spawn_reader(stream, q, binary=parse_percent, stop_event=stop_reader)
             last = _watch_queue(job, q, timeout, _on_item, lambda: _kill_procs(procs), fixed_deadline)
             if parse_percent:
                 for line in acc.flush():
@@ -277,6 +327,8 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
             p.wait(timeout=remaining)
     except subprocess.TimeoutExpired:
         _kill_procs(procs)
+        if slot_deadline is not None and time.monotonic() >= slot_deadline:
+            raise TimeoutError("同步请求执行超时，请稍后重试") from None
         raise RuntimeError("管道处理停滞超时（超过 %d 秒没有任何输出）" % timeout) from None
     except BaseException:
         _kill_procs(procs)
@@ -284,6 +336,9 @@ def _pump_pipeline(job, procs, timeout=None, stream=None, log=None,
     finally:
         if any(p is not None and p.poll() is None for p in procs):
             _kill_procs(procs)
+        stop_reader.set()
+        if reader_thread is not None:
+            reader_thread.join(timeout=1.5)
         _yz_core._job_update(job, proc=None, procs=[])
     return "\n".join(lines)
 

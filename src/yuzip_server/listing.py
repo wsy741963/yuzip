@@ -176,7 +176,17 @@ def _list_cache_get(key):
 
 def _estimate_entries_bytes(entries):
     """估计条目内存，限制超长文件名带来的缓存常驻量。"""
-    return sum(512 + len(e.get("Path", "")) * 4 + len(e) * 64 for e in entries)
+    total = 0
+    for e in entries:
+        size = 512 + len(e) * 64
+        path = e.get("Path")
+        if isinstance(path, str):
+            size += len(path) * 4
+        for k, v in e.items():
+            if k != "Path" and isinstance(v, str):
+                size += len(k) + len(v) * 4
+        total += size
+    return total
 
 def _list_cache_put(key, entries):
     if not key or not entries or len(entries) > _LIST_CACHE_MAX_ENTRIES:
@@ -274,13 +284,13 @@ def list_flight(key, work):
         else:
             leader = False
     if not leader:
-        # 跟随者限时等待领队完成；领队成功后复用结果，超时或失败才自行执行。
+        # 跟随者限时等待领队完成；超时不再并发重跑，避免羊群式占满同步重槽。
         flight.event.wait(timeout=20)
         if flight.event.is_set():
             if flight.error is not None:
                 raise type(flight.error)(*flight.error.args)
             return _flight_copy(flight.result)
-        return work()
+        raise TimeoutError("列目录等待超时，请稍后重试")
     try:
         result = work()
         flight.result = result
@@ -336,32 +346,56 @@ def _verdict_put(key, total, entries=None):
 
 def _tar_list_pipeline(job, path, parser=None):
     """把外层流展开成 tar 后交给 7z 列目录；逐行流式解析，仅保留末尾诊断输出。"""
-    p1 = subprocess.Popen([_yz_config.SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    p2 = subprocess.Popen([_yz_config.SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, errors="surrogateescape")
-    p1.stdout.close()
-    _yz_core._job_update(job, procs=[p1, p2], proc=p2)
-    tail = []
-    tail_chars = 0
+    p1 = None
+    p2 = None
+    registered = False
+    try:
+        p1 = subprocess.Popen([_yz_config.SEVENZ, "x", "-y", "-so", path], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            p2 = subprocess.Popen([_yz_config.SEVENZ, "l", "-slt", "-ttar", "-si"], stdin=p1.stdout,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, errors="surrogateescape")
+        finally:
+            # 无论 p2 是否创建成功，父进程都不再持有 p1 的读端，防止 p1 写满管道后无人消费。
+            if p1 is not None and p1.stdout is not None:
+                try:
+                    p1.stdout.close()
+                except Exception:
+                    pass
+        _yz_core._job_update(job, procs=[p1, p2], proc=p2)
+        registered = True
+        tail = []
+        tail_chars = 0
 
-    def _on_line(line):
-        nonlocal tail_chars
-        if parser is not None:
-            parser.line(line)
-        tail.append(line)
-        tail_chars += len(line) + 1
-        while tail_chars > 4000 and tail:
-            tail_chars -= len(tail.pop(0)) + 1
+        def _on_line(line):
+            nonlocal tail_chars
+            if parser is not None:
+                parser.line(line)
+            tail.append(line)
+            tail_chars += len(line) + 1
+            while tail_chars > 4000 and tail:
+                tail_chars -= len(tail.pop(0)) + 1
 
-    _yz_runner._pump_pipeline(job, [p1, p2], stream=p2.stdout, on_line=_on_line)
-    if job.get("cancelled"):
-        raise RuntimeError("任务已取消")
-    if p1.returncode not in (0, 1, None):
-        raise RuntimeError("无法读取压缩包：数据流校验未通过（退出码 %d），文件可能已损坏或被截断"
-                           % p1.returncode)
-    return "\n".join(tail)
+        _yz_runner._pump_pipeline(job, [p1, p2], stream=p2.stdout, on_line=_on_line)
+        if job.get("cancelled"):
+            raise RuntimeError("任务已取消")
+        rc1 = p1.returncode
+        if rc1 not in (0, 1, None):
+            raise RuntimeError("无法读取压缩包：数据流校验未通过（退出码 %d），文件可能已损坏或被截断"
+                               % rc1)
+        return "\n".join(tail)
+    finally:
+        # 正常路径两进程已退出，_kill_procs 立即返回；异常路径在此回收 p1/p2，不遗留孤儿。
+        _yz_runner._kill_procs([p1, p2])
+        for p in (p1, p2):
+            if p is not None and p.stdout is not None:
+                try:
+                    p.stdout.close()
+                except Exception:
+                    pass
+        if registered:
+            _yz_core._job_update(job, proc=None, procs=[])
 
 def _normalize_member_path(name):
     """统一成员路径口径：/ 分隔、去空段与首尾斜杠，与前端 selected 一致。"""
@@ -663,7 +697,12 @@ def _compact_listing(result, uid, paged=False):
                       outputRoot=root if single else _yz_extract._archive_stem(result["path"]))
         result.update(_page(names, pages, {}))
     with _SELECTION_LOCK:
-        estimate = sum(96 + 4 * len(name or "") for name in names) + (128 * len(indices) if pages else 0)
+        estimate = sum(96 + 4 * len(name or "") for name in names)
+        if pages:
+            # 补全 folded 字符串副本、扩展名、字典桶与各排序索引列表的内存开销。
+            estimate += (sum(64 + 4 * len(name or "") for name in folded)
+                         + sum(64 + 4 * len(ext or "") for ext in types.values())
+                         + 160 * len(indices))
         if estimate > 96 * 1024 * 1024:
             raise ValueError("目录索引超过 96 MiB，请拆分归档")
         _SELECTIONS[token] = (str(uid), identity, names, now + 1800, pages, estimate)

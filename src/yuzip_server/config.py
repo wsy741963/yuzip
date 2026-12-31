@@ -6,6 +6,8 @@ import re
 import threading
 
 _CACHE_LOCK = threading.RLock()
+# 同步槽位持有的墙钟截止时间（time.monotonic 秒数），跨 run7z 与密码重试共享
+SLOT_TLS = threading.local()
 
 # 魔数集中定义，避免散落各难以调参。
 LOG_CHUNK = 1 << 16

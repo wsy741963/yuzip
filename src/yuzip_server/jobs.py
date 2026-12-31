@@ -184,6 +184,7 @@ def _job_state(job):
 
 
 def _history_maintenance():
+    ticks = 0
     while True:
         time.sleep(60)
         sweep_jobs()
@@ -191,6 +192,14 @@ def _history_maintenance():
             for key, row in list(_yz_listing._SELECTIONS.items()):
                 if row[3] < time.monotonic():
                     _yz_listing._SELECTIONS.pop(key)
+        ticks += 1
+        if ticks >= 60:
+            ticks = 0
+            try:
+                from . import http_server
+                http_server.sweep_stale_tempfiles(protect_active=True)
+            except Exception as exc:
+                _yz_http_helpers.log("周期临时文件清扫失败: %s" % exc)
 
 
 def _job_summary(job):
@@ -561,9 +570,30 @@ def pump_jobs_locked():
             break
 
 
+_SYNC_UID_LOCKS = {}
+_SYNC_UID_LOCKS_GUARD = threading.Lock()
+_SLOT_DEADLINE_MISSING = object()
+_SYNC_UID_OWNED = threading.local()
+
+
+def _sync_uid_lock(uid):
+    if uid is None or not _yz_core.valid_uid(uid):
+        return None
+    key = str(int(str(uid)))
+    with _SYNC_UID_LOCKS_GUARD:
+        lock = _SYNC_UID_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SYNC_UID_LOCKS[key] = lock
+        return lock
+
+
 @contextlib.contextmanager
-def sync_slot(cancel=None, timeout=None):
-    """同步探测和预检与重任务共享内存预算；HTTP 请求须传 timeout 防止客户端离开后永久占槽。"""
+def sync_slot(cancel=None, timeout=None, uid=None):
+    """同步探测和预检共享内存预算；同账号最多持一个同步槽。
+
+    timeout 分别约束排队等待与拿到槽后的执行预算，排队耗时不会吃掉槽内执行时间。
+    """
     global _sync_pending, _sync_active
     deadline = time.monotonic() + timeout if timeout is not None else None
 
@@ -573,9 +603,27 @@ def sync_slot(cancel=None, timeout=None):
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("同步请求等待并发槽位超时，请稍后重试")
 
-    while not _yz_core.HEAVY_SYNC.acquire(timeout=.25):
-        _abort()
+    user_lock = _sync_uid_lock(uid)
+    owned = getattr(_SYNC_UID_OWNED, "uids", None)
+    if owned is None:
+        owned = _SYNC_UID_OWNED.uids = set()
+    uid_key = str(int(str(uid))) if user_lock is not None else None
+    if uid_key is not None and uid_key in owned:
+        raise RuntimeError("同步槽不可同线程嵌套重入")
+    user_held = False
+    global_held = False
+    active_counted = False
+    prev_deadline = getattr(_yz_config.SLOT_TLS, "deadline", _SLOT_DEADLINE_MISSING)
     try:
+        if user_lock is not None:
+            while not user_lock.acquire(timeout=.25):
+                _abort()
+            user_held = True
+            owned.add(uid_key)
+        _abort()
+        while not _yz_core.HEAVY_SYNC.acquire(timeout=.25):
+            _abort()
+        global_held = True
         _abort()
         with _slot_changed:
             _sync_pending += 1
@@ -585,17 +633,36 @@ def sync_slot(cancel=None, timeout=None):
                     _slot_changed.wait(.25)
                 _abort()
                 _sync_active += 1
+                active_counted = True
             finally:
                 _sync_pending -= 1
-        try:
-            yield
-        finally:
-            with _slot_changed:
-                _sync_active -= 1
-                _slot_changed.notify_all()
-                pump_jobs_locked()
+        # 排队结束真正拿到执行权后重新起算执行预算，避免同账号前序请求耗尽后续请求的执行时间。
+        effective_deadline = time.monotonic() + timeout if timeout is not None else None
+        if prev_deadline is not _SLOT_DEADLINE_MISSING and prev_deadline is not None:
+            effective_deadline = (min(prev_deadline, effective_deadline)
+                                  if effective_deadline is not None else prev_deadline)
+        _yz_config.SLOT_TLS.deadline = effective_deadline
+        yield
     finally:
-        _yz_core.HEAVY_SYNC.release()
+        try:
+            if active_counted:
+                with _slot_changed:
+                    _sync_active -= 1
+                    _slot_changed.notify_all()
+                    pump_jobs_locked()
+        finally:
+            if prev_deadline is _SLOT_DEADLINE_MISSING:
+                try:
+                    delattr(_yz_config.SLOT_TLS, "deadline")
+                except AttributeError:
+                    pass
+            else:
+                _yz_config.SLOT_TLS.deadline = prev_deadline
+            if global_held:
+                _yz_core.HEAVY_SYNC.release()
+            if user_held and user_lock is not None:
+                owned.discard(uid_key)
+                user_lock.release()
 
 
 def _spawn_worker(jid, fn, params, kind):

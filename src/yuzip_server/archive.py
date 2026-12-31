@@ -241,12 +241,43 @@ def archive_default_name(sources, fmt):
         stem = re.sub(r"\.[^.]+$", "", os.path.basename(first)) or "archive"
     return "%s.%s" % (stem, fmt)
 
+def _over_temp_files(out, preexisting=()):
+    """本次覆盖临时归档的本体与已生成数字分卷完整路径（排除运行前同名既有项）。"""
+    directory, names = _output_names(out)
+    pre = set(preexisting or ())
+    return [os.path.join(directory, name) for name in names if name not in pre]
+
+
+def _cleanup_over_temp(job):
+    """收尾补齐覆盖临时分卷的 tempfiles/journal 登记，并清掉未成功改名的残留分卷。"""
+    base_out = job.pop("_over_temp_base", None)
+    if not base_out:
+        return
+    try:
+        paths = _over_temp_files(base_out, job.get("_preexisting"))
+    except OSError:
+        paths = [base_out]
+    drop = set(paths)
+    existing = [p for p in paths if os.path.lexists(p) and not os.path.islink(p)]
+    if existing:
+        tracked = set(job.setdefault("tempfiles", []))
+        for p in existing:
+            if p not in tracked:
+                job["tempfiles"].append(p)
+                tracked.add(p)
+            _yz_vault._temp_journal_add(p)
+        _yz_vault._unlink_many_quiet(existing)
+    job["tempfiles"] = [p for p in (job.get("tempfiles") or []) if p not in drop]
+    _yz_vault._temp_journal_remove_many(paths)
+
+
 def do_archive(job, params):
-    """任务入口：无论成功、失败还是取消，都释放输出名占用。"""
+    """任务入口：无论成功、失败还是取消，都释放输出名占用并清理遗留临时分卷。"""
     _yz_core._job_update(job, stage="正在压缩", progress=0)
     try:
         return _do_archive_impl(job, params)
     finally:
+        _cleanup_over_temp(job)
         _yz_acl._release_space(job)
         _release_claim(job.pop("_claim", None))
 
@@ -300,13 +331,18 @@ def _do_archive_impl(job, params):
         # 记入 tempfiles：失败/取消时兜底删除；成功后改名即空操作。
         job.setdefault("tempfiles", []).append(out)
         _yz_vault._temp_journal_add(out)
+        job["_over_temp_base"] = out
 
     def _finish(result):
         """收尾：覆盖模式把临时归档换成正式名字，并把说明挂上。"""
         if out != final_out:
             _yz_core._job_update(job, stage="正在提交文件")
+            tmp_paths = _over_temp_files(out, job.get("_preexisting"))
             _promote_output(out, final_out)
-            _yz_vault._temp_journal_remove_many((out,))
+            _yz_vault._temp_journal_remove_many(tmp_paths)
+            tp_set = set(tmp_paths)
+            job["tempfiles"] = [p for p in (job.get("tempfiles") or []) if p not in tp_set]
+            job.pop("_over_temp_base", None)
             result["output"] = final_out
         if note:
             result["note"] = note

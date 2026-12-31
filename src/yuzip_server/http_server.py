@@ -880,7 +880,7 @@ def _post_list(handler, data, uid):
     try:
         with _sync_user_quota(uid):
             def _work():
-                with _yz_jobs.sync_slot(timeout=15):
+                with _yz_jobs.sync_slot(timeout=15, uid=uid):
                     result, _auto_src = _yz_settings.auto_list_with_password(job, data)
                     return result
             # 单飞结果在返回时已浅拷贝；覆盖预览与列表分页索引必须在单飞外按各自 dest/members/paged 计算，
@@ -917,7 +917,7 @@ def _post_list(handler, data, uid):
 def _post_probe(handler, data, uid):
     try:
         with _sync_user_quota(uid):
-            with _yz_jobs.sync_slot(timeout=15):
+            with _yz_jobs.sync_slot(timeout=15, uid=uid):
                 result = _yz_extract.probe_archive(data.get("path"), uid)
     except _SyncQuotaExceeded:
         _yz_http_helpers.error(handler, 429, "当前账号同步请求过多，请稍后重试")
@@ -1350,6 +1350,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("ETag", validator)
         self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
         if unchanged:
             self.end_headers()
             return
@@ -1450,6 +1451,9 @@ class Handler(BaseHTTPRequestHandler):
             if not item:
                 _yz_http_helpers.error(self, 400, "密码条目已失效，请重新选择")
                 return
+            if _yz_vault.vault_entry_is_bad(uid, item.get("id")):
+                _yz_http_helpers.error(self, 400, "该密码条目已损坏，请在密码库中重新编辑保存或删除后重输密码")
+                return
             data["password"] = item["password"]
             if not data.get("passwordEncoding"):
                 data["passwordEncoding"] = _yz_vault.vault_entry_encoding(item)
@@ -1480,29 +1484,28 @@ class Handler(BaseHTTPRequestHandler):
         _yz_http_helpers.json_response(self, 202, {"ok": True, "id": jid})
 
 def _origin_matches_host(origin, host_header):
+    # fnOS Nginx 用 $host 去端口转发，Origin 带外部访问端口，故只比对主机名不比对端口。
     try:
         parsed = urllib.parse.urlsplit(origin)
+        parsed.port
     except ValueError:
         return False
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         return False
-    try:
-        oport = parsed.port
-    except ValueError:
+    h = (host_header or "").strip().lower()
+    if not h:
         return False
-    default_port = 443 if parsed.scheme == "https" else 80
-    oport = default_port if oport is None else oport
-    h = host_header.strip().lower()
-    try:
-        if h.startswith("["):
-            hhost, _, hrest = h[1:].partition("]")
-            hport = int(hrest[1:]) if hrest.startswith(":") else default_port
-        else:
-            hhost, sep, hrest = h.partition(":")
-            hport = int(hrest) if sep else default_port
-    except ValueError:
-        return False
-    return bool(hhost) and parsed.hostname.lower() == hhost and oport == hport
+    if h.startswith("["):
+        end = h.find("]")
+        if end <= 1:
+            return False
+        hhost = h[1:end]
+        rest = h[end + 1:]
+        if rest and not rest.startswith(":"):
+            return False
+    else:
+        hhost = h.partition(":")[0]
+    return bool(hhost) and parsed.hostname.lower().rstrip(".") == hhost.rstrip(".")
 
 
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -1545,9 +1548,11 @@ STALE_TEMP_SECONDS = 3600
 # 保留旧前缀清扫（新版不再生成，但旧版本残留仍需清理）。
 _STALE_TEMP_PREFIXES = ("YuZip-split-", "YuZip-tar-", "YuZip-sfx-", ".YuZip-stream-",
                         ".YuZip-bak-", ".YuZip-over-", ".YuZip-aes-")
+# 恢复备份（.yuzip-restore-）由 recovery/ 索引独立管理，绝不纳入自动删除前缀。
+_RESTORE_PROTECT_PREFIXES = (".yuzip-restore-",)
 # journal 只允许记录应用自建临时前缀，防御日志被篡改后借清理流程删除任意目录。
 _JOURNAL_TEMP_PREFIXES = _STALE_TEMP_PREFIXES + (
-    "YuZip-split-", "YuZip-members-", ".yuzip-stage-", ".yuzip-restore-",
+    "YuZip-members-", ".yuzip-stage-",
 )
 
 
@@ -1560,12 +1565,42 @@ def _allowed_temp_roots():
     return out
 
 
-def _journal_target_ok(path):
-    """仅允许临时根目录下、本人所有且非软链的白名单前缀临时产物；返回 lstat 或 None。"""
+def _in_allowed_temp_area(real, parent_real):
+    """realpath 须位于允许的临时根或卷内子目录（不能是根/卷根本身，也不能经 .. 逃出父目录）。"""
+    if not real or not parent_real or real == parent_real:
+        return False
+    try:
+        if os.path.commonpath((real, parent_real)) != parent_real:
+            return False
+        for root in _allowed_temp_roots():
+            if os.path.commonpath((real, root)) == root and real != root:
+                return True
+    except ValueError:
+        return False
+    return bool(_yz_config.VOL_RE.match(real) and not _yz_config.VOL_ROOT_RE.match(real)
+                and _yz_config.VOL_RE.match(parent_real)
+                and not _yz_config.VOL_ROOT_RE.match(parent_real))
+
+
+def _journal_path_shape_ok(path):
+    """静态校验绝对路径、白名单前缀与允许目录（不含 lstat/属主，供区分策略剔除与暂时不可 stat）。"""
     if not path or not os.path.isabs(path):
-        return None
-    base = os.path.basename(path.rstrip(os.sep))
+        return False
+    stripped = path.rstrip(os.sep)
+    base = os.path.basename(stripped)
     if not base or not any(base.startswith(p) for p in _JOURNAL_TEMP_PREFIXES):
+        return False
+    if base.startswith(_RESTORE_PROTECT_PREFIXES):
+        return False
+    parent_real = os.path.realpath(os.path.dirname(stripped) or "/")
+    real = os.path.realpath(path)
+    return (real == os.path.join(parent_real, base)
+            and _in_allowed_temp_area(real, parent_real))
+
+
+def _journal_target_ok(path):
+    """仅允许临时根或卷内目录下、本人所有且非软链的白名单前缀临时产物；返回 lstat 或 None。"""
+    if not _journal_path_shape_ok(path):
         return None
     try:
         st = os.lstat(path)
@@ -1573,14 +1608,7 @@ def _journal_target_ok(path):
         return None
     if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid():
         return None
-    real = os.path.realpath(path)
-    parent_real = os.path.realpath(os.path.dirname(path.rstrip(os.sep)) or "/")
-    roots = _allowed_temp_roots()
-    for root in roots:
-        if (os.path.commonpath((real, root)) == root and real != root
-                and os.path.commonpath((parent_real, root)) == root):
-            return st
-    return None
+    return st
 
 
 def _rewrite_journal_lines(lines):
@@ -1603,12 +1631,32 @@ def _rewrite_journal_lines(lines):
                 pass
 
 
-def sweep_stale_tempfiles():
-    """删除上次异常退出遗留且超时的临时归档/暂存目录。"""
+def _active_job_temp_paths():
+    """收集运行中任务登记过的暂存/合并路径，防止运行期清扫误删长耗时任务。"""
+    out = set()
+    with _yz_core.JOBS_LOCK:
+        for job in _yz_core.JOBS.values():
+            if job.get("done"):
+                continue
+            for key in ("_stage_dir", "_batch_stage_dir", "_smart_merged_path", "_writing"):
+                path = job.get(key)
+                if isinstance(path, str) and path:
+                    out.add(path)
+            for path in job.get("tempfiles") or ():
+                if isinstance(path, str) and path:
+                    out.add(path)
+    return out
+
+
+def sweep_stale_tempfiles(protect_active=False):
+    """删除上次异常退出遗留且超时的临时归档/暂存目录；运行期调用时跳过活跃任务路径。"""
     cutoff = time.time() - STALE_TEMP_SECONDS
+    active = _active_job_temp_paths() if protect_active else set()
     tmpdir = tempfile.gettempdir()
     for prefix in _STALE_TEMP_PREFIXES:
         for path in glob.glob(os.path.join(tmpdir, prefix + "*")):
+            if path in active:
+                continue
             try:
                 st = os.lstat(path)
                 if stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid() or st.st_mtime >= cutoff:
@@ -1619,11 +1667,12 @@ def sweep_stale_tempfiles():
                     os.unlink(path)
             except OSError:
                 pass
-    _sweep_journal(cutoff)
+    _sweep_journal(cutoff, active)
 
 
-def _sweep_journal(cutoff):
+def _sweep_journal(cutoff, active=None):
     """处理日志里的临时产物；严格校验前缀白名单、非软链、属主和临时根目录后再删。"""
+    active = active or set()
     try:
         if stat.S_ISLNK(os.lstat(_yz_vault.TEMP_JOURNAL).st_mode):
             return
@@ -1631,33 +1680,39 @@ def _sweep_journal(cutoff):
             lines = fh.readlines()
     except OSError:
         return
-    kept = []
-    changed = False
+    removed = set()
     for line in lines:
         path = line.rstrip("\n")
-        if not path:
-            changed = True
+        if not path or path in active:
             continue
         st = _journal_target_ok(path)
         if st is None:
-            changed = True
+            # 文件仍在且静态白名单通过（如暂时 lstat 失败）时保留记录供下轮清扫；
+            # 非白名单/软链/越界记录只从日志剔除，已不存在的死记录直接丢弃。
+            if os.path.lexists(path) and _journal_path_shape_ok(path):
+                continue
+            removed.add(path)
             continue
         if st.st_mtime >= cutoff:
-            kept.append(line)
             continue
-        changed = True
         try:
             if stat.S_ISDIR(st.st_mode):
                 shutil.rmtree(path, ignore_errors=True)
             else:
                 os.unlink(path)
         except OSError:
-            if os.path.lexists(path):
-                kept.append(line)
-    if changed:
+            pass
+        if not os.path.lexists(path):
+            removed.add(path)
+    if removed:
+        # 锁内重读最新日志，只剔除本次确认已删的路径，保留清扫期间新追加的记录。
         try:
             with _yz_vault._TEMP_JOURNAL_LOCK:
-                _rewrite_journal_lines(kept)
+                with open(_yz_vault.TEMP_JOURNAL, "r", encoding="utf-8") as fh:
+                    latest = fh.readlines()
+                kept = [line for line in latest if line.rstrip("\n") not in removed]
+                if kept != latest:
+                    _rewrite_journal_lines(kept)
         except OSError as exc:
             _yz_http_helpers.log("重写临时文件日志失败: %s" % exc)
 

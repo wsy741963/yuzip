@@ -17,14 +17,109 @@ for d in "${TRIM_PKGETC:-}" "${TRIM_PKGVAR:-}" "${TRIM_PKGTMP:-}"; do
   rm -f "$d/$MARK_NAME" 2>/dev/null || true
 done
 
-# 先停服，避免进程仍写数据。
-if [ -x "${TRIM_APPDEST:-}/cmd/main" ]; then
-  "${TRIM_APPDEST}/cmd/main" stop >/dev/null 2>&1 || true
+log_init() {
+  [ -n "${TRIM_TEMP_LOGFILE:-}" ] || return 0
+  printf '%s\n' "$1" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
+}
+
+APPDEST_NORM="${TRIM_APPDEST:-}"
+APPDEST_NORM="${APPDEST_NORM%/}"
+PID_FILE=""
+[ -n "${TRIM_PKGVAR:-}" ] && PID_FILE="${TRIM_PKGVAR}/app.pid"
+
+# PID 必须是 >1 的正整数，防损坏文件或 PID 复用误杀。
+read_pid() {
+  [ -n "$PID_FILE" ] && [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid=$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null) || return 1
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" -gt 1 ] 2>/dev/null || return 1
+  printf '%s\n' "$pid"
+}
+
+pid_cmdline() {
+  local pid=$1
+  if [ -r "/proc/$pid/cmdline" ]; then
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null
+  else
+    ps -o command= -p "$pid" 2>/dev/null
+  fi
+}
+
+# 命令行须同时含 server.py 和本应用路径（或应用标识），绝不盲杀别的进程。
+is_our_pid() {
+  local pid=$1 cmdline
+  kill -0 "$pid" 2>/dev/null || return 1
+  cmdline=$(pid_cmdline "$pid") || return 1
+  [ -n "$cmdline" ] || return 1
+  case "$cmdline" in *server.py*) ;; *) return 1 ;; esac
+  if [ -n "$APPDEST_NORM" ]; then
+    case "$cmdline" in *"$APPDEST_NORM"*) return 0 ;; esac
+  fi
+  case "$cmdline" in *com.yu.yuzip*server.py*|*server.py*com.yu.yuzip*) return 0 ;; esac
+  return 1
+}
+
+our_server_running() {
+  local pid
+  pid=$(read_pid) || return 1
+  is_our_pid "$pid"
+}
+
+stop_by_pid() {
+  local pid i
+  pid=$(read_pid) || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  if ! is_our_pid "$pid"; then
+    log_init "YuZip uninstall init: PID $pid 非本应用 server.py，拒绝兜底 kill"
+    return 1
+  fi
+  log_init "YuZip uninstall init: 兜底停止本应用 PID $pid"
+  kill "$pid" 2>/dev/null || true
+  for i in 1 2 3 4 5; do
+    is_our_pid "$pid" || return 0
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+  if is_our_pid "$pid"; then
+    kill -9 "$pid" 2>/dev/null || true
+    sleep 0.2 2>/dev/null || true
+  fi
+  return 0
+}
+
+# cmd/main 与 TRIM_APPDEST（target）同级：优先 $(dirname "$0")/main，回退 APPDEST/../cmd/main。
+MAIN_BIN=""
+SELF_MAIN="$(dirname "$0")/main"
+if [ -x "$SELF_MAIN" ]; then
+  MAIN_BIN="$SELF_MAIN"
+elif [ -n "$APPDEST_NORM" ] && [ -x "$APPDEST_NORM/../cmd/main" ]; then
+  MAIN_BIN="$APPDEST_NORM/../cmd/main"
 fi
 
-# 排查用临时日志。
+STOP_FAILED=0
+if [ -n "$MAIN_BIN" ]; then
+  if ! "$MAIN_BIN" stop >/dev/null 2>&1; then
+    STOP_FAILED=1
+    log_init "YuZip uninstall init: $MAIN_BIN stop 返回非零，转入兜底检查"
+  fi
+else
+  STOP_FAILED=1
+  log_init "YuZip uninstall init: 未找到可执行 main，转入 PID 兜底检查"
+fi
+
+if [ "$STOP_FAILED" = "1" ] || our_server_running; then
+  stop_by_pid || true
+fi
+
+RC=0
+if our_server_running; then
+  LEFT_PID=$(read_pid || printf 'unknown')
+  log_init "YuZip uninstall init: 停服失败，本应用进程仍在运行 (PID $LEFT_PID)"
+  RC=1
+fi
+
 if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
   printf 'YuZip uninstall init: action=%s\n' "$ACTION" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null || true
 fi
 
-exit 0
+exit "$RC"
