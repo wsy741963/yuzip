@@ -76,20 +76,29 @@ start() {
 }
 
 stop() {
+  if ! running; then
+    rm -f "$PID_FILE"
+    echo "YuZip 未在运行"
+    return 0
+  fi
+  kill "$PID" 2>/dev/null
+  for _ in 1 2 3 4 5; do
+    running || break
+    sleep 1
+  done
   if running; then
-    kill "$PID" 2>/dev/null
+    kill -9 "$PID" 2>/dev/null
     for _ in 1 2 3 4 5; do
       running || break
-      sleep 1
+      sleep 0.2 2>/dev/null || sleep 1
     done
-    if running; then
-      kill -9 "$PID" 2>/dev/null
-    fi
-    echo "YuZip 已停止"
-  else
-    echo "YuZip 未在运行"
+  fi
+  if running; then
+    echo "YuZip 停止失败：进程仍在运行（$PID）"
+    return 1
   fi
   rm -f "$PID_FILE"
+  echo "YuZip 已停止"
   return 0
 }
 

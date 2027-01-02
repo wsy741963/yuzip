@@ -773,6 +773,8 @@ def test_nosniff_and_origin_unit():
     http_helpers.json_response(fh, 200, {"ok": True})
     assert fh.headers_sent.get("X-Content-Type-Options") == "nosniff", fh.headers_sent
     assert http_server._origin_matches_host("https://a.example.com:33085", "a.example.com") is True
+    assert http_server._origin_matches_host("https://a.example.com:random", "a.example.com:5666") is False
+    assert http_server._origin_matches_host("https://a.example.com", "[::1]junk") is False
     assert http_server._origin_matches_host("https://b.example.com:33085", "a.example.com") is False
     assert http_server._origin_matches_host("file://a.example.com", "a.example.com") is False
     assert http_server._origin_matches_host("https://a.example.com", "") is False

@@ -204,16 +204,19 @@ check('AES stored member parallel decryption', _test_aes_stored_parallel)
 
 
 def _test_aes_large_deflate_native():
-    """大于内存阈值（走 Rust 原生内核）的 AES deflate 成员正确解压。"""
+    """走 Rust 原生内核的 AES deflate 成员（含不可压缩数据触发多线程解密）正确解压。"""
     pw = 'pw-large-deflate'
-    plain = (bytes(range(256)) * (5 * 1024 * 1024 // 256 + 1))[:5 * 1024 * 1024 + 777]
+    import random
+    rnd = random.Random(20270102)
+    plain = rnd.randbytes(5 * 1024 * 1024 + 777)
     zpath = build_aes_zip(ROOT + '/aes-large-deflate.zip', 'large.txt', plain, pw)
-    dest = new_dir(ROOT + '/aes-large-deflate-out')
-    r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
-                                  'threads': 3, 'overwrite': True})
-    assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
-    assert open(os.path.join(r['dest'], 'large.txt'), 'rb').read() == plain
-    return 'Rust 内核大文件 AES deflate 正确'
+    for threads in (1, 3):
+        dest = new_dir(ROOT + '/aes-large-deflate-out-%d' % threads)
+        r = server.do_extract(job(), {'path': zpath, 'dest': dest, 'password': pw,
+                                      'threads': threads, 'overwrite': True})
+        assert r['files'] == 1 and r['method'] == 'zipfile-aes', r
+        assert open(os.path.join(r['dest'], 'large.txt'), 'rb').read() == plain, threads
+    return 'Rust 内核大文件 AES deflate 正确（含多线程）'
 
 
 check('AES large deflate via native kernel', _test_aes_large_deflate_native)

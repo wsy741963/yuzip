@@ -729,6 +729,7 @@
   window.addEventListener('error', startupFailed);
   window.addEventListener('unhandledrejection', startupFailed);
 </script>
-<script type="module" src="app.js" onerror="showStartupError()"></script>
+<script type="module" src="app.js" id="app-entry"></script>
+<script>document.getElementById('app-entry').addEventListener('error', showStartupError);</script>
 </body>
 </html>

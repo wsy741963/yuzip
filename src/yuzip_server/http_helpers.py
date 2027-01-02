@@ -105,8 +105,10 @@ def read_json(handler):
     try:
         length = int(handler.headers.get("Content-Length", "0"))
     except ValueError:
+        handler.close_connection = True
         raise ValueError("invalid Content-Length")
     if length <= 0 or length > _yz_core.MAX_BODY:
+        handler.close_connection = True
         raise ValueError("request body too large")
     raw = handler.rfile.read(length)
     data = json.loads(raw.decode("utf-8"))

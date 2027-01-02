@@ -4335,6 +4335,17 @@ async function monitorTick() {
   monitorDelay = idle ? Math.min(monitorDelay * 2, 5000) : POLL_ACTIVE_MS;
   scheduleMonitor(monitorDelay);
 }
+document.addEventListener('visibilitychange', () => {
+  if (!monitorRunning) return;
+  if (document.hidden) {
+    clearTimeout(monitorTimer);
+    monitorTimer = null;
+    monitorScheduleGen++;
+  } else {
+    monitorDelay = POLL_ACTIVE_MS;
+    scheduleMonitor(300);
+  }
+});
 function startMonitor(skipRefresh) {
   if (monitorRunning) {
     // 新任务要尽快反映，把退避定时器拨回活跃间隔

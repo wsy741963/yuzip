@@ -249,6 +249,9 @@ def precheck_batch(paths, password="", password_encoding="", uid=None, codepage=
             message = str(exc)
             if sent_password:
                 wrong_pwd = True
+        except _yz_jobs.SyncSlotBusyError:
+            # 排队超时是服务繁忙而非压缩包错误，整批上抛由路由回 503，避免误报健康包预检失败。
+            raise
         except Exception as exc:
             # probe/do_list 的普通错误逐条回传、不阻断其他包预检；只回传异常类型，不泄漏内部细节。
             error_text = error_text or str(exc)
@@ -264,12 +267,8 @@ def precheck_batch(paths, password="", password_encoding="", uid=None, codepage=
             "message": message,
         }
 
-    # 预检遵循并行额度，单请求至多同时检查四个包。
-    if len(paths) > 1:
-        with ThreadPoolExecutor(max_workers=min(_yz_core.HEAVY_CONCURRENCY, max(1, _yz_core.heavy_limit()), len(paths))) as pool:
-            results = list(pool.map(_precheck_one, paths))
-    else:
-        results = [_precheck_one(paths[0])]
+    # 同一账号的同步槽按 user_lock 串行；顺序执行避免池内抢锁超时并支持批次取消。
+    results = [_precheck_one(path) for path in paths]
 
     wrong_password = [r["path"] for r in results if r["wrongPassword"]]
     split_volumes = [r["path"] for r in results if r["isSplit"]]
@@ -2328,6 +2327,7 @@ def _extract_aes_branch(job, ctx):
     codec = ctx["codec"]
     auto_rename = False
     pwd_encoding = pwd_encoding or "utf-8"
+    _recheck_ctx_sources(ctx)
     extract_zip_aes(
         job, zpath, dest, password, pwd_encoding, members, overwrite, codec,
         size_confirmed, threads=threads)

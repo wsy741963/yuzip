@@ -195,6 +195,7 @@ def test_g5_content_type_and_cross_site():
     for bad_origin, bad_host in (("ftp://office.example.com:21", "office.example.com"),
                                  ("null", "office.example.com"),
                                  ("https://office.example.com:bad", "office.example.com"),
+                                 ("https://office.example.com:70000", "office.example.com"),
                                  ("https://office.example.com:33085", "")):
         status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
                                extra={"Origin": bad_origin, "Host": bad_host})
@@ -204,9 +205,47 @@ def test_g5_content_type_and_cross_site():
                            extra={"Origin": "https://office.example.com:33085",
                                   "Host": "office.example.com", "Sec-Fetch-Site": "cross-site"})
     assert status == 403, (status, body)
+    # fnOS 远程网关把 Host 改写成客户端 IPv6：仅浏览器给出 same-origin 时放行，否则拒绝。
+    status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
+                           extra={"Origin": "https://office.example.com:43797",
+                                  "Host": "[2409:db8::1]", "Sec-Fetch-Site": "same-origin"})
+    assert status == 200, (status, body)
+    for site in ("", "same-site", "none", "cross-site"):
+        extra = {"Origin": "https://office.example.com:43797", "Host": "[2409:db8::1]"}
+        if site:
+            extra["Sec-Fetch-Site"] = site
+        status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"}, extra=extra)
+        assert status == 403, (site, status, body)
+    # 畸形 Origin 即使伪造 same-origin 也不能绕过校验。
+    for bad_origin in ("https://office.example.com:bad", "https://office.example.com:70000"):
+        status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"},
+                               extra={"Origin": bad_origin, "Host": "[2409:db8::1]",
+                                      "Sec-Fetch-Site": "same-origin"})
+        assert status == 403, (bad_origin, status, body)
     # 无 Origin、无 Sec-Fetch-Site 的 curl 同源/本地工具调用不误拒。
     status, body, _ = jreq("POST", "/api/cancel-precheck", body={"id": "x"})
     assert status == 200, (status, body)
+
+    # 超限 Content-Length 未读体时必须回 400 并关闭连接，不能残留在 keep-alive 连接里。
+    for raw_len in (str(core.MAX_BODY + 1), "-1"):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            s.connect(SOCK_PATH)
+            head = ("POST /api/cancel-precheck HTTP/1.1\r\nHost: nas.local\r\n"
+                    "Content-Type: application/json\r\nX-Trim-Userid: 1000\r\n"
+                    "Content-Length: %s\r\n\r\n" % raw_len).encode("ascii")
+            try:
+                s.sendall(head + b"abc")
+            except (BrokenPipeError, ConnectionResetError):
+                # 服务端判定超限后立即关闭连接，客户端可能来不及写完请求体。
+                pass
+            raw = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+        assert b" 400 " in raw and b"content-length" in raw.lower(), raw
 
 
 def test_uncovered_routes_and_params():
@@ -398,7 +437,7 @@ def test_sync_quota_429_and_timeout_503():
 
     @contextlib.contextmanager
     def timeout_slot(*args, **kwargs):
-        raise TimeoutError("slot acquire timeout")
+        raise jobs.SyncSlotBusyError("slot acquire timeout")
         yield
 
     orig_slot = jobs.sync_slot
@@ -407,6 +446,9 @@ def test_sync_quota_429_and_timeout_503():
         st, body, _ = jreq("POST", "/api/probe", body={"path": "/vol1/a.7z"}, uid="1002")
         assert st == 503 and "服务繁忙" in body["error"], (st, body)
         st, body, _ = jreq("POST", "/api/list", body={"path": "/vol1/a.7z"}, uid="1002")
+        assert st == 503 and "服务繁忙" in body["error"], (st, body)
+        # 批量预检遇到同步槽排队超时必须整批回 503，不能把健康包标成预检失败。
+        st, body, _ = jreq("POST", "/api/batch-precheck", body={"paths": ["/vol1/a.7z"]}, uid="1002")
         assert st == 503 and "服务繁忙" in body["error"], (st, body)
     finally:
         jobs.sync_slot = orig_slot

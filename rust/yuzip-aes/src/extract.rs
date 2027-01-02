@@ -4,8 +4,10 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::rc::Rc;
 use std::slice;
 use std::sync::mpsc::{self, TryRecvError};
@@ -27,6 +29,18 @@ use crate::{ChunkCallback, OutputSpec, PartList};
 const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 8 * 1024 * 1024;
 const MAX_THREADS: usize = 64;
+
+#[cfg(unix)]
+fn nofollow_open_flag() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0o400000
+    }
+}
 
 struct Part {
     file: File,
@@ -186,7 +200,12 @@ impl Sink {
                     }
                     let bytes = slice::from_raw_parts(spec.path, spec.path_len);
                     let path = bytes_to_path(bytes)?;
-                    let file = File::create(&path)
+                    let mut options = OpenOptions::new();
+                    options.write(true).create(true).truncate(true);
+                    #[cfg(unix)]
+                    options.custom_flags(nofollow_open_flag());
+                    let file = options
+                        .open(&path)
                         .map_err(|err| Failure::new(CODE_IO, format!("创建输出文件失败: {err}")))?;
                     Output::File(file)
                 }
@@ -408,9 +427,22 @@ fn extract_stored(
             match task {
                 Ok(mut item) => {
                     let start_block = 1u128 + (item.offset / 16) as u128;
-                    xor_keystream(&cipher, start_block, &mut item.data);
-                    if result_tx.send(Ok((item.seq, item.data))).is_err() {
-                        break;
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        xor_keystream(&cipher, start_block, &mut item.data);
+                    }));
+                    match outcome {
+                        Ok(()) => {
+                            if result_tx.send(Ok((item.seq, item.data))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = result_tx.send(Err(Failure::new(
+                                CODE_INTERNAL,
+                                "AES 工作线程异常退出",
+                            )));
+                            break;
+                        }
                     }
                 }
                 Err(_) => break,
@@ -531,6 +563,51 @@ fn finish_deflate(
     }
 }
 
+fn inflate_chunk(
+    decompress: &mut Decompress,
+    data: &[u8],
+    output_buf: &mut [u8],
+    sink: &mut Sink,
+    expected_size: u64,
+    callback: Option<ChunkCallback>,
+    ctx: *mut c_void,
+) -> Result<(), Failure> {
+    let mut consumed_input = 0usize;
+    let mut produced_chunk = 0u64;
+    while consumed_input < data.len() {
+        let before_in = decompress.total_in();
+        let before_out = decompress.total_out();
+        let status = decompress
+            .decompress(
+                &data[consumed_input..],
+                output_buf,
+                FlushDecompress::None,
+            )
+            .map_err(|err| Failure::new(CODE_DATA, format!("解压数据损坏: {err}")))?;
+        let consumed = (decompress.total_in() - before_in) as usize;
+        let produced = (decompress.total_out() - before_out) as usize;
+        consumed_input += consumed;
+        if produced > 0 {
+            if sink.written + produced as u64 > expected_size {
+                return Err(Failure::new(CODE_DATA, "解压后大小超过中央目录记录"));
+            }
+            sink.write_plain(&output_buf[..produced])?;
+            produced_chunk += produced as u64;
+        }
+        if status == Status::StreamEnd {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            if consumed_input >= data.len() {
+                break;
+            }
+            return Err(Failure::new(CODE_DATA, "解压数据损坏或不完整"));
+        }
+    }
+    call_callback(callback, ctx, produced_chunk, data.len() as u64)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_aes_deflate(
     input: &Input,
@@ -539,6 +616,7 @@ fn extract_aes_deflate(
     key: &[u8],
     mac: &[u8],
     output: Option<&OutputSpec>,
+    threads: usize,
     chunk_size: usize,
     callback: Option<ChunkCallback>,
     ctx: *mut c_void,
@@ -551,56 +629,185 @@ fn extract_aes_deflate(
         .map_err(|_| Failure::new(CODE_INTERNAL, "HMAC 初始化失败"))?;
     let mut sink = unsafe { Sink::from_spec(output)? };
     let chunk = aligned_chunk_size(chunk_size, data_len);
-    let mut encrypted = vec![0u8; chunk];
+    let max_parallel = ((data_len + chunk as u64 - 1) / chunk as u64).max(1) as usize;
+    let workers = threads.clamp(1, MAX_THREADS).min(max_parallel);
     let mut output_buf = vec![0u8; 256 * 1024];
     let mut decompress = Decompress::new(false);
-    let mut offset = 0u64;
 
-    while offset < data_len {
-        let length = (data_len - offset).min(chunk as u64) as usize;
-        input.read_exact_at(cipher_offset + offset, &mut encrypted[..length])?;
-        hmac.update(&encrypted[..length]);
-        let start_block = 1u128 + (offset / 16) as u128;
-        xor_keystream(&cipher, start_block, &mut encrypted[..length]);
-        let mut consumed_input = 0usize;
-        let mut produced_chunk = 0u64;
-        while consumed_input < length {
-            let before_in = decompress.total_in();
-            let before_out = decompress.total_out();
-            let status = decompress
-                .decompress(
-                    &encrypted[consumed_input..length],
-                    &mut output_buf,
-                    FlushDecompress::None,
-                )
-                .map_err(|err| Failure::new(CODE_DATA, format!("解压数据损坏: {err}")))?;
-            let consumed = (decompress.total_in() - before_in) as usize;
-            let produced = (decompress.total_out() - before_out) as usize;
-            consumed_input += consumed;
-            if produced > 0 {
-                if sink.written + produced as u64 > expected_size {
-                    return Err(Failure::new(CODE_DATA, "解压后大小超过中央目录记录"));
-                }
-                sink.write_plain(&output_buf[..produced])?;
-                produced_chunk += produced as u64;
-            }
-            if status == Status::StreamEnd {
-                break;
-            }
-            if consumed == 0 && produced == 0 {
-                if consumed_input >= length {
-                    break;
-                }
-                return Err(Failure::new(CODE_DATA, "解压数据损坏或不完整"));
-            }
+    if workers <= 1 {
+        let mut encrypted = vec![0u8; chunk];
+        let mut offset = 0u64;
+        while offset < data_len {
+            let length = (data_len - offset).min(chunk as u64) as usize;
+            input.read_exact_at(cipher_offset + offset, &mut encrypted[..length])?;
+            hmac.update(&encrypted[..length]);
+            let start_block = 1u128 + (offset / 16) as u128;
+            xor_keystream(&cipher, start_block, &mut encrypted[..length]);
+            inflate_chunk(
+                &mut decompress,
+                &encrypted[..length],
+                &mut output_buf,
+                &mut sink,
+                expected_size,
+                callback,
+                ctx,
+            )?;
+            offset += length as u64;
         }
-        call_callback(callback, ctx, produced_chunk, length as u64)?;
-        offset += length as u64;
+        finish_deflate(&mut decompress, &mut output_buf, &mut sink, expected_size)?;
+        verify_hmac(input, cipher_offset + data_len, hmac)?;
+        sink.finish_checks(expected_size, expected_crc, vendor >= 2)?;
+        return Ok(());
     }
-    finish_deflate(&mut decompress, &mut output_buf, &mut sink, expected_size)?;
-    verify_hmac(input, cipher_offset + data_len, hmac)?;
-    sink.finish_checks(expected_size, expected_crc, vendor >= 2)?;
-    Ok(())
+
+    // 解密和 HMAC 分块并行，主线程按序 inflate，避免把加密 deflate 退化为全程单线程。
+    let cipher = Arc::new(cipher);
+    let (task_tx, task_rx) = mpsc::channel::<WorkerTask>();
+    let task_rx = Arc::new(Mutex::new(task_rx));
+    let (result_tx, result_rx) = mpsc::channel::<Result<(usize, Vec<u8>), Failure>>();
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let task_rx = Arc::clone(&task_rx);
+        let result_tx = result_tx.clone();
+        let cipher = Arc::clone(&cipher);
+        handles.push(thread::spawn(move || loop {
+            let task = {
+                let guard = task_rx.lock().unwrap_or_else(|poison| poison.into_inner());
+                guard.recv()
+            };
+            match task {
+                Ok(mut item) => {
+                    let start_block = 1u128 + (item.offset / 16) as u128;
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        xor_keystream(&cipher, start_block, &mut item.data);
+                    }));
+                    match outcome {
+                        Ok(()) => {
+                            if result_tx.send(Ok((item.seq, item.data))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = result_tx.send(Err(Failure::new(
+                                CODE_INTERNAL,
+                                "AES 工作线程异常退出",
+                            )));
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }));
+    }
+    drop(result_tx);
+
+    let work = (|| -> Result<(), Failure> {
+        let mut results: std::collections::BTreeMap<usize, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        let mut pool: Vec<Vec<u8>> = Vec::new();
+        let mut seq = 0usize;
+        let mut next = 0usize;
+        let mut offset = 0u64;
+        let window = (workers * 2).max(2);
+        let consume_ready = |results: &mut std::collections::BTreeMap<usize, Vec<u8>>,
+                                 next: &mut usize,
+                                 sink: &mut Sink,
+                                 decompress: &mut Decompress,
+                                 output_buf: &mut [u8],
+                                 pool: &mut Vec<Vec<u8>>|
+         -> Result<(), Failure> {
+            while let Some(data) = results.remove(next) {
+                inflate_chunk(
+                    decompress,
+                    &data,
+                    output_buf,
+                    sink,
+                    expected_size,
+                    callback,
+                    ctx,
+                )?;
+                *next += 1;
+                let mut data = data;
+                if data.capacity() <= MAX_CHUNK {
+                    data.clear();
+                    pool.push(data);
+                }
+            }
+            Ok(())
+        };
+        while offset < data_len {
+            while seq - next >= window {
+                let (item_seq, data) = result_rx
+                    .recv()
+                    .map_err(|_| Failure::new(CODE_INTERNAL, "AES 工作线程异常退出"))??;
+                results.insert(item_seq, data);
+                consume_ready(
+                    &mut results,
+                    &mut next,
+                    &mut sink,
+                    &mut decompress,
+                    &mut output_buf,
+                    &mut pool,
+                )?;
+            }
+            let length = (data_len - offset).min(chunk as u64) as usize;
+            let mut buffer = pool.pop().unwrap_or_else(|| Vec::with_capacity(length));
+            buffer.resize(length, 0);
+            input.read_exact_at(cipher_offset + offset, &mut buffer[..])?;
+            hmac.update(&buffer);
+            task_tx
+                .send(WorkerTask {
+                    seq,
+                    offset,
+                    data: buffer,
+                })
+                .map_err(|_| Failure::new(CODE_INTERNAL, "AES 工作线程已退出"))?;
+            offset += length as u64;
+            seq += 1;
+            loop {
+                match result_rx.try_recv() {
+                    Ok(Ok((item_seq, data))) => {
+                        results.insert(item_seq, data);
+                    }
+                    Ok(Err(failure)) => return Err(failure),
+                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+                }
+            }
+            consume_ready(
+                &mut results,
+                &mut next,
+                &mut sink,
+                &mut decompress,
+                &mut output_buf,
+                &mut pool,
+            )?;
+        }
+        while next < seq {
+            let (item_seq, data) = result_rx
+                .recv()
+                .map_err(|_| Failure::new(CODE_INTERNAL, "AES 工作线程异常退出"))??;
+            results.insert(item_seq, data);
+            consume_ready(
+                &mut results,
+                &mut next,
+                &mut sink,
+                &mut decompress,
+                &mut output_buf,
+                &mut pool,
+            )?;
+        }
+        finish_deflate(&mut decompress, &mut output_buf, &mut sink, expected_size)?;
+        verify_hmac(input, cipher_offset + data_len, hmac)?;
+        sink.finish_checks(expected_size, expected_crc, vendor >= 2)?;
+        Ok(())
+    })();
+
+    drop(task_tx);
+    for handle in handles {
+        let _ = handle.join();
+    }
+    work
 }
 
 struct AesHeader {
@@ -1229,6 +1436,7 @@ pub unsafe extern "C" fn yuzip_aes_extract(
                 key,
                 mac,
                 output.as_ref(),
+                threads,
                 chunk_size,
                 callback,
                 callback_ctx,

@@ -561,7 +561,7 @@ def _submission_fingerprint(identity):
     return hashlib.sha256(repr(identity[1:5]).encode()).hexdigest()
 
 
-def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
+def _queue_download(uid, rule, state, path, size, prefs, task_key, provider, expected_prefs=None):
     from . import http_server
     dest = rule["dest"] or os.path.dirname(path)
     marker = _delivery_marker(task_key, path, size)
@@ -597,10 +597,7 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key, provider):
                     or provider not in (live.get("providers") or ())):
                 raise DownloadRuleChanged("监控规则保存目录或下载器已变更，本次未按旧设置提交")
             live_prefs = _effective_settings(live, uid)
-            live_prefs.pop("deleteOriginal", None)
-            old_prefs = dict(prefs)
-            old_prefs.pop("deleteOriginal", None)
-            if live_prefs != old_prefs:
+            if live_prefs != (prefs if expected_prefs is None else expected_prefs):
                 raise DownloadRuleChanged("监控解压设置已变更，本次未按旧设置提交")
             jid = jobs.new_job("extract", title, uid, params)
             with core.JOBS_LOCK:
@@ -676,7 +673,8 @@ def _new_run():
     return {"inspected": 0, "added": 0, "skipped": 0, "reasons": [], "matched": False,
             "matched_scope": False, "deferred": False, "already": 0, "pending": False,
             "pending_errors": [], "permission": 0, "invalid": 0, "missing": 0, "queue_full": 0,
-            "seeding": 0, "history": 0, "summaries": [], "provider_errors": [], "touched": False}
+            "seeding": 0, "history": 0, "summaries": [], "provider_errors": [], "touched": False,
+            "stats_only": False}
 
 
 def _full_disk_skip_kind(exc):
@@ -740,13 +738,16 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         if summary:
             run["summaries"].append(sources.PROVIDERS[provider] + " · " + summary)
     rows_keys = set(rows)
-    # 飞牛列表每次都是完整返回；百度在完整列表（手动检查/启动基线/列表为空）或存在
-    # 未处理登记且翻完所有页仍未找到时，可以确定下载器已删除完成记录，清理对应登记。
-    complete_scan = (full or baseline or provider == "fnos"
+    # statsOnly 只证明接口可用，不能把空响应当作完整列表清理或结算任务。
+    stats_only = bool(stats.get("statsOnly"))
+    complete_scan = (not stats_only and (full or baseline or provider == "fnos"
                      or (provider == "baidu" and (
                          stats.get("received") == 0
-                         or bool(unresolved and unresolved.isdisjoint(rows_keys)))))
-    if complete_scan:
+                         or bool(unresolved and unresolved.isdisjoint(rows_keys))))))
+    if stats_only:
+        for rule in provider_rules:
+            runs[rule["id"]]["stats_only"] = True
+    elif complete_scan:
         for key in list(monitor["tasks"]):
             if key not in rows_keys:
                 monitor["tasks"].pop(key, None)
@@ -831,10 +832,11 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 prefs = prefs_cache.get(owner["id"])
                 if prefs is None:
                     prefs = prefs_cache[owner["id"]] = _effective_settings(owner, uid)
+                expected_prefs = prefs
                 if seeding and owner.get("seedPolicy", "keep") == "keep":
                     # 做种中的原包不删除，避免破坏做种；解压仍按监控设置执行。
                     prefs = {**prefs, "deleteOriginal": False}
-                if _queue_download(uid, owner, state, path, size, prefs, key, provider):
+                if _queue_download(uid, owner, state, path, size, prefs, key, provider, expected_prefs):
                     run["added"] += 1
                 else:
                     run["already"] += 1
@@ -1076,6 +1078,11 @@ def _download_check(uid, state, rules, *, providers=None, full=False, _skip_view
             if rule.get("last") != text:
                 rule["last"] = text
                 dirty = True
+        elif run.get("stats_only") and not run["provider_errors"]:
+            text = "本次仅收到下载统计信息，未改动监控任务记录"
+            if rule.get("last") != text:
+                rule["last"] = text
+                dirty = True
         elif not run["provider_errors"] and (not rule.get("last") or str(rule.get("last")).startswith("本次检查")):
             # 没有待处理的新完成记录（或都已在之前提交过）时覆盖上一次检查统计，避免界面一直停留在旧结果。
             text = "本次检查没有新的完成记录"
@@ -1240,7 +1247,7 @@ def _history_add(uid, state, rule, token, ids):
                 item_prefs = {**prefs, "deleteOriginal": False}
         try:
             if _queue_download(uid, rule, state, item["path"], item["size"], item_prefs,
-                               item["key"], item["provider"]):
+                               item["key"], item["provider"], prefs):
                 added += 1
             else:
                 already += 1
@@ -1264,34 +1271,37 @@ def _view_signature(view):
             view.get("providerErrors"), view.get("loginError"), view.get("checkInterval"))
 
 
-def _download_view(uid, state):
-    result = []
-    for rule in state["rules"]:
-        checked, error, summary = _DOWNLOAD_STATUS.get((uid, rule["id"]), (None, "", ""))
-        if rule["enabled"]:
-            provider_errors = []
-            for provider in rule["providers"]:
-                err = state.get("providerErrors", {}).get(provider)
-                if err:
-                    provider_errors.append(sources.PROVIDERS[provider] + " · " + err)
-            error = _join_lines(provider_errors + ([error] if error else []))
-        item = {k: v for k, v in rule.items() if k not in ("born", "seen", "pending", "baiduVersion", "provider")}
-        item["providers"] = list(rule["providers"])
-        result.append({**item, "checked": checked, "error": error, "summary": summary})
-    view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
-            "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", ""),
-            "checkInterval": _download_interval(state), "nextCheck": _next_check_for(uid)}
-    key = str(int(uid))
-    sig = _download_file_sig(uid)
-    with _DOWNLOAD_GUARD:
-        previous = _DOWNLOAD_VIEWS.get(key, {})
-        if previous and _view_signature(previous) == _view_signature(view):
-            view["revision"] = previous["revision"]
-        else:
-            view["revision"] = uuid.uuid4().hex
-        _DOWNLOAD_VIEWS[key] = view
-        _DOWNLOAD_VIEW_SIG[key] = sig
-    return {**view, "serverNow": time.time()}
+def _download_view(uid, state=None):
+    # 视图与文件签名必须在同一账号锁内取，避免保存操作插入后旧视图配上新签名。
+    with _locked_downloads(uid, timeout=15):
+        state = _load_downloads(uid)
+        result = []
+        for rule in state["rules"]:
+            checked, error, summary = _DOWNLOAD_STATUS.get((uid, rule["id"]), (None, "", ""))
+            if rule["enabled"]:
+                provider_errors = []
+                for provider in rule["providers"]:
+                    err = state.get("providerErrors", {}).get(provider)
+                    if err:
+                        provider_errors.append(sources.PROVIDERS[provider] + " · " + err)
+                error = _join_lines(provider_errors + ([error] if error else []))
+            item = {k: v for k, v in rule.items() if k not in ("born", "seen", "pending", "baiduVersion", "provider")}
+            item["providers"] = list(rule["providers"])
+            result.append({**item, "checked": checked, "error": error, "summary": summary})
+        view = {"connected": state["connected"], "sessionSaved": "providerErrors" in state, "rules": result,
+                "providerErrors": dict(state.get("providerErrors", {})), "loginError": state.get("loginError", ""),
+                "checkInterval": _download_interval(state), "nextCheck": _next_check_for(uid)}
+        key = str(int(uid))
+        sig = _download_file_sig(uid)
+        with _DOWNLOAD_GUARD:
+            previous = _DOWNLOAD_VIEWS.get(key, {})
+            if previous and _view_signature(previous) == _view_signature(view):
+                view["revision"] = previous["revision"]
+            else:
+                view["revision"] = uuid.uuid4().hex
+            _DOWNLOAD_VIEWS[key] = view
+            _DOWNLOAD_VIEW_SIG[key] = sig
+        return {**view, "serverNow": time.time()}
 
 
 def _baseline_provider(uid, state, provider, other_rules=()):
@@ -1309,6 +1319,35 @@ def _baseline_provider(uid, state, provider, other_rules=()):
                 entry[1] = _TASK_DONE
                 entry[2:] = []
     return monitor["seq"], len(rows)
+
+
+def _connection_action(uid, data, action):
+    # 与后台/手动检查共用检查锁，避免在途检查覆盖断开或把已断开账号重新置为已连接。
+    with _bounded_lock(_download_check_lock(uid), timeout=15):
+        with _locked_downloads(uid, timeout=15):
+            state = _load_downloads(uid)
+            rules = state["rules"]
+            state["connected"] = False
+            state.pop("providerErrors", None)
+            state.pop("loginError", None)
+            for rule in rules:
+                _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
+            _save_downloads(uid, state)
+            _download_view(uid, state)
+            if action == "connect":
+                try:
+                    state["providerErrors"] = sources.exchange_code(uid, data.get("code"))
+                except ValueError as exc:
+                    state["loginError"] = str(exc)
+                    _save_downloads(uid, state)
+                    _download_view(uid, state)
+                    raise
+                state["connected"] = len(state["providerErrors"]) < len(sources.PROVIDERS)
+            else:
+                sources.disconnect(uid)
+            _save_downloads(uid, state)
+            _DOWNLOAD_NEXT.pop(uid, None)
+            return _download_view(uid, state)
 
 
 def download_action(uid, data):
@@ -1346,6 +1385,8 @@ def download_action(uid, data):
             return {**view, "nextCheck": _next_check_for(uid), "serverNow": time.time()}
     if action == "check":
         return _manual_download_check(uid, data.get("id"))
+    if action in ("connect", "disconnect"):
+        return _connection_action(uid, data, action)
     with _locked_downloads(uid, timeout=15):
         state = _load_downloads(uid)
         rules = state["rules"]
@@ -1364,26 +1405,7 @@ def download_action(uid, data):
             return _download_view(uid, state)
         if action == "authorize":
             return {"url": sources.authorize_url(uid)}
-        if action in ("connect", "disconnect"):
-            state["connected"] = False
-            state.pop("providerErrors", None)
-            state.pop("loginError", None)
-            for rule in rules:
-                _DOWNLOAD_STATUS.pop((uid, rule["id"]), None)
-            _save_downloads(uid, state)
-            _download_view(uid, state)
-            if action == "connect":
-                try:
-                    state["providerErrors"] = sources.exchange_code(uid, data.get("code"))
-                except ValueError as exc:
-                    state["loginError"] = str(exc)
-                    _save_downloads(uid, state)
-                    _download_view(uid, state)
-                    raise
-                state["connected"] = len(state["providerErrors"]) < len(sources.PROVIDERS)
-            else:
-                sources.disconnect(uid)
-        elif action == "probe":
+        if action == "probe":
             if "providerErrors" not in state:
                 raise ValueError("请先连接当前飞牛账号")
             provider = data.get("provider")
@@ -1502,7 +1524,7 @@ def download_action(uid, data):
             if action in ("remove", "pause"):
                 _DOWNLOAD_STATUS.pop((uid, rid), None)
         _save_downloads(uid, state)
-        if action in ("save", "resume", "remove", "pause", "move", "connect", "disconnect"):
+        if action in ("save", "resume", "remove", "pause", "move"):
             _DOWNLOAD_NEXT.pop(uid, None)
         return _download_view(uid, state)
 

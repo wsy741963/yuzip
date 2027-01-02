@@ -138,9 +138,12 @@ class ExtractionBatch:
         with _yz_core.JOBS_LOCK:
             for jid in sources:
                 job = _yz_core.JOBS.get(jid)
-                result = job.get("result") if job else None
-                if not isinstance(result, dict):
+                old_result = job.get("result") if job else None
+                if not isinstance(old_result, dict):
                     continue
+                # 读侧在锁外复制 result，必须替换新字典而不是原地改。
+                result = dict(old_result)
+                job["result"] = result
                 result.pop("originalDeferred", None)
                 if job.get("done"):
                     job["finished"] = time.time()

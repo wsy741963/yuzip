@@ -27,8 +27,9 @@ src/downloads-*.json
 src/download-login-*
 tempfiles.journal
 
-# Python
+# Python / Node
 __pycache__/
+node_modules/
 *.py[cod]
 *.egg-info/
 .venv/

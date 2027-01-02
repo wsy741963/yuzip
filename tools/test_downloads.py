@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tarfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -32,6 +33,7 @@ class DownloadTest(unittest.TestCase):
         self.sub.mkdir(parents=True)
         self.output.mkdir()
         self.rows = []
+        self.stats_only = False
         self.cloud = []
         self.task_files = {}
         self.baidu_details = {}
@@ -46,6 +48,8 @@ class DownloadTest(unittest.TestCase):
         if args[0] == "login":
             return {"uid": int(uid), "token_persisted": True, "refresh_token_persisted": True}
         if args == ("download", "ls"):
+            if self.stats_only:
+                return {"stats": {"completed": 1}}
             return {"tasks": self.rows}
         if args[:2] == ("download", "info"):
             raise AssertionError("不应调用下载中心 info 接口: %r" % (args,))
@@ -1848,6 +1852,55 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(submit.call_args.args[2]["_downloadSize"], parts[0].stat().st_size)
             self.action("check", id=rid)
             self.assertEqual(submit.call_count, 1)
+
+    def test_stats_only_keeps_monitor_tasks(self):
+        rid = self.add()
+        state = dl._load_downloads(self.uid)
+        mon = dl._monitor_for(state, "fnos")
+        dl._register_task(mon, "k-stats")
+        mon["tasks"]["k-stats"][1] = dl._TASK_PENDING
+        dl._save_downloads(self.uid, state)
+        self.stats_only = True
+        try:
+            rule = self.action("check", id=rid)["rules"][0]
+        finally:
+            self.stats_only = False
+        state = dl._load_downloads(self.uid)
+        self.assertIn("k-stats", state["monitors"]["fnos"]["tasks"])
+        self.assertEqual(state["monitors"]["fnos"]["tasks"]["k-stats"][1], dl._TASK_PENDING)
+        self.assertIn("仅收到下载统计信息", rule.get("last", ""))
+
+    def test_delete_original_change_blocks_inflight_submit(self):
+        rid = self.action("save", source=str(self.source), dest=str(self.output),
+                          providers=["fnos"], deleteOriginal=True)["rules"][-1]["id"]
+        path = self.archive(self.source, "policy.zip")
+        state = dl._load_downloads(self.uid)
+        rule = next(r for r in state["rules"] if r["id"] == rid)
+        prefs = dl._effective_settings(rule, self.uid)
+        disk = dl._load_downloads(self.uid)
+        next(r for r in disk["rules"] if r["id"] == rid)["deleteOriginal"] = False
+        dl._save_downloads(self.uid, disk)
+        with patch.object(jobs, "submit_job") as submit:
+            with self.assertRaises(dl.DownloadRuleChanged):
+                dl._queue_download(self.uid, rule, state, str(path), path.stat().st_size,
+                                   prefs, "task-policy", "fnos")
+            submit.assert_not_called()
+
+    def test_disconnect_waits_for_inflight_check_lock(self):
+        lock = dl._download_check_lock(self.uid)
+        lock.acquire()
+        result = {}
+        worker = threading.Thread(target=lambda: result.setdefault("view", self.action("disconnect")))
+        worker.start()
+        try:
+            time.sleep(0.2)
+            self.assertTrue(worker.is_alive())
+        finally:
+            lock.release()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(result["view"]["connected"])
+        self.assertFalse(self.action("list")["connected"])
 
     def test_fnos_independent_volume_tasks_submit_once_when_complete(self):
         rid = self.add("fnos", True, self.output)

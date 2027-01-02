@@ -1,6 +1,7 @@
 # —— 职责：压缩：输出名分配、格式能力、do_archive ——
 
 import ctypes.util
+import json
 import os
 import re
 import shutil
@@ -168,35 +169,47 @@ def count_volumes(out):
     """为 `out` 生成的分卷数量（未分卷时为 0）。"""
     return max(0, len(_output_names(out)[1]) - 1)
 
-def _promote_output(temp, final):
-    """把临时名归档及分卷换成正式名；中途失败旧包完好，新包分卷更少时清掉多余旧分卷。"""
+def _promote_output(temp, final, uid=None):
+    """把临时名归档及分卷换成正式名；旧包备份写入恢复索引，断电后可在任务页恢复。"""
+    from . import commit
     directory = os.path.dirname(final) or "."
     tbase = os.path.basename(temp)
     fbase = os.path.basename(final)
-    # 替换与回滚都在同一目录：只列一次目录，同时取临时名与正式名各自的卷表。
     try:
         entries = os.listdir(directory)
     except OSError:
         entries = ()
     tnames = _names_for_base(directory, tbase, entries)
-    # 替换前先备份所有旧分卷，任一分卷失败即整体回滚：宁可多几次 rename，也不留下半新半旧的包。
     old_names = _names_for_base(directory, fbase, entries)
+    backup = record = recovery = journal = None
     backups = {}
     kept = set()
     failed = []
     try:
-        for name in old_names:
-            src = os.path.join(directory, name)
-            if not os.path.exists(src):
-                continue
-            fd, bak = tempfile.mkstemp(prefix=".YuZip-bak-", dir=directory)
-            os.close(fd)
-            try:
+        pending = [(name, os.path.join(directory, name)) for name in old_names
+                   if os.path.exists(os.path.join(directory, name))]
+        if pending:
+            commit._commit_safe_parent(directory)
+            backup = tempfile.mkdtemp(prefix=".yuzip-restore-", dir=directory)
+            record = open(os.path.join(backup, "restore.jsonl"), "xb")
+            recovery = commit._open_recovery(backup, uid)
+            journal = open(os.path.join(commit._registry(), recovery), "ab")
+            rows = []
+            for index, (name, src) in enumerate(pending):
+                bak = os.path.join(backup, str(index))
+                stamp = commit._stamp(src)[:4]
+                record.write((json.dumps([str(index), src]) + "\n").encode("utf-8"))
+                journal.write((json.dumps([str(index), src, stamp]) + "\n").encode("utf-8"))
+                rows.append((name, src, bak))
+            record.flush()
+            os.fsync(record.fileno())
+            journal.flush()
+            os.fsync(journal.fileno())
+            commit._sync_dir(backup)
+            for name, src, bak in rows:
                 os.replace(src, bak)
-            except Exception:
-                _yz_vault._unlink_quiet(bak)
-                raise
-            backups[name] = bak
+                backups[name] = bak
+            commit._sync_dir(directory)
         for name in tnames:
             rest = name[len(tbase):]
             src = os.path.join(directory, name)
@@ -208,10 +221,9 @@ def _promote_output(temp, final):
             except OSError as e:
                 failed.append("%s: %s" % (name, e))
         if failed:
-            raise RuntimeError("归档已生成，但替换正式文件名失败（%s）；旧文件已保留，请检查目录权限后重试" %
-                               "；".join(failed[:5]))
+            raise RuntimeError("归档已生成，但替换正式文件名失败（%s）" % "；".join(failed[:5]))
+        commit._sync_dir(directory)
     except Exception:
-        # 回滚：新文件删掉，旧文件从备份还原；任何失败都必须报错并保留 bak。
         rollback_errors = []
         for name in kept:
             try:
@@ -222,14 +234,29 @@ def _promote_output(temp, final):
             try:
                 os.replace(bak, os.path.join(directory, name))
             except OSError as e:
-                rollback_errors.append("还原 %s 失败（备份仍在 %s）: %s" % (name, bak, e))
+                rollback_errors.append("还原 %s 失败: %s" % (name, e))
+        for handle in (record, journal):
+            if handle is not None:
+                handle.close()
         if rollback_errors:
-            raise RuntimeError("替换失败且回滚不完整（%s）；备份文件仍在，请人工检查" %
+            if recovery:
+                commit._end_recovery(recovery, keep=True)
+            raise RuntimeError("替换失败且回滚不完整（%s）；原文件已保留在恢复目录，可在任务页核对恢复" %
                                "；".join(rollback_errors[:5])) from None
+        if backup:
+            shutil.rmtree(backup, ignore_errors=True)
+        if recovery:
+            commit._end_recovery(recovery, keep=False)
         raise
     else:
-        for bak in backups.values():
-            _yz_vault._unlink_quiet(bak)
+        for handle in (record, journal):
+            if handle is not None:
+                handle.close()
+        if backup:
+            shutil.rmtree(backup, ignore_errors=True)
+        if recovery:
+            commit._end_recovery(recovery, keep=False)
+        commit._sync_dir(directory)
     return final
 
 def archive_default_name(sources, fmt):
@@ -338,7 +365,7 @@ def _do_archive_impl(job, params):
         if out != final_out:
             _yz_core._job_update(job, stage="正在提交文件")
             tmp_paths = _over_temp_files(out, job.get("_preexisting"))
-            _promote_output(out, final_out)
+            _promote_output(out, final_out, uid=job.get("uid"))
             _yz_vault._temp_journal_remove_many(tmp_paths)
             tp_set = set(tmp_paths)
             job["tempfiles"] = [p for p in (job.get("tempfiles") or []) if p not in tp_set]

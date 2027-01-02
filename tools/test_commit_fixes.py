@@ -693,6 +693,86 @@ def test_archive_temp_volumes():
         assert not [p for p in job2.get("tempfiles", []) if ".YuZip-over-" in p]
 
 
+def test_archive_promote_crash_recovery_index():
+    with work_env() as work, mock.patch.object(acl, "acl_denied", return_value=False):
+        out_dir = os.path.join(work, "out")
+        final = write_bytes(os.path.join(out_dir, "pkg.zip"), b"OLD-MAIN")
+        write_bytes(final + ".001", b"OLD-VOL")
+        temp = write_bytes(os.path.join(out_dir, "new.zip"), b"NEW-MAIN")
+        write_bytes(temp + ".001", b"NEW-VOL")
+        real_replace = os.replace
+
+        def crash_on_promote(src, dst):
+            if dst == final:
+                raise SystemExit("模拟替换正式文件前断电")
+            return real_replace(src, dst)
+
+        with mock.patch.object(archive.os, "replace", side_effect=crash_on_promote):
+            try:
+                archive._promote_output(temp, final, uid="1000")
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError("模拟断电应中断替换")
+        assert not os.path.exists(final), "旧文件应先被移入恢复目录而非丢失"
+        commit._active_backups.clear()
+        rows = commit.recoveries("1000")
+        assert len(rows) == 1 and rows[0]["count"] == 2, rows
+        restored = commit.restore("1000", rows[0]["id"])
+        assert len(restored) == 2 and read_bytes(final) == b"OLD-MAIN", (restored, final)
+        assert read_bytes(final + ".001") == b"OLD-VOL"
+        assert not commit.recoveries("1000")
+
+        # 正常替换不残留恢复目录或索引。
+        temp2 = write_bytes(os.path.join(out_dir, "new2.zip"), b"NEWER")
+        archive._promote_output(temp2, final, uid="1000")
+        assert read_bytes(final) == b"NEWER"
+        assert not [n for n in os.listdir(out_dir) if n.startswith(".yuzip-restore-")]
+        assert not commit.recoveries("1000")
+
+
+def test_precheck_slot_busy_and_browse_pagination():
+    with work_env() as work, mock.patch.object(acl, "acl_denied", return_value=False):
+        @contextlib.contextmanager
+        def busy_slot(*args, **kwargs):
+            raise jobs.SyncSlotBusyError("同步请求等待并发槽位超时，请稍后重试")
+            yield
+
+        from yuzip_server import jobs
+        with mock.patch.object(jobs, "sync_slot", busy_slot):
+            try:
+                extract.precheck_batch(["/vol1/a.zip"], uid="1000")
+            except jobs.SyncSlotBusyError:
+                pass
+            else:
+                raise AssertionError("同步槽排队超时不应被吞成单包预检结果")
+
+        folder = os.path.join(work, "browse")
+        write_bytes(os.path.join(folder, "b.txt"), b"b")
+        write_bytes(os.path.join(folder, "a.txt"), b"a")
+        with mock.patch.object(cfg, "VOL_RE", re.compile(r"^/")), \
+                mock.patch.object(cfg, "VOL_ROOT_RE", re.compile(r"^/")):
+            real_scandir = pathutil.os.scandir
+            calls = []
+
+            def counting_scandir(p):
+                calls.append(p)
+                return real_scandir(p)
+
+            with mock.patch.object(pathutil.os, "scandir", side_effect=counting_scandir):
+                try:
+                    pathutil.browse_dirs(folder, "1000", offset=5, limit=0)
+                except ValueError as exc:
+                    assert "无效的目录分页参数" in str(exc), exc
+                else:
+                    raise AssertionError("非法分页参数应抛 ValueError")
+                assert calls == [], ("非法分页参数不应扫描目录", calls)
+            page1 = pathutil.browse_dirs(folder, "1000", offset=0, limit=1)
+            assert [e["name"] for e in page1["entries"]] == ["a.txt"] and page1.get("next") == 1, page1
+            page2 = pathutil.browse_dirs(folder, "1000", offset=1, limit=1)
+            assert [e["name"] for e in page2["entries"]] == ["b.txt"] and "next" not in page2, page2
+
+
 # 9. core.available_mb cgroup v2/v1/纯 meminfo mock 与 set_parallel 并发一致性
 def test_core_memory_and_parallel_lock():
     real_open = builtins.open
@@ -886,9 +966,11 @@ def main():
         ("is_gzip_tar python fallback matches native", test_is_gzip_tar_fallback),
         ("ACL batch cache/fail-closed/authorized root boundary", test_acl_batch_and_boundaries),
         ("archive overwrite temp volumes cleanup and journal", test_archive_temp_volumes),
+        ("archive promote crash recovery index", test_archive_promote_crash_recovery_index),
         ("core available_mb cgroup and set_parallel lock", test_core_memory_and_parallel_lock),
         ("extract sync_slot uid and SLOT_TLS deadline", test_extract_sync_slot_contract),
         ("stat_sources subdir ACL batch prewarm and transient partial error", test_stat_sources_acl_batch_and_transient),
+        ("precheck slot busy propagates and browse pagination prevalidated", test_precheck_slot_busy_and_browse_pagination),
     ]
     for name, fn in tests:
         check(name, fn)

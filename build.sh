@@ -10,8 +10,7 @@
 #   YUZIP_SMOKE=1          Linux 下对未签名 x86 产物运行 tools/smoke_fpk.py 完整冒烟
 #                          （构建完成会自动做轻量整包自检；完整冒烟需服务启动，仅 Linux 支持）
 #
-# 依赖：bash、curl、tar、xz、python3，以及 fnOS 的
-# `fnpack` 工具（获取方式见 README）。
+# 依赖：bash、curl、tar、xz、python3；fnpack 默认按 deps.lock.sh 自动下载并校验哈希。
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -51,7 +50,7 @@ copy_tree() {
 }
 
 PY=${YUZIP_PY:-$(command -v python3 || true)}
-FNPACK=${FNPACK:-$(command -v fnpack || echo "$ROOT/workdir/fnpack")}
+FNPACK=${FNPACK:-}
 DEPS=$ROOT/workdir/deps
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
@@ -64,9 +63,6 @@ case "${1:-}" in
 esac
 
 [ -n "$PY" ] || die "python3 not found; set YUZIP_PY"
-if [ "${1:-}" != "--deps-only" ]; then
-  [ -x "$FNPACK" ] || die "fnpack not found at $FNPACK (set FNPACK=/path/to/fnpack)"
-fi
 
 ARCHS="${YUZIP_ARCHS:-x86 arm}"
 [[ "$ARCHS" =~ ^[[:blank:]]*(x86|arm)([[:blank:]]+(x86|arm))*[[:blank:]]*$ ]] || die "YUZIP_ARCHS expects x86 or arm"
@@ -87,6 +83,46 @@ cleanup_fpk_tmp() {
   fi
 }
 trap cleanup_fpk_tmp EXIT
+
+fnpack_host_suffix() {
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) echo linux-amd64 ;;
+    Linux-arm64|Linux-aarch64) echo linux-arm ;;
+    Darwin-arm64) echo darwin-arm64 ;;
+    Darwin-x86_64) echo darwin-amd64 ;;
+    *) return 1 ;;
+  esac
+}
+
+ensure_fnpack() {
+  local suffix sha bin got
+  suffix=$(fnpack_host_suffix) || die "fnpack 无对应宿主平台版本：$(uname -s)/$(uname -m)"
+  case "$suffix" in
+    linux-amd64) sha=$SHA_FNPACK_LINUX_AMD64 ;;
+    linux-arm) sha=$SHA_FNPACK_LINUX_ARM ;;
+    darwin-amd64) sha=$SHA_FNPACK_DARWIN_AMD64 ;;
+    darwin-arm64) sha=$SHA_FNPACK_DARWIN_ARM64 ;;
+  esac
+  # 显式指定 FNPACK 也须与锁定哈希一致，但不删除用户自己的文件。
+  if [ -n "$FNPACK" ]; then
+    [ -f "$FNPACK" ] || die "FNPACK 指定的文件不存在：$FNPACK"
+    got=$(file_sha "$FNPACK")
+    [ "$got" = "$sha" ] || die "fnpack 与 deps.lock.sh 锁定版本（${FNPACK_VER}）不一致：$FNPACK（不设 FNPACK 可自动使用锁定版本）"
+    [ -x "$FNPACK" ] || chmod +x "$FNPACK"
+    return 0
+  fi
+  mkdir -p "$DEPS/fnpack"
+  bin="$DEPS/fnpack/fnpack-${FNPACK_VER}-${suffix}"
+  if [ ! -s "$bin" ]; then
+    log "downloading fnpack ${FNPACK_VER} ($suffix)"
+    curl -fsSL --retry 3 -o "$bin.part" \
+      "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-${suffix}" || die "fnpack 下载失败（$suffix）"
+    mv "$bin.part" "$bin"
+  fi
+  verify_sha "$bin" "$sha"
+  chmod +x "$bin"
+  FNPACK=$bin
+}
 
 fetch_sevenz() {
   local arch=$1
@@ -216,6 +252,7 @@ aes_source_hash() {
   (
     cd "$ROOT/rust/yuzip-aes"
     printf '%s\n' "$triple"
+    if command -v rustc >/dev/null 2>&1; then rustc --version; else printf '%s\n' 'rustc-unavailable'; fi
     find src -type f -name '*.rs' | LC_ALL=C sort | while IFS= read -r f; do
       printf '%s  %s\n' "$(file_sha "$f")" "$f"
     done
@@ -288,12 +325,14 @@ case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fet
 [ -z "$SEVENZ_X64" ] || fetch_fncli x64
 [ -z "$SEVENZ_ARM64" ] || fetch_fncli arm64
 TRIMJS=$(fetch_sdk)
+ensure_fnpack
 log "dependencies ready"
 
 if [ "${1:-}" = "--deps-only" ]; then
   [ -z "$SEVENZ_X64" ] || echo "7zzs x64:   $SEVENZ_X64/7zzs"
   [ -z "$SEVENZ_ARM64" ] || echo "7zzs arm64: $SEVENZ_ARM64/7zzs"
   echo "trimjs:     $TRIMJS"
+  echo "fnpack:     $FNPACK"
   [ -z "$PY_X64" ] || echo "python x64: $PY_X64"
   [ -z "$PY_ARM64" ] || echo "python arm: $PY_ARM64"
   exit 0

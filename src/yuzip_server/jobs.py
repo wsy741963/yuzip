@@ -588,6 +588,10 @@ def _sync_uid_lock(uid):
         return lock
 
 
+class SyncSlotBusyError(TimeoutError):
+    """同步槽位排队超时（区别于压缩包本身的读取/解析错误）。"""
+
+
 @contextlib.contextmanager
 def sync_slot(cancel=None, timeout=None, uid=None):
     """同步探测和预检共享内存预算；同账号最多持一个同步槽。
@@ -601,7 +605,7 @@ def sync_slot(cancel=None, timeout=None, uid=None):
         if cancel and cancel.is_set():
             raise RuntimeError("预检已取消")
         if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("同步请求等待并发槽位超时，请稍后重试")
+            raise SyncSlotBusyError("同步请求等待并发槽位超时，请稍后重试")
 
     user_lock = _sync_uid_lock(uid)
     owned = getattr(_SYNC_UID_OWNED, "uids", None)

@@ -1,5 +1,6 @@
 # —— 职责：HTTP 服务：路由、UnixServer、启动清理与 main ——
 
+import base64
 import collections
 import contextlib
 import glob
@@ -110,6 +111,14 @@ def _content_tag(data):
     return '"' + hashlib.sha256(data).hexdigest() + '"'
 
 
+@functools.lru_cache(maxsize=1)
+def _static_config_meta():
+    # 不随账号变化的格式能力/代码页只算一次；每次返回新容器，避免调用方写入污染缓存。
+    formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
+    caps = {f: _yz_archive.archive_format_capabilities(f) for f in formats}
+    return _yz_codec.codepage_choices(), tuple(formats), caps, ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"]
+
+
 def _page_config(uid, admin=False):
     """首屏只需要本地设置和功能列表。目录 ACL 留给内置文件浏览器。"""
     home = ""
@@ -117,13 +126,13 @@ def _page_config(uid, admin=False):
         if re.fullmatch(r"/vol\d+/%d" % int(uid), guess) and os.path.isdir(guess):
             home = guess
             break
-    formats = ["7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"]
+    codepages, formats, caps, extract_only = _static_config_meta()
     return {
         "ok": True, "app": _yz_config.APP_NAME,
-        "codepages": _yz_codec.codepage_choices(),
-        "formats": formats,
-        "archiveCapabilities": {f: _yz_archive.archive_format_capabilities(f) for f in formats},
-        "extractOnly": ["rar", "rar5", "arj", "lzh", "iso", "cab", "wim"],
+        "codepages": [dict(c) if isinstance(c, dict) else c for c in codepages],
+        "formats": list(formats),
+        "archiveCapabilities": {f: dict(caps[f]) for f in formats},
+        "extractOnly": list(extract_only),
         "home": home, "canSetParallel": _can_set_parallel(uid, admin=admin),
         "canRequestAccess": bool(os.environ.get("TRIM_API_TOKEN")),
         "settings": _yz_settings.get_settings(uid),
@@ -178,6 +187,21 @@ def _entry_html(root):
     return _render_entry(template[2], tuple(versions))
 
 
+@functools.lru_cache(maxsize=4)
+def _entry_csp(html_bytes):
+    # 内联脚本按 sha256 放行，不放行内联事件属性；宿主跨域 iframe 嵌入不受 frame-ancestors 限制。
+    hashes = []
+    for body in re.findall(rb"<script\b[^>]*>(.*?)</script>", html_bytes, re.S):
+        if not body.strip():
+            continue
+        digest = base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")
+        hashes.append("'sha256-%s'" % digest)
+    script_src = " ".join(["'self'"] + hashes)
+    return ("default-src 'self'; script-src %s; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'self'" % script_src)
+
+
 def _accepts_gzip(value):
     for item in value.lower().split(","):
         coding, *params = item.strip().split(";")
@@ -186,7 +210,7 @@ def _accepts_gzip(value):
     return False
 
 
-@functools.lru_cache(maxsize=6)
+@functools.lru_cache(maxsize=16)
 def _compressed_asset(data):
     return gzip.compress(data, compresslevel=5, mtime=0)
 
@@ -549,13 +573,16 @@ def _post_batch_precheck(handler, data, uid):
         _prechecks[key] = event
     try:
         with _sync_user_quota(uid):
-            # precheck_batch 逐包占用 HEAVY_SYNC，避免外层重复占槽。
+            # precheck_batch 内部逐个占用同步槽，外层不重复占槽。
             result = _yz_extract.precheck_batch(
                 paths, password=data.get("password") or "",
                 password_encoding=data.get("passwordEncoding") or "",
                 codepage=data.get("codepage") or "", uid=uid, cancel=event)
     except _SyncQuotaExceeded:
         _yz_http_helpers.error(handler, 429, "当前账号同步预检请求过多，请稍后重试")
+        return
+    except TimeoutError:
+        _yz_http_helpers.error(handler, 503, "服务繁忙，请稍后重试")
         return
     except ValueError as exc:
         _yz_http_helpers.error(handler, 400, str(exc))
@@ -1351,11 +1378,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Vary", "Accept-Encoding")
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
+        if name == "index.html":
+            self.send_header("Content-Security-Policy", _entry_csp(data))
         if unchanged:
             self.end_headers()
             return
         if compress:
-            data = _compressed_asset(data) if name in _ASSETS or name == "index.html" else gzip.compress(data, compresslevel=3, mtime=0)
+            data = _compressed_asset(data)
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
@@ -1368,10 +1397,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.close_connection = True
             return
-        if length > _yz_core.MAX_BODY:
+        if length < 0 or length > _yz_core.MAX_BODY:
             self.close_connection = True
             return
-        remaining = max(0, length)
+        remaining = length
         while remaining > 0:
             chunk = self.rfile.read(min(65536, remaining))
             if not chunk:
@@ -1387,22 +1416,27 @@ class Handler(BaseHTTPRequestHandler):
         media_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
         # 早退前排空请求体，避免客户端未发完即 RST，以及 keep-alive 把残留 body 当新请求解析。
         if media_type != "application/json":
-            self._drain_body()
+            # 早退直接关闭连接，避免为排空慢客户端请求体长期占用请求槽。
+            self.close_connection = True
             _yz_http_helpers.error(self, 415, "请求必须使用 application/json")
             return
         sec_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
         if sec_site == "cross-site":
-            self._drain_body()
+            self.close_connection = True
             _yz_http_helpers.error(self, 403, "拒绝跨站请求")
             return
+        host_header = self.headers.get("Host", "")
         origin = self.headers.get("Origin", "").strip()
-        if origin and not _origin_matches_host(origin, self.headers.get("Host", "")):
-            self._drain_body()
-            _yz_http_helpers.error(self, 403, "请求来源不被允许")
-            return
+        if origin and not _origin_matches_host(origin, host_header):
+            # fnOS 远程网关会把 Host 改写成客户端 IPv6，浏览器仍给出 same-origin，据此放行。
+            if sec_site != "same-origin" or not _origin_syntax_ok(origin) or not _host_header_name(host_header):
+                self.close_connection = True
+                _yz_http_helpers.error(self, 403, "请求来源不被允许")
+                return
         try:
             data = _yz_http_helpers.read_json(self)
         except Exception as exc:
+            self.close_connection = True
             _yz_http_helpers.error(self, 400, "请求格式错误: %s" % exc)
             return
         uid = self._uid()
@@ -1483,29 +1517,46 @@ class Handler(BaseHTTPRequestHandler):
         _yz_jobs.submit_job(jid, fn, data)
         _yz_http_helpers.json_response(self, 202, {"ok": True, "id": jid})
 
-def _origin_matches_host(origin, host_header):
-    # fnOS Nginx 用 $host 去端口转发，Origin 带外部访问端口，故只比对主机名不比对端口。
+def _origin_syntax_ok(origin):
     try:
         parsed = urllib.parse.urlsplit(origin)
         parsed.port
     except ValueError:
         return False
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
+def _valid_port_suffix(text):
+    return bool(text) and len(text) <= 5 and text.isascii() and text.isdigit() and int(text) <= 65535
+
+
+def _host_header_name(host_header):
     h = (host_header or "").strip().lower()
     if not h:
-        return False
+        return None
     if h.startswith("["):
         end = h.find("]")
         if end <= 1:
-            return False
-        hhost = h[1:end]
+            return None
         rest = h[end + 1:]
-        if rest and not rest.startswith(":"):
-            return False
-    else:
-        hhost = h.partition(":")[0]
-    return bool(hhost) and parsed.hostname.lower().rstrip(".") == hhost.rstrip(".")
+        if rest and (not rest.startswith(":") or not _valid_port_suffix(rest[1:])):
+            return None
+        return h[1:end]
+    name, sep, port = h.partition(":")
+    if not name or (sep and not _valid_port_suffix(port)):
+        return None
+    return name
+
+
+def _origin_matches_host(origin, host_header):
+    # 端口只做语法校验不比对数值（远程访问端口随机），主机名去尾点后比较。
+    if not _origin_syntax_ok(origin):
+        return False
+    parsed = urllib.parse.urlsplit(origin)
+    hhost = _host_header_name(host_header)
+    if not hhost:
+        return False
+    return parsed.hostname.lower().rstrip(".") == hhost.rstrip(".")
 
 
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

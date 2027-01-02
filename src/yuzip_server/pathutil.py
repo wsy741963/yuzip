@@ -56,11 +56,14 @@ def stat_sources(paths, uid):
                 item["dir"] = True
                 # scandir 复用 DirEntry 缓存的 stat，避免 os.walk + getsize 对每个文件再发一次 stat 系统调用。
                 limit = _yz_core.STAT_MAX_FILES
-                stack = [p]
-                truncated = False
+                dir_limit = 50000
+                depth_limit = 64
+                stack = [(p, 0)]
+                dirs_seen = 0
+                truncated = dir_truncated = False
                 partial_acl_error = False
                 while stack and not truncated:
-                    current = stack.pop()
+                    current, depth = stack.pop()
                     subdirs = []
                     try:
                         with os.scandir(current) as entries:
@@ -70,6 +73,14 @@ def stat_sources(paths, uid):
                                     break
                                 try:
                                     if entry.is_dir(follow_symlinks=False):
+                                        if depth + 1 > depth_limit:
+                                            dir_truncated = True
+                                            continue
+                                        if dirs_seen >= dir_limit:
+                                            dir_truncated = True
+                                            truncated = True
+                                            break
+                                        dirs_seen += 1
                                         subdirs.append(entry.path)
                                         continue
                                     # 与 os.walk 默认行为一致：指向目录的符号链接不计入文件统计
@@ -102,10 +113,12 @@ def stat_sources(paths, uid):
                             if transient:
                                 partial_acl_error = True
                             continue
-                        stack.append(sub)
+                        stack.append((sub, depth + 1))
                 errors = []
                 if truncated:
                     errors.append("目录文件过多，仅统计前 %d 个" % limit)
+                if dir_truncated:
+                    errors.append("目录数量或层级过多，统计结果可能不完整")
                 if partial_acl_error:
                     errors.append("部分子目录权限查询异常，统计结果可能不完整")
                 if errors:
@@ -176,8 +189,10 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
         raise ValueError("无权浏览此目录，请先在设置中添加授权")
     if not os.path.isdir(real):
         raise ValueError("不是目录: %s" % path)
-    entries = []
-    # 一次 scandir 同时拿名字与类型，DirEntry 内部缓存 stat。
+    # 先校验分页参数，避免非法请求白白扫描并排序整个目录。
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 200 or (offset and not limit):
+        raise ValueError("无效的目录分页参数")
+    # 一次 scandir 只暂存名字与类型，路径字符串仅对当前页拼接，减少大目录内存与分配。
     try:
         with os.scandir(real) as it:
             scanned = []
@@ -190,27 +205,26 @@ def browse_dirs(path, uid, *, offset=0, limit=0, query="", dirs_only=False):
                         continue
                 except OSError:
                     continue
-                scanned.append((entry.name, entry.path, is_dir))
+                scanned.append((entry.name, is_dir))
     except OSError as exc:
         raise ValueError("无法读取目录: %s" % exc)
     scanned.sort(key=lambda t: t[0])
 
     def _visible(item):
-        name, child, is_dir = item
+        name, is_dir = item
+        child = os.path.join(real, name)
         if _yz_acl.acl_denied(child, uid, "read"):
             return None
         return {"name": name, "path": child, "dir": is_dir}
 
     # ACL 查询是网络往返，大目录首次浏览串行会拖到数秒；小并发池摊平延迟。
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 0 <= limit <= 200 or (offset and not limit):
-        raise ValueError("无效的目录分页参数")
     todo = scanned[offset:offset+limit] if limit else scanned
     entries = []
     # 每 200 项一批预热 ACL 读缓存（内部每 100 条一次批量 RPC），仍走 acl_denied 保留授权根边界检查。
     for start in range(0, len(todo), 200):
         part = todo[start:start + 200]
         try:
-            _yz_acl.check_acl_batch([child for _name, child, _is_dir in part], uid, "read")
+            _yz_acl.check_acl_batch([os.path.join(real, _name) for _name, _is_dir in part], uid, "read")
         except Exception:
             pass
         if len(part) > 1:

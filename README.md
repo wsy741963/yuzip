@@ -126,7 +126,7 @@ fnOS 应用中心手动安装对应架构 FPK（当前 `1.1.7`），内置 Pytho
 
 ## 构建
 
-需 Bash、curl、tar、gzip、xz、Python 3、Rust（cargo/rustc）与飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack)。`build.sh` 按架构下载校验依赖，编译或按源码 stamp 复用 `libyuzip_aes.so`，在 `stage-<arch>/` 生成打包目录并输出 FPK 到 `dist/`（每个架构在独立临时目录调 `fnpack build`，不依赖根目录同名 `.fpk` 内容变化）。找不到 `fnpack` 时检查 `workdir/fnpack`，也可用 `FNPACK`、`YUZIP_PY` 指定。
+需 Bash、curl、tar、gzip、xz、Python 3、Rust（cargo/rustc）。飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack) 与 `deps.lock.sh` 其余依赖一样按版本和 SHA256 锁定：默认按**宿主机平台与架构**自动下载校验到 `workdir/deps/fnpack/`，不再默认使用 PATH 或 `workdir/fnpack` 里的任意版本；也可用 `FNPACK` 显式指定路径（仍校验与 `deps.lock.sh` 锁定的 SHA256 一致）、`YUZIP_PY` 指定 Python。`build.sh` 按架构下载校验依赖，编译或按源码 stamp 复用 `libyuzip_aes.so`，在 `stage-<arch>/` 生成打包目录并输出 FPK 到 `dist/`（每个架构在独立临时目录调 `fnpack build`，不依赖根目录同名 `.fpk` 内容变化）。
 
 ```bash
 # 默认同时构建 x86 和 ARM64
@@ -142,7 +142,7 @@ YUZIP_REQUIRE_SIGN=1 ./build.sh
 ./build.sh --deps-only
 ```
 
-常用变量：`YUZIP_ARCHS`（默认 `"x86 arm"`）、`YUZIP_7Z_VER`（默认 `26.06`；覆盖版本时仍用 `deps.lock.sh` 对应平台的 `SHA_7Z_*` 校验，下载文件名去掉版本号所有点）、`YUZIP_NOSIGN=1`、`YUZIP_REQUIRE_SIGN=1`。签名仅在 `fnpack cert status` 输出明确表明未配置证书/证书文件不存在时才降级 `--nosign`，其它异常直接报错。原生库缓存复用要求 ELF 架构匹配且 `.stamp`（target triple 与 Rust 源码/Cargo 清单聚合哈希）一致：源码变更或旧缓存缺少 stamp 时，有 cargo 自动重编，无 cargo 明确报错退出（旧缓存不再无条件复用）。`--clean` 清理 `dist/` 及仓库根目录的 `com.yu.yuzip-*.fpk` 残留。
+常用变量：`YUZIP_ARCHS`（默认 `"x86 arm"`）、`YUZIP_7Z_VER`（默认 `26.06`；覆盖版本时仍用 `deps.lock.sh` 对应平台的 `SHA_7Z_*` 校验，下载文件名去掉版本号所有点）、`YUZIP_NOSIGN=1`、`YUZIP_REQUIRE_SIGN=1`。升级 `fnpack` 只改 `deps.lock.sh` 的 `FNPACK_VER` 与 `SHA_FNPACK_*`，CI 与 `build.sh` 同步生效。签名仅在 `fnpack cert status` 输出明确表明未配置证书/证书文件不存在时才降级 `--nosign`，其它异常直接报错。原生库缓存复用要求 ELF 架构匹配且 `.stamp`（target triple、`rustc --version` 与 Rust 源码/Cargo 清单聚合哈希）一致：源码变更或旧缓存缺少 stamp 时，有 cargo 自动重编，无 cargo 明确报错退出（旧缓存不再无条件复用）。`--clean` 清理 `dist/` 及仓库根目录的 `com.yu.yuzip-*.fpk` 残留。
 
 交叉编译仅在真正执行 `cargo build`（缓存未命中）时预检：若目标 triple（如 `aarch64-unknown-linux-gnu`）与宿主 triple 不同，需先 `rustup target add <triple>`，并安装对应交叉 C linker（如 Debian/Ubuntu `sudo apt-get install gcc-aarch64-linux-gnu`、`gcc-x86-64-linux-gnu`；或设置 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`）。macOS 交叉 Linux 建议用 Linux 容器/虚拟机执行构建。
 

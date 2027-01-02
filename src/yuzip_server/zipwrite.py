@@ -24,7 +24,9 @@ def _zip_entries_from_sources(sources):
             raise ValueError("压缩源不能是符号链接：" + os.path.basename(src))
         if os.path.isdir(src):
             base = os.path.basename(os.path.normpath(src))
-            for root, dirs, files in os.walk(src):
+            def _walk_error(exc):
+                raise exc
+            for root, dirs, files in os.walk(src, onerror=_walk_error):
                 dirs.sort()
                 for name in list(dirs):
                     if os.path.islink(os.path.join(root, name)):
