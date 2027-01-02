@@ -21,7 +21,7 @@ _PREF_CHOICES = {
     "defaultFormat": ("7z", "zip", "tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz"),
     "defaultLevel": ("6", "1", "3", "9"),
     "defaultPolicy": ("rename", "skip", "overwrite"),
-    "defaultThreads": ("0", "1", "2", "4", "8", "16"),
+    "defaultThreads": ("0", "1", "2", "3", "4", "8", "16"),
 }
 FEATURE_DEFAULTS = {
     **{key: values[0] for key, values in _PREF_CHOICES.items()},

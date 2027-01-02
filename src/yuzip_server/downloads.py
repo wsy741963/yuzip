@@ -763,7 +763,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
     roots_loaded = not any(not rule["source"] for rule in provider_rules)
     for key, row in rows.items():
         if _DOWNLOAD_STOP.is_set():
-            return dirty
+            return dirty, not stats_only
         entry = monitor["tasks"].get(key)
         if not isinstance(entry, list) or len(entry) < 2:
             entry = _register_task(monitor, key)
@@ -807,7 +807,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
         rule_changed = False
         for path, size in items:
             if _DOWNLOAD_STOP.is_set():
-                return dirty
+                return dirty, not stats_only
             folder = os.path.dirname(path)
             candidates = [rule for rule in eligible if _download_matches(rule, folder)]
             if not candidates:
@@ -913,7 +913,7 @@ def _reconcile_provider(uid, state, provider, provider_rules, runs, order, prefs
                 entry[1] = _TASK_DONE
                 entry[2:] = []
                 dirty = True
-    return dirty
+    return dirty, not stats_only
 
 
 def _merge_monitor_tasks(disk_m, work_m, base_seq):
@@ -1049,10 +1049,12 @@ def _download_check(uid, state, rules, *, providers=None, full=False, _skip_view
         try:
             baseline = (uid, provider) in _DOWNLOAD_BASELINE_ONCE
             processed_providers.append(provider)
-            dirty = _reconcile_provider(uid, state, provider, provider_rules,
-                                        runs, order, prefs_cache,
-                                        full=full or baseline, baseline=baseline) or dirty
-            _DOWNLOAD_BASELINE_ONCE.discard((uid, provider))
+            result_dirty, full_list = _reconcile_provider(
+                uid, state, provider, provider_rules, runs, order, prefs_cache,
+                full=full or baseline, baseline=baseline)
+            dirty = result_dirty or dirty
+            if full_list:
+                _DOWNLOAD_BASELINE_ONCE.discard((uid, provider))
         except Exception as exc:
             message = sources.PROVIDERS[provider] + " · " + _check_error(exc)
             for rule in provider_rules:

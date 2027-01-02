@@ -243,19 +243,33 @@ def _promote_output(temp, final, uid=None):
                 commit._end_recovery(recovery, keep=True)
             raise RuntimeError("替换失败且回滚不完整（%s）；原文件已保留在恢复目录，可在任务页核对恢复" %
                                "；".join(rollback_errors[:5])) from None
+        keep_index = False
         if backup:
-            shutil.rmtree(backup, ignore_errors=True)
+            try:
+                shutil.rmtree(backup)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                keep_index = True
+                _yz_http_helpers.log("覆盖备份目录清理失败，保留恢复索引供查询与重试清理：%s（%s）" % (backup, exc))
         if recovery:
-            commit._end_recovery(recovery, keep=False)
+            commit._end_recovery(recovery, keep=keep_index)
         raise
     else:
         for handle in (record, journal):
             if handle is not None:
                 handle.close()
+        keep_index = False
         if backup:
-            shutil.rmtree(backup, ignore_errors=True)
+            try:
+                shutil.rmtree(backup)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                keep_index = True
+                _yz_http_helpers.log("覆盖备份目录清理失败，保留恢复索引供查询与重试清理：%s（%s）" % (backup, exc))
         if recovery:
-            commit._end_recovery(recovery, keep=False)
+            commit._end_recovery(recovery, keep=keep_index)
         commit._sync_dir(directory)
     return final
 

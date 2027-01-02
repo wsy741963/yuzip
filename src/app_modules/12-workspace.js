@@ -80,6 +80,7 @@ function loadDefaults() {
     const el = $(id);
     if (s[key]) el.value = s[key];
     el.onchange = () => {
+      if (key === 'defaultFormat') { syncArchiveFormatOptions(); syncArchiveButton(); }
       const value = el.value;
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {

@@ -4687,14 +4687,20 @@ async function onBatchExtract() {
       cancel.disabled = false;
       cancel.textContent = '取消预检';
       cancel.removeAttribute?.('title');
-      const id = Date.now() + '-' + Math.random();
+      const baseId = Date.now() + '-' + Math.random();
+      const dispatchedIds = [];
+      const cancelDispatched = () => {
+        for (const partId of dispatchedIds) {
+          api('/api/cancel-precheck','POST',{id:partId}).catch(() => toast('预检接口未确认取消，将在当前批次结束后停止', 'warning'));
+        }
+      };
       cancel.onclick = () => {
         if (cancelled || failed) return;
         cancelled = true;
         cancel.disabled = true;
         cancel.textContent = '正在取消…';
         precheckCtrl?.abort();
-        api('/api/cancel-precheck','POST',{id}).catch(() => toast('预检接口未确认取消，将在当前批次结束后停止', 'warning'));
+        cancelDispatched();
       };
       try {
         const parts = [];
@@ -4702,12 +4708,15 @@ async function onBatchExtract() {
         const results = new Array(parts.length);
         let next = 0;
         // 与服务端单账号同步请求上限 4 对齐，分批并发但合并结果时保持顺序。
+        // 每个分片独立 id：服务端按 (uid, id) 去重，共用 id 会让并发分片报 409。
         const worker = async () => {
           while (!cancelled && !failed && next < parts.length) {
             const idx = next++;
             const part = parts[idx];
+            const partId = baseId + '-' + idx;
+            dispatchedIds.push(partId);
             try {
-              results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id}, 30000, precheckCtrl?.signal || null);
+              results[idx] = await api('/api/batch-precheck', 'POST', {...prePayload, paths: part, id: partId}, 30000, precheckCtrl?.signal || null);
             } catch (err) {
               if (cancelled) return;
               // 单批需要密码不应中断其余批次，汇总后统一询问一次。
@@ -4716,6 +4725,7 @@ async function onBatchExtract() {
               } else {
                 failed = true;
                 precheckCtrl?.abort();
+                cancelDispatched();
                 throw err;
               }
             }
@@ -5668,6 +5678,7 @@ function loadDefaults() {
     const el = $(id);
     if (s[key]) el.value = s[key];
     el.onchange = () => {
+      if (key === 'defaultFormat') { syncArchiveFormatOptions(); syncArchiveButton(); }
       const value = el.value;
       settingsSaveChain = settingsSaveChain.then(async () => {
         try {

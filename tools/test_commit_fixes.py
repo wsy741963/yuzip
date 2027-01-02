@@ -731,6 +731,90 @@ def test_archive_promote_crash_recovery_index():
         assert not commit.recoveries("1000")
 
 
+def test_promote_rmtree_failure_keeps_recovery_index():
+    real_rmtree = shutil.rmtree
+
+    def rmtree_fail_backup(path, *args, **kwargs):
+        if os.path.basename(os.fspath(path)).startswith(".yuzip-restore-"):
+            raise OSError("injected backup cleanup failure")
+        return real_rmtree(path, *args, **kwargs)
+
+    with work_env() as work, mock.patch.object(acl, "acl_denied", return_value=False):
+        # 正常清理：成功与回滚后索引销除、无备份目录残留。
+        out_clean = os.path.join(work, "out_clean")
+        final_clean = write_bytes(os.path.join(out_clean, "pkg.zip"), b"CLEAN-OLD")
+        temp_clean = write_bytes(os.path.join(out_clean, "new.zip"), b"CLEAN-NEW")
+        archive._promote_output(temp_clean, final_clean, uid="1000")
+        assert read_bytes(final_clean) == b"CLEAN-NEW"
+        assert not commit.recoveries("1000") and not os.listdir(commit._registry())
+
+        out_rb_clean = os.path.join(work, "out_rb_clean")
+        final_rbc = write_bytes(os.path.join(out_rb_clean, "pkg.zip"), b"CLEAN-RB")
+        temp_rbc = write_bytes(os.path.join(out_rb_clean, "new.zip"), b"CLEAN-RB-NEW")
+        real_replace = os.replace
+
+        def fail_temp_replace(src, dst):
+            if os.fspath(src) in (temp_rbc, temp_rb):
+                raise OSError("injected promote failure")
+            return real_replace(src, dst)
+
+        temp_rb = write_bytes(os.path.join(out_clean, "unused.zip"), b"unused")
+        with mock.patch.object(archive.os, "replace", side_effect=fail_temp_replace):
+            try:
+                archive._promote_output(temp_rbc, final_rbc, uid="1000")
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("提升失败应抛 RuntimeError")
+        assert read_bytes(final_rbc) == b"CLEAN-RB"
+        assert not os.listdir(commit._registry())
+        assert not [n for n in os.listdir(out_rb_clean) if n.startswith(".yuzip-restore-")]
+
+        # 成功分支：rmtree 抛 OSError 时不抛错、正式文件已更新，恢复索引保留且恢复列表可见。
+        out_dir = os.path.join(work, "out_ok")
+        final = write_bytes(os.path.join(out_dir, "pkg.zip"), b"OLD-OK")
+        temp = write_bytes(os.path.join(out_dir, "new.zip"), b"NEW-OK")
+        with mock.patch.object(archive.shutil, "rmtree", side_effect=rmtree_fail_backup), \
+                mock.patch.object(archive._yz_http_helpers, "log") as mock_log:
+            got = archive._promote_output(temp, final, uid="1000")
+        assert got == final and read_bytes(final) == b"NEW-OK"
+        assert mock_log.called, "清理失败应记日志"
+        rows = commit.recoveries("1000")
+        assert len(rows) == 1 and rows[0]["count"] == 1, rows
+        assert os.listdir(commit._registry()) == [rows[0]["id"]]
+        backup_dirs = [n for n in os.listdir(out_dir) if n.startswith(".yuzip-restore-")]
+        assert len(backup_dirs) == 1, backup_dirs
+
+        # 备份本就不存在（FileNotFoundError）视为已清理：索引正常销除。
+        real_rmtree(os.path.join(out_dir, backup_dirs[0]))
+        with mock.patch.object(archive.shutil, "rmtree", side_effect=FileNotFoundError()):
+            temp_fnf = write_bytes(os.path.join(out_dir, "fnf.zip"), b"FNF-NEW")
+            archive._promote_output(temp_fnf, final, uid="1000")
+        assert os.listdir(commit._registry()) == [rows[0]["id"]], "本次新索引应销除，仅保留前次未清理旧索引"
+        commit._end_recovery(rows[0]["id"], keep=False)
+        assert not os.listdir(commit._registry())
+
+        # 回滚成功分支：提升失败且回滚成功，rmtree 抛 OSError 时保留原异常与恢复索引文件。
+        out_rb = os.path.join(work, "out_rb")
+        final_rb = write_bytes(os.path.join(out_rb, "pkg.zip"), b"OLD-RB")
+        temp_rb = write_bytes(os.path.join(out_rb, "new.zip"), b"NEW-RB")
+        with mock.patch.object(archive.os, "replace", side_effect=fail_temp_replace), \
+                mock.patch.object(archive.shutil, "rmtree", side_effect=rmtree_fail_backup), \
+                mock.patch.object(archive._yz_http_helpers, "log") as mock_rb_log:
+            try:
+                archive._promote_output(temp_rb, final_rb, uid="1000")
+            except RuntimeError as exc:
+                assert "替换正式文件名失败" in str(exc), exc
+            else:
+                raise AssertionError("提升失败应抛原 RuntimeError，而非 rmtree 的 OSError")
+        assert mock_rb_log.called, "回滚清理失败也应记日志"
+        assert read_bytes(final_rb) == b"OLD-RB", "回滚后原文件内容须恢复"
+        rb_keys = os.listdir(commit._registry())
+        assert len(rb_keys) == 1, rb_keys
+        assert [n for n in os.listdir(out_rb) if n.startswith(".yuzip-restore-")], "回滚备份目录未清理时须保留"
+        commit._end_recovery(rb_keys[0], keep=False)
+
+
 def test_precheck_slot_busy_and_browse_pagination():
     with work_env() as work, mock.patch.object(acl, "acl_denied", return_value=False):
         @contextlib.contextmanager
@@ -967,6 +1051,7 @@ def main():
         ("ACL batch cache/fail-closed/authorized root boundary", test_acl_batch_and_boundaries),
         ("archive overwrite temp volumes cleanup and journal", test_archive_temp_volumes),
         ("archive promote crash recovery index", test_archive_promote_crash_recovery_index),
+        ("archive promote rmtree failure keeps recovery index", test_promote_rmtree_failure_keeps_recovery_index),
         ("core available_mb cgroup and set_parallel lock", test_core_memory_and_parallel_lock),
         ("extract sync_slot uid and SLOT_TLS deadline", test_extract_sync_slot_contract),
         ("stat_sources subdir ACL batch prewarm and transient partial error", test_stat_sources_acl_batch_and_transient),

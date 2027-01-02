@@ -94,7 +94,7 @@ stop() {
     done
   fi
   if running; then
-    echo "YuZip 停止失败：进程仍在运行（$PID）"
+    echo "YuZip 停止失败：进程仍在运行（${PID}）"
     return 1
   fi
   rm -f "$PID_FILE"
@@ -116,6 +116,6 @@ case "${1:-}" in
   start)   start;   exit $? ;;
   stop)    stop;    exit $? ;;
   status)  status;  exit $? ;;
-  restart) stop; start; exit $? ;;
+  restart) stop || exit $?; start; exit $? ;;
   *)       echo "用法：$0 {start|stop|status|restart}"; exit 1 ;;
 esac

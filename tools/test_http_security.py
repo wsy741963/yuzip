@@ -790,6 +790,40 @@ def test_vaultid_bad_entry_rejected():
         vault._VAULT_CACHE["data"] = None
 
 
+def test_vault_label_type_rejected():
+    # _post_vault：非字符串 label 在边界直接 400（而非 AttributeError -> 500），且不回显密码。
+    uid = "424242"
+    secret_pwd = "vault-label-secret-pw-987"
+    try:
+        for bad_label in (123, [], [1], {}, True):
+            for action in ("save", "update"):
+                st, body, raw = jreq("POST", "/api/vault", body={
+                    "action": action, "id": "nonexistent", "password": secret_pwd, "label": bad_label,
+                }, uid=uid)
+                assert st == 400 and body.get("ok") is not True, (action, bad_label, st, raw)
+                assert secret_pwd not in raw, raw
+
+        # 未传 label 或 label=None 保持原有行为（save 生成默认时间备注，update 不改备注）。
+        st, body, _ = jreq("POST", "/api/vault", body={"action": "save", "password": secret_pwd}, uid=uid)
+        assert st == 200 and body.get("ok") is True and len(body["items"]) == 1, (st, body)
+        item_id = body["items"][0]["id"]
+        st, body, _ = jreq("POST", "/api/vault", body={
+            "action": "update", "id": item_id, "password": secret_pwd, "label": None,
+        }, uid=uid)
+        assert st == 200 and body["items"][0]["id"] == item_id and body["items"][0]["label"], (st, body)
+        st, body, _ = jreq("POST", "/api/vault", body={
+            "action": "save", "password": secret_pwd + "-2", "label": "正常备注",
+        }, uid=uid)
+        assert st == 200 and any(it["label"] == "正常备注" for it in body["items"]), (st, body)
+    finally:
+        with vault.VAULT_LOCK:
+            db = vault._vault_load()
+            db.pop(vault._vault_key(uid), None)
+            vault._vault_save(db)
+        vault._VAULT_CACHE["sig"] = None
+        vault._VAULT_CACHE["data"] = None
+
+
 def main():
     srv = http_server.UnixServer(SOCK_PATH, http_server.Handler)
     os.chmod(SOCK_PATH, 0o600)
@@ -806,6 +840,7 @@ def main():
         test_journal_and_vault_hygiene,
         test_joint_contract_and_isolation,
         test_vaultid_bad_entry_rejected,
+        test_vault_label_type_rejected,
     ]
     try:
         for fn in tests:

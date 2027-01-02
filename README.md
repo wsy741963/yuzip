@@ -142,7 +142,7 @@ YUZIP_REQUIRE_SIGN=1 ./build.sh
 ./build.sh --deps-only
 ```
 
-常用变量：`YUZIP_ARCHS`（默认 `"x86 arm"`）、`YUZIP_7Z_VER`（默认 `26.06`；覆盖版本时仍用 `deps.lock.sh` 对应平台的 `SHA_7Z_*` 校验，下载文件名去掉版本号所有点）、`YUZIP_NOSIGN=1`、`YUZIP_REQUIRE_SIGN=1`。升级 `fnpack` 只改 `deps.lock.sh` 的 `FNPACK_VER` 与 `SHA_FNPACK_*`，CI 与 `build.sh` 同步生效。签名仅在 `fnpack cert status` 输出明确表明未配置证书/证书文件不存在时才降级 `--nosign`，其它异常直接报错。原生库缓存复用要求 ELF 架构匹配且 `.stamp`（target triple、`rustc --version` 与 Rust 源码/Cargo 清单聚合哈希）一致：源码变更或旧缓存缺少 stamp 时，有 cargo 自动重编，无 cargo 明确报错退出（旧缓存不再无条件复用）。`--clean` 清理 `dist/` 及仓库根目录的 `com.yu.yuzip-*.fpk` 残留。
+常用变量：`YUZIP_ARCHS`（默认 `"x86 arm"`）、`YUZIP_7Z_VER`（默认 `26.06`；覆盖 `YUZIP_7Z_VER` 时须同时通过 `YUZIP_7Z_SHA`（或分架构 `YUZIP_7Z_SHA_X64` / `YUZIP_7Z_SHA_ARM64`）指定对应包 SHA256（不覆盖 SHA 会用 `deps.lock.sh` 默认 SHA 校验失败），下载文件名去掉版本号所有点）、`YUZIP_NOSIGN=1`、`YUZIP_REQUIRE_SIGN=1`。升级 `fnpack` 只改 `deps.lock.sh` 的 `FNPACK_VER` 与 `SHA_FNPACK_*`，CI 与 `build.sh` 同步生效。签名仅在 `fnpack cert status` 输出明确表明未配置证书/证书文件不存在时才降级 `--nosign`，其它异常直接报错。原生库缓存复用要求 ELF 架构匹配且 `.stamp`（target triple、`rustc --version` 与 Rust 源码/Cargo 清单聚合哈希）一致：源码变更或旧缓存缺少 stamp 时，有 cargo 自动重编，无 cargo 明确报错退出（旧缓存不再无条件复用）。`--clean` 清理 `dist/` 及仓库根目录的 `com.yu.yuzip-*.fpk` 残留。
 
 交叉编译仅在真正执行 `cargo build`（缓存未命中）时预检：若目标 triple（如 `aarch64-unknown-linux-gnu`）与宿主 triple 不同，需先 `rustup target add <triple>`，并安装对应交叉 C linker（如 Debian/Ubuntu `sudo apt-get install gcc-aarch64-linux-gnu`、`gcc-x86-64-linux-gnu`；或设置 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`）。macOS 交叉 Linux 建议用 Linux 容器/虚拟机执行构建。
 

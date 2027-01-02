@@ -988,6 +988,9 @@ def _post_stat(handler, data, uid):
 def _post_vault(handler, data, uid):
     action = data.get("action") or "list"
     try:
+        label = data.get("label")
+        if label is not None and not isinstance(label, str):
+            raise ValueError("label 必须是字符串")
         existed = False
         if action == "list":
             items = _yz_vault.vault_list(uid)

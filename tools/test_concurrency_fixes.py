@@ -620,7 +620,7 @@ def test_downloads_unchanged_checked_and_locking():
                 for wr in work_state["rules"]:
                     if wr["id"] == r["id"]:
                         wr["last"] = "本次检查 1 条完成记录，提交 0 个压缩包"
-            return True
+            return True, True
 
         check_out = []
 
@@ -655,7 +655,7 @@ def test_downloads_unchanged_checked_and_locking():
 
         # 预检/检查后台入口在非并发时正常跑完并更新 _DOWNLOAD_NEXT。
         downloads._DOWNLOAD_NEXT.pop(uid, None)
-        with mock.patch.object(downloads, "_reconcile_provider", return_value=False) as rec_mock, \
+        with mock.patch.object(downloads, "_reconcile_provider", return_value=(False, True)) as rec_mock, \
                 mock.patch.object(downloads.acl, "fresh_scope", return_value=contextlib.nullcontext()):
             downloads._download_check_uid(uid)
         assert rec_mock.call_count >= 1 and downloads._next_check_for(uid) is not None

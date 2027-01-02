@@ -329,3 +329,157 @@ test('飞牛取消选择不补弹，接口失败仍可使用内置浏览器', as
   await ctx.$('btn-pick').onclick();
   assert.equal(fallback, 1);
 });
+
+function setupBatch(paths) {
+  const ctx = setup();
+  ctx.AbortController = AbortController;
+  ctx.extractSelection = () => paths.slice();
+  ctx.syncExtractMode = ctx.startMonitor = () => {};
+  ctx.$('policy').value = 'overwrite';
+  ctx.$('ex-threads').value = '2';
+  ctx.alerts = [];
+  ctx.showAlert = (...args) => ctx.alerts.push(args);
+  ctx.toasts = [];
+  ctx.toast = (msg, type) => ctx.toasts.push({ msg, type });
+  return ctx;
+}
+
+test('5 个以上压缩包批量预检各分片 id 独立且全部成功提交，不弹 409 失败', async () => {
+  const paths = Array.from({ length: 17 }, (_, i) => '/vol1/pack-' + i + '.zip');
+  const ctx = setupBatch(paths);
+  const inFlight = new Set();
+  const prechecks = [];
+  const submits = [];
+  ctx.api = async (url, method, data) => {
+    if (url === '/api/batch-precheck') {
+      assert.equal(inFlight.has(data.id), false, '同 id 并发会被服务端 409 拒绝');
+      inFlight.add(data.id);
+      prechecks.push({ id: data.id, paths: [...data.paths] });
+      await new Promise(resolve => setTimeout(resolve, 5));
+      inFlight.delete(data.id);
+      return { needPassword: false, wrongPassword: [], splitVolumes: [] };
+    }
+    assert.equal(url, '/api/batch-extract');
+    submits.push({ ...data, paths: [...data.paths] });
+    return { ids: paths.map((_, i) => 'batch-' + i), count: paths.length };
+  };
+  await ctx.onBatchExtract();
+  assert.equal(prechecks.length, 5);
+  assert.ok(prechecks.every(p => typeof p.id === 'string' && p.id));
+  assert.equal(new Set(prechecks.map(p => p.id)).size, prechecks.length);
+  assert.deepEqual(prechecks.flatMap(p => p.paths), paths);
+  assert.equal(submits.length, 1);
+  assert.deepEqual(submits[0].paths, paths);
+  assert.deepEqual(ctx.alerts, []);
+  assert.equal(ctx.tab, 'tasks');
+  assert.equal(ctx.$('precheck-cancel').hidden, true);
+});
+
+test('取消批量预检对已派发的所有分片 id 请求取消且不串下一轮', async () => {
+  const paths = Array.from({ length: 20 }, (_, i) => '/vol1/cancel-' + i + '.zip');
+  const ctx = setupBatch(paths);
+  const started = [];
+  const cancelledIds = [];
+  let batchSubmits = 0;
+  ctx.api = (url, method, data, timeout, signal) => {
+    if (url === '/api/cancel-precheck') {
+      cancelledIds.push(data.id);
+      return Promise.resolve({ ok: true });
+    }
+    if (url === '/api/batch-extract') {
+      batchSubmits++;
+      return Promise.resolve({ ids: [], count: 0 });
+    }
+    assert.equal(url, '/api/batch-precheck');
+    started.push({ id: data.id, signal });
+    // 第 4 片立即完成，让空闲 worker 继续派发第 5 片，其余 4 片保持挂起直到取消。
+    if (started.length === 4) {
+      return Promise.resolve({ needPassword: false, wrongPassword: [], splitVolumes: [] });
+    }
+    return new Promise((resolve, reject) => {
+      signal?.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+    });
+  };
+  const pending = ctx.onBatchExtract();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(started.length, 5);
+  assert.equal(new Set(started.map(s => s.id)).size, 5);
+  assert.equal(ctx.$('precheck-cancel').hidden, false);
+  ctx.$('precheck-cancel').onclick();
+  assert.equal(started.every(s => s.signal.aborted), true);
+  await pending;
+  assert.equal(cancelledIds.length, started.length);
+  assert.deepEqual([...cancelledIds].sort(), started.map(s => s.id).sort());
+  assert.equal(batchSubmits, 0);
+  assert.deepEqual(ctx.alerts, []);
+  assert.equal(ctx.$('precheck-cancel').hidden, true);
+  assert.equal(ctx.$('precheck-cancel').onclick, null);
+
+  // 紧接着重试新一轮，预检 id 与上一轮不重叠且可正常提交。
+  const round1Ids = new Set(started.map(s => s.id));
+  const round2Ids = [];
+  ctx.api = async (url, method, data) => {
+    if (url === '/api/batch-precheck') {
+      assert.equal(round1Ids.has(data.id), false);
+      round2Ids.push(data.id);
+      return { needPassword: false, wrongPassword: [], splitVolumes: [] };
+    }
+    assert.equal(url, '/api/batch-extract');
+    batchSubmits++;
+    return { ids: [], count: data.paths.length };
+  };
+  await ctx.onBatchExtract();
+  assert.equal(round2Ids.length, 5);
+  assert.equal(batchSubmits, 1);
+  assert.deepEqual(ctx.alerts, []);
+});
+
+test('loadDefaults 后触发 archive-fmt onchange 仍刷新格式能力并保存偏好', async () => {
+  const ctx = setup();
+  ctx.sources = [];
+  ctx.fallbackCapabilities = {};
+  ctx.$('archive-fmt').value = '7z';
+  ctx.$('archive-out').value = '/vol1/out.7z';
+  ctx.cfg.settings = { defaultFormat: '7z' };
+  const head = { querySelector: () => ({ textContent: '设置' }), append() {} };
+  const card = { classList: { toggle() {}, contains: () => false }, querySelector: () => head, append() {} };
+  ctx.document.querySelector = () => card;
+  ctx.document.querySelectorAll = () => [card];
+  ctx.document.createElement = () => ({ classList: { toggle() {}, contains: () => false }, setAttribute() {} });
+  const file = path.join(__dirname, '../src/app_modules/12-workspace.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
+
+  let fmtSyncs = 0, btnSyncs = 0;
+  ctx.saveRetry = () => {};
+  ctx.syncArchiveFormatOptions = () => { fmtSyncs++; };
+  ctx.syncArchiveButton = () => { btnSyncs++; };
+  const saved = [];
+  ctx.api = async (url, method, data) => {
+    assert.equal(url, '/api/settings');
+    saved.push({ ...data });
+    return { settings: { ...ctx.cfg.settings, ...data } };
+  };
+
+  ctx.loadDefaults();
+  fmtSyncs = btnSyncs = 0;
+  assert.equal(typeof ctx.$('archive-fmt').onchange, 'function');
+  ctx.$('archive-fmt').value = 'zip';
+  ctx.$('archive-fmt').onchange();
+  assert.equal(fmtSyncs, 1);
+  assert.equal(btnSyncs, 1);
+  await vm.runInContext('settingsSaveChain', ctx);
+  assert.deepEqual(saved, [{ defaultFormat: 'zip' }]);
+  assert.equal(ctx.cfg.settings.defaultFormat, 'zip');
+
+  ctx.$('level').value = '9';
+  ctx.$('level').onchange();
+  assert.equal(fmtSyncs, 1);
+  assert.equal(btnSyncs, 1);
+  await vm.runInContext('settingsSaveChain', ctx);
+  assert.deepEqual(saved, [{ defaultFormat: 'zip' }, { defaultLevel: '9' }]);
+  assert.equal(ctx.cfg.settings.defaultLevel, '9');
+});

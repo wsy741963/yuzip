@@ -107,7 +107,7 @@ ensure_fnpack() {
   if [ -n "$FNPACK" ]; then
     [ -f "$FNPACK" ] || die "FNPACK 指定的文件不存在：$FNPACK"
     got=$(file_sha "$FNPACK")
-    [ "$got" = "$sha" ] || die "fnpack 与 deps.lock.sh 锁定版本（${FNPACK_VER}）不一致：$FNPACK（不设 FNPACK 可自动使用锁定版本）"
+    [ "$got" = "$sha" ] || die "fnpack 与 deps.lock.sh 锁定版本（${FNPACK_VER}）不一致：${FNPACK}（不设 FNPACK 可自动使用锁定版本）"
     [ -x "$FNPACK" ] || chmod +x "$FNPACK"
     return 0
   fi
@@ -116,7 +116,7 @@ ensure_fnpack() {
   if [ ! -s "$bin" ]; then
     log "downloading fnpack ${FNPACK_VER} ($suffix)"
     curl -fsSL --retry 3 -o "$bin.part" \
-      "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-${suffix}" || die "fnpack 下载失败（$suffix）"
+      "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-${suffix}" || die "fnpack 下载失败（${suffix}）"
     mv "$bin.part" "$bin"
   fi
   verify_sha "$bin" "$sha"
@@ -128,9 +128,9 @@ fetch_sevenz() {
   local arch=$1
   local out=$DEPS/7z-${SEVENZ_VER}-${arch}
   local tarball=$DEPS/7z-${SEVENZ_VER}-${arch}.tar.xz
-  # 覆盖 YUZIP_7Z_VER 时可同时用 YUZIP_7Z_SHA 指定对应包 SHA256。
-  local sha=${YUZIP_7Z_SHA:-$SHA_7Z_X64}
-  [ "$arch" = arm64 ] && sha=${YUZIP_7Z_SHA:-$SHA_7Z_ARM64}
+  # 覆盖 YUZIP_7Z_VER 时可用 YUZIP_7Z_SHA 或分架构 YUZIP_7Z_SHA_X64 / YUZIP_7Z_SHA_ARM64 指定对应包 SHA256。
+  local sha=${YUZIP_7Z_SHA_X64:-${YUZIP_7Z_SHA:-$SHA_7Z_X64}}
+  [ "$arch" = arm64 ] && sha=${YUZIP_7Z_SHA_ARM64:-${YUZIP_7Z_SHA:-$SHA_7Z_ARM64}}
   if [ ! -s "$tarball" ]; then
     log "downloading 7-Zip ${SEVENZ_VER} (${arch})"
     curl -fsSL --retry 3 -o "$tarball.part" \
@@ -269,7 +269,7 @@ aes_cross_precheck() {
   if [ -z "$host" ] || [ "$host" = "$triple" ]; then return 0; fi
   if command -v rustup >/dev/null 2>&1; then
     rustup target list --installed 2>/dev/null | grep -Fxq "$triple" \
-      || die "缺少 Rust 交叉目标 $triple，请先执行：rustup target add $triple"
+      || die "缺少 Rust 交叉目标 ${triple}，请先执行：rustup target add $triple"
   fi
   alt=${triple/-unknown-/-}
   env_key="CARGO_TARGET_$(printf '%s' "${triple//-/_}" | tr '[:lower:]' '[:upper:]')_LINKER"
@@ -282,8 +282,9 @@ aes_cross_precheck() {
   if [ -z "$linker" ] || ! command -v "${linker%% *}" >/dev/null 2>&1; then
     local pkg=gcc-aarch64-linux-gnu
     case "$triple" in x86_64-*) pkg=gcc-x86-64-linux-gnu ;; esac
-    die "交叉编译 $triple 缺少 C linker（需 $alt-gcc 或设置 $env_key）；Debian/Ubuntu 安装：sudo apt-get install $pkg（macOS 交叉 Linux 建议用 Linux 容器/虚拟机，并先 rustup target add $triple）"
+    die "交叉编译 $triple 缺少 C linker（需 $alt-gcc 或设置 ${env_key}）；Debian/Ubuntu 安装：sudo apt-get install ${pkg}（macOS 交叉 Linux 建议用 Linux 容器/虚拟机，并先 rustup target add ${triple}）"
   fi
+  export "$env_key=$linker"
 }
 
 prepare_aes_lib() {
@@ -309,7 +310,7 @@ prepare_aes_lib() {
       cp "$built" "$dest"
       printf '%s\n' "$want" > "$stamp"
     elif [ -s "$dest" ] && [ -f "$stamp" ]; then
-      die "yuzip-aes 源码已变更，缓存 stamp 与当前源码不一致：$dest；且未找到 cargo，请安装 Rust 工具链重编（切勿用旧内核打包）"
+      die "yuzip-aes 源码已变更，缓存 stamp 与当前源码不一致：${dest}；且未找到 cargo，请安装 Rust 工具链重编（切勿用旧内核打包）"
     elif [ -s "$dest" ]; then
       die "yuzip-aes 旧缓存缺少 stamp（来源版本未知，不再静默复用）：${dest}；请安装 cargo 重编或删除该缓存后重试"
     else
@@ -430,7 +431,7 @@ choose_sign_opt() {
     log "building UNSIGNED packages (no developer certificate)"
     return
   fi
-  die "fnpack cert status 异常（非无证书错误，rc=$cert_rc），拒绝静默降级：$cert_status"
+  die "fnpack cert status 异常（非无证书错误，rc=${cert_rc}），拒绝静默降级：$cert_status"
 }
 choose_sign_opt
 

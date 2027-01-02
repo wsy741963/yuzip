@@ -759,6 +759,46 @@ class DownloadTest(unittest.TestCase):
         preview = self.action("history", id=rid)["history"]
         self.assertEqual([c["path"] for c in preview["candidates"]], [str(path)])
 
+    def test_startup_baseline_survives_stats_only_round(self):
+        rid = self.add("fnos", True, self.output)
+        down = self.archive(self.source, "down.zip")
+        self.report(down)
+        dl._DOWNLOAD_BASELINE_ONCE.add((self.uid, "fnos"))
+        self.stats_only = True
+        try:
+            with patch.object(jobs, "submit_job") as submit:
+                state = dl._load_downloads(self.uid)
+                dl._download_check(self.uid, state, state["rules"])
+                submit.assert_not_called()
+        finally:
+            self.stats_only = False
+        self.assertIn((self.uid, "fnos"), dl._DOWNLOAD_BASELINE_ONCE)
+        with patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_not_called()
+        self.assertNotIn((self.uid, "fnos"), dl._DOWNLOAD_BASELINE_ONCE)
+        preview = self.action("history", id=rid)["history"]
+        self.assertEqual([c["path"] for c in preview["candidates"]], [str(down)])
+        after = self.archive(self.source, "after.zip")
+        self.report(after)
+        with patch.object(jobs, "submit_job") as submit:
+            state = dl._load_downloads(self.uid)
+            dl._download_check(self.uid, state, state["rules"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2]["path"], str(after))
+
+    def test_default_threads_three_allowed(self):
+        settings = dl.settings
+        self.assertEqual(settings._coerce_setting("defaultThreads", "3"), "3")
+        server.update_settings({"defaultThreads": "3"}, self.uid)
+        self.assertEqual(settings.get_settings(self.uid)["defaultThreads"], "3")
+        rid = self.action("save", source=str(self.source), provider="fnos", followGlobal=False,
+                          options={"defaultThreads": "3"})["rules"][-1]["id"]
+        rule = next(r for r in dl._load_downloads(self.uid)["rules"] if r["id"] == rid)
+        self.assertEqual(rule["options"]["defaultThreads"], "3")
+        self.assertEqual(dl._effective_settings(rule, self.uid)["defaultThreads"], "3")
+
     def test_fnos_summary_retry_and_file_change_recheck(self):
         rid = self.add(recursive=True)
         path = self.archive(self.sub)
