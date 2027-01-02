@@ -106,9 +106,6 @@ function topModalEntry() {
   }
   return null;
 }
-function anyModalOpen() {
-  return !!topModalEntry();
-}
 function openModal(id, focusSelector) {
   const el = $(id);
   if (!el) return;

@@ -84,17 +84,17 @@ $('btn-set-password').onclick = () => {
       if (!pwd) {
         const had = !!sessionPassword;
         clearSessionPassword();
-        if (had) toast('已清除密码');
+        if (had) toast('已清除密码', 'success');
         return;
       }
       setSessionPassword(pwd, encoding, currentPath);
-      toast('密码已设置');
+      toast('密码已设置', 'success');
     }, 'extract', null, { prefill: sessionPassword, canClear: true });
 };
 function updatePasswordButton() {
   const btn = $('btn-set-password');
   if (!btn) return;
-  btn.textContent = sessionPassword ? '已设置（点此修改）' : '设置密码…';
+  btn.textContent = sessionPassword ? '修改密码' : '设置密码';
   btn.classList.toggle('is-set', !!sessionPassword);
 }
 

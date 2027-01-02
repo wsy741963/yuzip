@@ -37,6 +37,11 @@ const SETTING_DEFAULTS = {
 function currentSettings() {
   return Object.assign({}, SETTING_DEFAULTS, (cfg && cfg.settings) || {});
 }
+// 后端报错提到已移除的「本次保留原包」按钮时，引导到设置页对应开关
+function formatUiMessage(text) {
+  const fill = '如需保留原包可在「设置 → 清理与嵌套」关闭删除原包后重试';
+  return String(text || '').replace(/，?请(?:选择|使用)「本次保留原包」(并重试)?/g, m => (m.startsWith('，') ? '，' : '') + fill);
+}
 function syncFeatureOptionState() {
   const autoPwd = $('set-auto-password') && $('set-auto-password').checked;
   const cacheOptions = $('auto-password-cache-options');
@@ -130,7 +135,6 @@ async function saveFeatureSettings(patch) {
       saveRetry('features');
       $('save-state').textContent = '已保存';
       updateFoldSummaries();
-      resetOnceOptions(true);
     }
   } catch (e) {
     if (latestSettingsPatch === patch) {
@@ -143,7 +147,7 @@ async function saveFeatureSettings(patch) {
         });
         return settingsSaveChain;
       });
-      toast('保存设置失败: ' + e.message, 'error');
+      toast('设置保存失败：' + e.message, 'error');
     }
   }
 }
@@ -152,14 +156,14 @@ function onSettingsChanged() {
   const limit = $('set-recursive-limit');
   if (!limit.validity.valid) {
     limit.value = limit.defaultValue;
-    toast('内层压缩包数量需为 ' + limit.min + ' 到 ' + limit.max + ' 之间的整数，已恢复原值', 'warning');
+    toast('内层包数量请输入 ' + limit.min + '–' + limit.max + ' 的整数，已恢复原值', 'warning');
     return;
   }
   // 在事件发生时读取表单，避免等待上一次请求时把尚未输完的数字一并提交。
   const budget = $('set-nested-budget');
   if (!budget.validity.valid) {
     budget.value = budget.defaultValue;
-    toast('累计展开上限应为 0–1048576 MiB 的整数，已恢复原值', 'warning');
+    toast('解压总大小请输入 0–1048576 的整数，已恢复原值', 'warning');
     return;
   }
   budget.defaultValue = budget.value;

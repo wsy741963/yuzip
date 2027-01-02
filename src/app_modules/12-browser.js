@@ -327,7 +327,7 @@ async function renderBrowser(path, offset=0, query='') {
       // 分页失败保留已加载行与勾选态，仅恢复“加载更多”供重试
       const more = list.querySelector('.browse-next');
       if (more) { more.disabled = false; more.textContent = '重试加载'; }
-      toast('加载目录失败: ' + (err.message || '请重试'), 'error');
+      toast('加载目录失败：' + (err.message || '请重试'), 'error');
     }
   } finally {
     if (browseGuard.isCurrent(seq)) $('browse-list').setAttribute('aria-busy', 'false');
@@ -402,7 +402,7 @@ $('browse-ok').onclick = async () => {
     }
     closeBrowseModal();
   } catch (e) {
-    toast('路径确认失败: ' + e.message, 'error');
+    toast('路径确认失败：' + e.message, 'error');
   } finally {
     browseSubmitting = false;
     if (seq === browseModalSeq) {

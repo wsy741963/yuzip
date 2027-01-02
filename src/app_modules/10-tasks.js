@@ -16,13 +16,13 @@ function handleActiveJobPrompt(j) {
       id: j.id, promptId: prompt.id, password: pwd, passwordEncoding: encoding || ''
     }).catch(e => {
       promptedJobPrompts.delete(prompt.id);
-      toast('提交压缩包密码失败: ' + e.message);
+      toast('提交压缩包密码失败：' + e.message, 'error');
     });
   }, 'extract', () => {
     api('/api/job-password', 'POST', { id: j.id, promptId: prompt.id, action: 'skip' })
       .catch(e => {
         promptedJobPrompts.delete(prompt.id);
-        toast('跳过压缩包失败: ' + e.message);
+        toast('跳过压缩包失败：' + e.message, 'error');
       });
   });
 }
@@ -46,8 +46,8 @@ function describe(j) {
   if (j.cancelled) return '已停止';
   if (j.confirmResolved === 'continued') return '已确认继续解压，任务已重新提交';
   if (j.confirmResolved === 'cancelled') return '已取消解压';
-  if (j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') return j.error || '体积超限，等待确认';
-  if (j.done && !j.ok) return '失败: ' + (j.error || (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '未知错误'));
+  if (j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') return formatUiMessage(j.error) || '体积超限，等待确认';
+  if (j.done && !j.ok) return '失败：' + (j.error ? formatUiMessage(j.error) : (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '未知错误'));
   if (r.dest) {
     const enc = r.filenameEncoding ? `，文件名按 ${r.filenameEncoding.toUpperCase()} 还原` : '';
     const main = `已解压 ${r.files != null ? r.files + ' 个文件' : '内容'}到 ${r.dest}${enc}`;
@@ -117,7 +117,7 @@ function renderNestedDetails(row, j) {
         renderNestedDetails(row, r.job);
         const details = row.querySelector('.nested-details');
         if (details) details.open = true;
-      } catch (e) { btn.disabled = false; btn.textContent = '重新加载内层明细'; toast('读取内层明细失败: ' + e.message, 'error'); }
+      } catch (e) { btn.disabled = false; btn.textContent = '重新加载内层明细'; toast('读取内层明细失败：' + e.message, 'error'); }
     };
     row.querySelector('.task-detail').after(btn);
     return;
@@ -151,7 +151,7 @@ function renderNestedDetails(row, j) {
           startMonitor();
         } catch (e) {
           retry.disabled = false;
-          toast('无法重试 ' + e.message, 'error');
+          toast('重试失败：' + e.message, 'error');
         }
       };
       line.appendChild(retry);
@@ -182,7 +182,7 @@ const TASK_ACTIONS = {
         startMonitor();
         await refreshTasks();
       } catch (e) {
-        toast('重试失败: ' + e.message, 'error');
+        toast('重试失败：' + e.message, 'error');
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -201,7 +201,7 @@ const TASK_ACTIONS = {
           const r = await api('/api/cancel', 'POST', { id: j.id });
           toast(r && r.cancelled ? '已请求停止' : '任务不存在或已结束', r && r.cancelled ? 'success' : 'info');
           await refreshTasks();
-        } catch (e) { toast('停止失败: ' + e.message, 'error'); }
+        } catch (e) { toast('停止失败：' + e.message, 'error'); }
         finally {
           stopping = false;
           if (btn) { btn.disabled = false; btn.textContent = '停止任务'; }
@@ -226,7 +226,7 @@ const TASK_ACTIONS = {
         toast(r && r.removed ? '记录已删除' : '已请求停止，任务结束后自动移除记录', 'success');
         await refreshTasks();
       } catch (e) {
-        toast('删除失败: ' + e.message, 'error');
+        toast('删除失败：' + e.message, 'error');
       } finally {
         if (btn) btn.disabled = false;
       }
@@ -344,11 +344,11 @@ function taskRow(j, expanded) {
     } catch (e) {  }
     if (!text) {
       const pre = row.querySelector('.task-console');
-      text = (pre ? pre.textContent : '') || j.error || '';
+      text = (pre ? pre.textContent : '') || formatUiMessage(j.error || '');
     }
     if (text === '暂无输出') text = '';
     if (!text) { toast('暂无可复制的输出'); return; }
-    copyText(text).then(() => toast('输出已复制')).catch(() => toast('复制失败，请长按输出内容手动复制'));
+    copyText(text).then(() => toast('输出已复制', 'success')).catch(() => toast('复制失败：请长按输出内容手动复制', 'error'));
   };
   actions.appendChild(copy);
   if (j.done && j.needPassword && !j.ok) actions.appendChild(makeTaskAction('retry', j));
@@ -361,7 +361,7 @@ function taskRow(j, expanded) {
       if (first.disabled) return;
       first.disabled = true;
       try { const r = await api('/api/prioritize','POST',{id:j.id}); toast(r.moved ? '已移至队首' : '任务已启动', 'success'); await refreshTasks(); }
-      catch(e) { toast('调整顺序失败: ' + e.message, 'error'); }
+      catch(e) { toast('调整顺序失败：' + e.message, 'error'); }
       finally { first.disabled = false; }
     };
     actions.appendChild(first);
@@ -452,7 +452,7 @@ async function loadTaskLog(row, id) {
   } catch (e) {
     if (taskLogSeq.get(row) === seq && now - (taskLogErrorAt.get(row) || 0) > 10000) {
       taskLogErrorAt.set(row, now);
-      toast('读取任务输出失败: ' + e.message, 'warning');
+      toast('读取任务输出失败：' + e.message, 'error');
     }
   } finally {
     if (taskLogSeq.get(row) === seq) delete row.dataset.loading;
@@ -522,7 +522,7 @@ function drawTaskList(list, jobs) {
             catch { failed++; }
           }
           stop.disabled = false;
-          if (failed) toast(failed + ' 个任务停止失败，请检查任务状态');
+          if (failed) toast('批量停止失败：' + failed + ' 个任务未停止，请检查任务状态', 'error');
           refreshTasks(true);
         };
         place(stop,stopKey);
@@ -641,7 +641,7 @@ async function runRefreshTasks() {
           // 仅当缓存密码属于本任务包才清，否则会清空用户另一个包的密码
           const taskPath = j.path || '';
           if (!sessionPasswordPath || sessionPasswordPath === taskPath) clearSessionPassword();
-          askPassword(j.error || '重新输入该任务的密码', (pwd, encoding) => {
+          askPassword(formatUiMessage(j.error) || '重新输入该任务的密码', (pwd, encoding) => {
             submitRetryPassword(j.id, pwd, encoding);
           }, passwordModeForEndpoint(j.kind));
         } else if (j.needConfirm && !j.ok && j.errorCode !== 'unsafe_archive') {
@@ -652,7 +652,7 @@ async function runRefreshTasks() {
           rememberJob(j.id);
         } else {
           rememberJob(j.id);
-          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败: ' + (j.error || (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : ''))));
+          toast(j.ok ? '任务' + jobStatus(j).text + ' · ' + (j.title || j.kind) : (j.cancelled ? '任务已停止' : '任务失败：' + (j.error ? formatUiMessage(j.error) : (j.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '未知错误'))), j.ok ? 'success' : j.cancelled ? 'info' : 'error');
         }
       }
     }
@@ -685,7 +685,7 @@ async function submitRetryPassword(id, pwd, encoding) {
     startMonitor();
     return r;
   } catch (e) {
-    toast('重新提交密码失败: ' + e.message);
+    toast('重新提交密码失败：' + e.message, 'error');
     refreshTasks();
     return null;
   }
@@ -708,7 +708,7 @@ async function resolveSizeConfirm(id, action) {
     refreshTasks(true);
     if (action === 'cancelled') toast('已取消解压');
   } catch (e) {
-    toast('处理失败: ' + e.message);
+    toast('处理失败：' + e.message, 'error');
   }
 }
 function showSizeConfirm(id, message) {
@@ -871,7 +871,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
       return null;
     }
     clearClientRequestId(submitReq.key);
-    toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')), 'error');
+    toast('启动失败：' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')), 'error');
     return null;
   }
 }

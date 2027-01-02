@@ -228,20 +228,23 @@ def _settings_ui_autosave_contract():
     positions = [panel.index('id="%s"' % i) for i in ordered]
     assert positions == sorted(positions), positions
     assert panel.index('id="set-recursive"') < positions[0]
-    # 解压页本次选项：新增项与设置项默认值解耦，可单独调整
+    # 内层解压与原包删除统一由设置页「清理与嵌套」承担，解压页不再保留临时覆盖控件
     extract_panel = html.split('id="panel-extract"', 1)[1].split('id="panel-create"', 1)[0]
-    once_ids = ("once-clean", "once-protect-resources", "once-pair-volumes", "once-hidden", "once-carriers")
-    once_pos = [extract_panel.index('id="%s"' % i) for i in once_ids]
-    assert once_pos == sorted(once_pos), once_pos
+    for removed in ("once-recursive", "once-nested", "once-keep", "once-clean",
+                    "once-protect-resources", "once-pair-volumes", "limit-summary", "delete-warning"):
+        assert removed not in extract_panel, removed
+    assert 'id="once-' not in html
     archive_js = open(os.path.join(ROOT_SRC, "app_modules", "11-archive.js"), encoding="utf-8").read()
     workspace_js = open(os.path.join(ROOT_SRC, "app_modules", "12-workspace.js"), encoding="utf-8").read()
-    assert "protectResources: $('once-protect-resources').checked" in archive_js
-    assert "pairVolumes: $('once-pair-volumes').checked" in archive_js
-    assert "onceEdited.has('once-protect-resources')" in workspace_js
-    assert "onceEdited.has('once-pair-volumes')" in workspace_js
-    assert "识别并解压隐藏压缩包（较慢）" in extract_panel
-    assert "保留隐藏压缩包载体" in extract_panel
-    assert "once-keep').disabled = !s.deleteOriginal" not in workspace_js
+    listing_js = open(os.path.join(ROOT_SRC, "app_modules", "07-listing.js"), encoding="utf-8").read()
+    assert "function onceOptions" not in archive_js and "onceOptions" not in archive_js
+    assert "onceEdited" not in workspace_js and "resetOnceOptions" not in workspace_js
+    assert "resetOnceOptions" not in listing_js
+    for primary_id in ("set-auto-start", "set-auto-password", "set-delete-original", "set-recursive"):
+        assert re.search(r'<label class="check switch"><input[^>]*id="%s"' % primary_id, html), primary_id
+    for sub_id in ("set-cleanup-nested", "set-protect-resources"):
+        assert re.search(r'<label class="check"><input[^>]*id="%s"' % sub_id, html), sub_id
+        assert not re.search(r'<label class="[^"]*\bswitch\b[^"]*"><input[^>]*id="%s"' % sub_id, html), sub_id
     assert "ensureExtractAccess([path], dest, false)" not in workspace_js
     assert "ensureAccess({files:[path]})" in workspace_js
     css = open(os.path.join(ROOT_SRC, "style.css"), encoding="utf-8").read()
@@ -250,8 +253,7 @@ def _settings_ui_autosave_contract():
     for el_id in ("set-auto-password", "set-auto-password-cache", "set-auto-password-cache-ttl",
                   "set-auto-start", "set-recursive", "set-protect-resources", "set-pair-volumes",
                   "set-hidden-archives", "set-recursive-depth", "set-recursive-limit",
-                  "set-cleanup-nested", "set-keep-carriers", "set-delete-original",
-                  "once-protect-resources", "once-pair-volumes"):
+                  "set-cleanup-nested", "set-keep-carriers", "set-delete-original"):
         assert ('id="%s"' % el_id) in html, el_id
     feat = open(os.path.join(ROOT_SRC, "app_modules", "06b-features.js"), encoding="utf-8").read()
     assert "addEventListener('change', onSettingsChanged)" in feat

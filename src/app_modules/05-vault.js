@@ -20,7 +20,7 @@ function loadVault(quiet = false) {
   }).catch((e) => {
     if (!vaultGuard.isCurrent(seq)) return;
     vaultLoaded = false;
-    if (promise.reportError || !quiet) toast('密码库读取失败: ' + e.message);
+    if (promise.reportError || !quiet) toast('密码库读取失败：' + e.message, 'error');
   }).finally(() => {
     if (vaultGuard.isCurrent(seq)) vaultPromise = null;
   });
@@ -80,7 +80,7 @@ function renderVault() {
         eye.setAttribute('aria-pressed', 'true');
         revealTimer = setTimeout(hidePassword, 15000);
       } catch (e) {
-        if (token === revealToken) toast('读取密码失败: ' + e.message, 'error');
+        if (token === revealToken) toast('读取密码失败：' + e.message, 'error');
       } finally {
         // 单个眼睛按钮在请求期间禁用，不会并发新请求；切页/遮罩打断后也要复位按钮。
         eye.disabled = false;
@@ -95,7 +95,7 @@ function renderVault() {
     del.className = 'ghost danger'; del.textContent = '删除'; del.title = '删除';
     del.onclick = () => showConfirm('删除「' + name.textContent + '」？删除后不可恢复。', async () => {
       try { await api('/api/vault', 'POST', { action: 'delete', id: v.id }); await reloadVault(); toast('已删除', 'success'); }
-      catch (e) { toast('删除失败: ' + e.message, 'error'); }
+      catch (e) { toast('删除失败：' + e.message, 'error'); }
     }, { title: '删除密码', action: '删除', danger: true });
     const main = document.createElement('div');
     main.className = 'vault-main';
@@ -137,7 +137,7 @@ async function savePassword(password, label, encoding = '') {
     await reloadVault();
     return r;
   } catch (e) {
-    toast('保存密码失败: ' + e.message, 'error');
+    toast('保存密码失败：' + e.message, 'error');
     return null;
   }
 }
@@ -156,7 +156,7 @@ async function openVaultEdit(v, trigger) {
     $('vault-edit-label').value = v.label || '';
     syncPasswordVisibility($('vault-edit-pass'), $('vault-edit-pass-show'), false);
     openModal('vault-edit-modal', '#vault-edit-pass');
-  } catch (e) { toast('读取密码失败: ' + e.message, 'error'); }
+  } catch (e) { toast('读取密码失败：' + e.message, 'error'); }
   finally {
     if (trigger?.isConnected !== false && trigger) {
       trigger.disabled = false;
@@ -188,7 +188,7 @@ $('vault-edit-save').onclick = async () => {
     closeVaultEdit();
     await reloadVault();
     toast('已修改', 'success');
-  } catch (e) { toast('修改失败: ' + e.message, 'error'); }
+  } catch (e) { toast('修改失败：' + e.message, 'error'); }
   finally {
     vaultEditSaving = false;
     $('vault-edit-save').disabled = false;
@@ -292,7 +292,7 @@ async function vaultBackup(file) {
       setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
       toast('密码库备份已导出', 'success');
     }
-  } catch(e) { toast('备份操作失败，请核对密码和文件。' + e.message, 'error'); }
+  } catch(e) { toast('备份失败：' + e.message, 'error'); }
   finally {
     vaultBackupBusy = false;
     exportBtn.disabled = false; importBtn.disabled = false;

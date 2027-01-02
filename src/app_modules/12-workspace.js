@@ -11,37 +11,6 @@ function updateDestination() {
   $('target-preview').textContent = !src && !batch ? '' : batch ? '预计输出：分别按包名或顶层文件夹输出到 ' + (home || '各压缩包所在目录') :
     '预计输出：' + (listing?.outputRoot || name ? (home.replace(/\/$/, '') + '/' + (listing?.outputRoot || name)) : home);
   $('overwrite-warning').hidden = $('policy').value !== 'overwrite';
-  $('delete-warning').hidden = $('once-keep').checked;
-  $('once-nested').hidden = !$('once-recursive').checked;
-  $('once-nested').querySelector('summary').textContent = '嵌套选项 · ' +
-    ($('once-clean').checked ? '删除中间包' : '保留中间包') +
-    ($('once-protect-resources').checked ? ' · 跳过资源目录' : '') +
-    ($('once-pair-volumes').checked ? ' · 配对分卷' : '') +
-    ($('once-hidden').checked ? ' · 识别隐藏包' : '');
-  $('once-carriers').parentElement.hidden = !$('once-hidden').checked;
-  $('once-carriers').disabled = !$('once-hidden').checked || !$('once-clean').checked;
-}
-const onceEdited = new Set();
-for (const id of ['once-recursive','once-clean','once-protect-resources','once-pair-volumes',
-  'once-hidden','once-carriers','once-keep']) {
-  $(id).addEventListener('change', () => onceEdited.add(id));
-}
-function resetOnceOptions(preserve = false) {
-  if (!preserve) onceEdited.clear();
-  const s = currentSettings();
-  $('once-recursive').dataset.ready = 'yes';
-  if (!onceEdited.has('once-recursive')) $('once-recursive').checked = s.recursiveExtract;
-  if (!onceEdited.has('once-clean')) $('once-clean').checked = s.cleanupNested;
-  if (!onceEdited.has('once-protect-resources')) $('once-protect-resources').checked = s.protectResources;
-  if (!onceEdited.has('once-pair-volumes')) $('once-pair-volumes').checked = s.pairVolumes;
-  if (!onceEdited.has('once-hidden')) $('once-hidden').checked = s.detectHiddenArchives;
-  if (!onceEdited.has('once-carriers')) $('once-carriers').checked = s.keepHiddenCarriers;
-  if (!onceEdited.has('once-keep')) $('once-keep').checked = !s.deleteOriginal;
-  $('once-keep').disabled = false;
-  $('once-keep').title = '';
-  $('limit-summary').textContent = '最多 ' + s.recursiveDepth + ' 层 · ' + s.recursiveLimit + ' 个内层包 · ' +
-    (s.nestedBudgetMiB ? s.nestedBudgetMiB + ' MiB' : '无额外体积上限');
-  updateDestination();
 }
 $('source-toggle').onclick = () => {
   $('panel-extract').classList.toggle('compact-source');
@@ -90,7 +59,7 @@ function loadDefaults() {
           saveRetry(key);
         } catch (e) {
           if (el.value === value) saveRetry(key,label,() => { el.value = value; el.dispatchEvent(new Event('change')); });
-          toast('保存失败 ' + e.message, 'error');
+          toast('保存失败：' + e.message, 'error');
         }
       });
     };

@@ -61,7 +61,6 @@
   --lh-relaxed:1.6;
   --ls-tight:-.01em;
   /* 间距（4px 栅格） */
-  --sp-1:4px;
   --sp-2:8px;
   --sp-3:12px;
   --sp-4:16px;
@@ -301,6 +300,7 @@ input[type=text],input[type=number]{flex:1;min-width:180px}
 #volume-custom select{min-width:64px;width:auto}
 input::placeholder,textarea::placeholder{color:var(--text-placeholder);opacity:1}
 input[type=checkbox]{width:16px;height:16px;flex:none;cursor:pointer;accent-color:var(--primary)}
+input[type=checkbox]:disabled{cursor:not-allowed;opacity:.55}
 select option{color:var(--text-main);background:var(--bg-card)}
 
 .field-error{margin:4px 0 0;font-size:var(--fs-xs);line-height:1.45;color:var(--danger);width:100%;overflow-wrap:anywhere}
@@ -317,9 +317,8 @@ label.inline{align-self:end}
 label.inline-field{flex-direction:row;align-items:center;gap:var(--sp-2);white-space:nowrap;color:var(--text-sub)}
 label.inline-field select{min-width:88px}
 #codepage{min-width:212px}
-.pw-picker button{font-size:var(--fs-base)}
-.pw-picker button.is-set,.ex-pwd button.is-set{border-color:var(--primary);color:var(--text-link);background:var(--primary-soft)}
-.ex-pwd,.pw-picker{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+button.is-set{border-color:var(--primary);color:var(--text-link);background:var(--primary-soft)}
+.pw-picker{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
 
 .pwd-field{position:relative;display:block}
 .pwd-field input[type=password],.pwd-field input[type=text]{width:100%;padding-right:48px}
@@ -343,7 +342,7 @@ label.inline-field select{min-width:88px}
 .vault-enc{font-size:var(--fs-xs);line-height:1.5;padding:2px 6px;border:1px solid var(--border);border-radius:var(--r-xs);color:var(--text-sub)}
 .ar-divider{grid-column:1/-1;width:100%;height:0;margin:0;border:0;border-top:1px solid var(--border)}
 
-/* 按钮：默认 / 悬停 / 按下 / 禁用 / 加载 */
+/* 按钮：默认 / 悬停 / 按下 / 禁用 */
 button{
   min-height:var(--control-h);border:1px solid var(--border-strong);background:var(--bg-card);
   border-radius:var(--r-sm);padding:6px 12px;font-size:var(--fs-base);line-height:1.35;
@@ -376,13 +375,7 @@ button.danger:not(:disabled):active{background:var(--danger-soft);border-color:v
 .primary-danger:not(:disabled):hover{background:var(--danger-btn-hover);border-color:var(--danger-btn-hover);color:var(--primary-ink);box-shadow:var(--shadow-xs)}
 .primary-danger:not(:disabled):active{background:var(--danger-btn-hover);border-color:var(--danger-btn-hover);color:var(--primary-ink)}
 .primary-danger:disabled{background:var(--bg-hover);border-color:var(--border);color:var(--text-sub);box-shadow:none}
-button.is-loading,[aria-busy="true"]{cursor:progress}
-button.is-loading{display:inline-flex;align-items:center;justify-content:center;gap:6px;pointer-events:none}
-button.is-loading[hidden]{display:none}
-button.is-loading::before{
-  content:"";flex:none;width:12px;height:12px;border:2px solid currentColor;border-right-color:transparent;
-  border-radius:50%;opacity:.85;animation:spin .7s linear infinite;
-}
+[aria-busy="true"]{cursor:progress}
 /* 列表加载中：不改变尺寸，仅顶部细线与进行中光标 */
 .filelist[aria-busy="true"],.browse-list[aria-busy="true"]{box-shadow:inset 0 2px 0 0 var(--primary)}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -411,7 +404,6 @@ button.is-loading::before{
 .hint.warn button{margin-left:6px;vertical-align:middle}
 .action-bar{margin-top:16px;padding-top:16px;border-top:1px solid var(--border)}
 .action-fields{display:flex;flex-direction:column;gap:12px}
-.action-fields-main,.action-fields-more{display:contents}
 .action-options{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
 #list-card.batch-mode .list-tools,#list-card.batch-mode .filelist,
 #list-card.batch-mode .tree-tools,#list-card.batch-mode #fallback-note{display:none}
@@ -707,26 +699,26 @@ div.browse-item{cursor:pointer}
 .fold::after{content:"";width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(45deg);margin-top:-3px;transition:transform var(--dur-base) var(--ease)}
 .fold[aria-expanded="false"]::after{transform:rotate(-45deg);margin-top:-3px}
 .fold::before{content:"";position:absolute;inset:-8px}
-.settings-list .check,#once-nested .check{min-height:36px}
+.settings-list .check{min-height:36px}
 
-/* 开关：设置页复选框与 .switch 共用滑块视觉，仍是原生 checkbox */
+/* 开关：一级开关滑块；二级子项用原生方框复选 */
 .switch{flex-direction:row;align-items:center;justify-content:flex-start;min-height:36px;color:var(--text-main);font-weight:var(--fw-medium);gap:10px}
-.switch input[type=checkbox],.settings-list input[type=checkbox]{
+.switch input[type=checkbox]{
   appearance:none;-webkit-appearance:none;width:38px;height:22px;border-radius:var(--r-pill);
   background:var(--switch-off);margin:0;padding:0;border:0;position:relative;flex:none;cursor:pointer;
   transition:background-color var(--dur-base) var(--ease),box-shadow var(--dur-base) var(--ease);
 }
-.switch input[type=checkbox]:after,.settings-list input[type=checkbox]:after{
+.switch input[type=checkbox]:after{
   content:"";position:absolute;top:3px;left:3px;display:block;background:var(--switch-knob);border-radius:50%;
   width:16px;height:16px;box-shadow:var(--shadow-knob);
   transition:transform var(--dur-base) var(--ease);
 }
-.switch input[type=checkbox]:checked,.settings-list input[type=checkbox]:checked{background:var(--primary)}
-.switch input[type=checkbox]:checked:after,.settings-list input[type=checkbox]:checked:after{transform:translateX(16px)}
-.switch input[type=checkbox]:disabled,.settings-list input[type=checkbox]:disabled{cursor:not-allowed;opacity:.55;background:var(--switch-off);box-shadow:none}
-.switch input[type=checkbox]:disabled:checked,.settings-list input[type=checkbox]:disabled:checked{background:var(--primary)}
-.switch input[type=checkbox]:hover:not(:disabled),.settings-list input[type=checkbox]:hover:not(:disabled){box-shadow:0 0 0 3px var(--primary-soft)}
-.switch input[type=checkbox]:focus-visible,.settings-list input[type=checkbox]:focus-visible{outline:2px solid var(--text-link);outline-offset:2px}
+.switch input[type=checkbox]:checked{background:var(--primary)}
+.switch input[type=checkbox]:checked:after{transform:translateX(16px)}
+.switch input[type=checkbox]:disabled{cursor:not-allowed;opacity:.55;background:var(--switch-off);box-shadow:none}
+.switch input[type=checkbox]:disabled:checked{background:var(--primary)}
+.switch input[type=checkbox]:hover:not(:disabled){box-shadow:0 0 0 3px var(--primary-soft)}
+.switch input[type=checkbox]:focus-visible{outline:2px solid var(--text-link);outline-offset:2px}
 
 /* 工作区布局 */
 .tree-tools,.list-tools,.run-bar,.ar-options{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
@@ -741,17 +733,11 @@ div.browse-item{cursor:pointer}
 #sel-count{flex:1;min-width:0;font-weight:var(--fw-medium);font-size:var(--fs-sm);color:var(--text-sub)}
 #target-preview,#pack-summary,.hint,.task-detail,.task-meta{overflow-wrap:anywhere}
 .action-options .grow,.action-fields label,.action-options .inline-field{width:100%;min-width:0}
-.action-fields label > select,.action-fields select{margin-top:0}
-#once-nested{display:block;padding:0 0 0 14px;border-left:2px solid var(--border)}
-#once-nested[hidden]{display:none}
-#once-nested summary{font-size:var(--fs-sm);min-height:36px;display:flex;align-items:center}
-#once-nested .check{margin-top:8px}
+.action-fields label > select,.action-fields select{width:100%;max-width:100%;min-width:0;margin-top:0}
 #list-card .action-bar .card-head{margin-bottom:12px}
 #source-toggle{font-size:var(--fs-sm);padding-inline:10px}
 #panel-tasks .task-console{overflow-wrap:anywhere}
 #precheck-cancel[hidden],.run-bar:has(#precheck-cancel:not([hidden])) #btn-extract{display:none}
-#btn-pick-src,#btn-pick-src-dir{background:var(--primary-soft);color:var(--text-link);border-color:transparent;font-weight:var(--fw-medium);box-shadow:none}
-#btn-pick-src:hover:not(:disabled),#btn-pick-src-dir:hover:not(:disabled){background:var(--bg-selected);border-color:transparent}
 
 /* 折叠与问号说明 */
 summary{cursor:pointer;color:var(--text-link);font-weight:var(--fw-medium)}
@@ -784,7 +770,7 @@ summary{cursor:pointer;color:var(--text-link);font-weight:var(--fw-medium)}
 .compact-source #extract-chips{min-width:0;flex:1}
 .compact-source .chip-name{max-width:100%;font-size:var(--fs-base);font-weight:var(--fw-semibold)}
 .compact-source .chip{flex-wrap:nowrap;max-width:100%;min-width:0}
-#target-preview,#limit-summary,#pack-summary{margin:0}
+#target-preview,#pack-summary{margin:0}
 
 /* 分页与保存重试 */
 #pages:not([hidden]),#save-retries:not([hidden]){display:flex;flex-wrap:wrap;align-items:center;gap:6px}
@@ -877,8 +863,6 @@ summary{cursor:pointer;color:var(--text-link);font-weight:var(--fw-medium)}
   #list-card:not(.batch-mode)>:not(.action-bar){grid-column:1;min-width:0}
   #list-card:not(.batch-mode)>.action-bar{grid-column:2;grid-row:1/7;position:sticky;top:104px;max-height:calc(100vh - 124px);overflow-y:auto;overscroll-behavior:contain;margin:0;padding:0 4px 4px 24px;border-top:0;border-left:1px solid var(--border)}
   #list-card.batch-mode .action-bar{margin-top:0;border:0}
-  #list-card.batch-mode .action-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 24px;align-items:start}
-  #list-card.batch-mode .action-fields-main,#list-card.batch-mode .action-fields-more{display:flex;flex-direction:column;gap:12px;min-width:0}
   .tree-tools{margin-top:6px}
   #panel-create:not([hidden]){display:grid;grid-template-columns:minmax(0,.87fr) minmax(0,1.13fr);align-items:start;gap:16px}
   #panel-create .grid{grid-template-columns:1fr 1fr}
@@ -924,7 +908,7 @@ summary{cursor:pointer;color:var(--text-link);font-weight:var(--fw-medium)}
   }
   select{padding-right:30px}
   label{font-size:var(--fs-sm)}
-  .switch,.settings-list .check,#once-nested .check{min-height:40px}
+  .switch,.settings-list .check{min-height:40px}
   label.inline-field{width:100%;flex-wrap:wrap;white-space:normal}
   label.inline-field select{flex:1 1 100%;min-width:0}
   .path-row input[type=text],.src-row input[type=text],.action-fields input[type=text]{flex:1 1 100%;min-width:0}

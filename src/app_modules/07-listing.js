@@ -24,7 +24,6 @@ function invalidateListing() {
   if (listing) { listing = null; renderListing(); }
   
   renderExtractChips();
-  if (typeof resetOnceOptions === 'function') resetOnceOptions();
 }
 
 
@@ -98,8 +97,8 @@ async function doList(password, passwordEncoding) {
       setOpenError(e.message + '。请选择压缩包文件。');
       return;
     }
-    toast('打开失败: ' + e.message, 'error');
-    setOpenError('打开失败: ' + e.message);
+    toast('打开失败：' + e.message, 'error');
+    setOpenError('打开失败：' + e.message);
   } finally {
     if (listGuard.isCurrent(seq)) {
       listingBusy = false;

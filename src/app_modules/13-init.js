@@ -108,7 +108,6 @@ async function initializeAccount(request) {
     if (error) throw Error(error);
     applyConfig(config);
     renderSettingsForm();
-    resetOnceOptions();
     loadDefaults();
     restoreFolds();
   } catch (error) {

@@ -515,7 +515,7 @@ test('startJob 超时/断网提示先到任务页确认并刷新，HTTP 业务�
   assert.equal(await app.startJob('/api/extract', { path: '/a.zip' }, '解压'), null);
   assert.equal(posts, 3);
   assert.equal(toasts.at(-1).type, 'error');
-  assert.match(toasts.at(-1).msg, /启动失败: 磁盘空间不足/);
+  assert.match(toasts.at(-1).msg, /启动失败：磁盘空间不足/);
 
   // 明确 HTTP 504 带 status，按 HTTP 错误处理。
   app.api = async () => { posts++; const e = new Error('服务响应超时，请稍后重试'); e.status = 504; throw e; };
@@ -536,7 +536,7 @@ test('startJob 下游 onSubmitted 抛 TypeError/AbortError 不误判已入队，
     throw new TypeError('onSubmitted is not a function');
   }), null);
   assert.equal(toasts.at(-1).type, 'error');
-  assert.match(toasts.at(-1).msg, /启动失败: onSubmitted is not a function/);
+  assert.match(toasts.at(-1).msg, /启动失败：onSubmitted is not a function/);
   assert.equal(refreshCalls, 0);
 
   const abort = new Error('The operation was aborted');

@@ -1,11 +1,4 @@
 // —— 职责：解压/压缩表单、格式选项与卷预设 ——
-function onceOptions() {
-  if (!$('once-recursive').dataset.ready) return {};
-  return {recursiveExtract: $('once-recursive').checked, cleanupNested: $('once-clean').checked,
-    detectHiddenArchives: $('once-hidden').checked, keepHiddenCarriers: $('once-carriers').checked,
-    protectResources: $('once-protect-resources').checked, pairVolumes: $('once-pair-volumes').checked,
-    keepOriginal: $('once-keep').checked};
-}
 let extracting = false;
 let archiving = false;
 let openingArchive = false;
@@ -22,14 +15,14 @@ async function startExtractNow(automatic = false) {
   extracting = true;
   syncExtractMode();
   const dest = $('extract-dest').value.trim();
-  const options = onceOptions();
+  const deleteOriginal = !!currentSettings().deleteOriginal;
   try {
     if (cfg?.canRequestAccess) {
-      const remove = !options.keepOriginal && listing?.selectAll;
-      if (!await ensureExtractAccess([path], dest, remove)) return;
+      const removeOriginal = deleteOriginal && !!listing?.selectAll;
+      if (!await ensureExtractAccess([path], dest, removeOriginal)) return;
       if (extractSelection().length !== 1 || currentExtractPath() !== path || listing !== originalListing ||
-          dest !== $('extract-dest').value.trim() || options.keepOriginal !== onceOptions().keepOriginal) {
-        toast('来源或选项已变化，请重新提交'); return;
+          dest !== $('extract-dest').value.trim() || (!!currentSettings().deleteOriginal !== deleteOriginal)) {
+        toast('设置或来源已变化，请重新提交'); return;
       }
     }
     try {
@@ -55,7 +48,7 @@ async function startExtractNow(automatic = false) {
     const payload = {
       path, dest: dest || null,
       codepage: $('codepage').value, overwrite: $('policy').value === 'overwrite',
-      autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite', options,
+      autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite',
       threads: Number($('ex-threads').value), members,
       password: cached.password,
       passwordEncoding: cached.passwordEncoding
@@ -231,10 +224,9 @@ async function onBatchExtract() {
   batchExtracting = true; syncExtractMode();
   try {
     if (paths.length > 200) { toast('单批最多 200 个压缩包', 'warning'); return; }
-    const options = onceOptions();
+    const deleteOriginal = !!currentSettings().deleteOriginal;
     const dest = $('extract-dest').value.trim();
-    if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest,
-        !options.keepOriginal)) return;
+    if (cfg?.canRequestAccess && !await ensureExtractAccess(paths, dest, deleteOriginal)) return;
     const prePayload = {
       paths,
       dest: dest || null,
@@ -348,15 +340,15 @@ async function onBatchExtract() {
       setSessionPassword(password, encoding, paths[0]);
     }
     if (JSON.stringify(paths) !== JSON.stringify(extractSelection()) ||
-        dest !== $('extract-dest').value.trim() || options.keepOriginal !== onceOptions().keepOriginal) {
-      toast('来源已变化，请重新提交'); return;
+        dest !== $('extract-dest').value.trim() || (!!currentSettings().deleteOriginal !== deleteOriginal)) {
+      toast('设置或来源已变化，请重新提交'); return;
     }
     const batchPayload = {
       paths,
       dest: dest || null,
       codepage: $('codepage').value,
       password, passwordEncoding: encoding,
-      overwrite: $('policy').value === 'overwrite', autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite', options,
+      overwrite: $('policy').value === 'overwrite', autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite',
       threads: Number($('ex-threads').value)
     };
     const batchBody = Object.assign({}, batchPayload);
@@ -574,7 +566,7 @@ function syncArchiveFormatOptions(opts) {
 }
 function syncArchivePwdButton() {
   const btn = $('btn-archive-pwd');
-  btn.textContent = archivePwd ? '已设置（点此修改）' : '设置密码…';
+  btn.textContent = archivePwd ? '修改密码' : '设置密码';
   btn.classList.toggle('is-set', !!archivePwd);
 }
 $('btn-archive-pwd').onclick = () => {
@@ -586,8 +578,8 @@ $('btn-archive-pwd').onclick = () => {
     archivePwdEnc = (archivePwd && capabilities().passwordEncoding) ? (encoding || '') : '';
     syncArchivePwdButton();
     // 先给本次操作的反馈；随后回算分卷若另有提示，会覆盖成更紧急的那条
-    if (archivePwd) toast('压缩密码已设置');
-    else if (had) toast('已清除压缩密码');
+    if (archivePwd) toast('压缩密码已设置', 'success');
+    else if (had) toast('已清除压缩密码', 'success');
     // 设密码可能使分卷失效，立刻回算
     syncArchiveFormatOptions();
     packSummary();
@@ -684,7 +676,7 @@ $('btn-clear-tasks').onclick = async () => {
     const r = await api('/api/jobs/clear','POST',{ids});
     refreshTasks(); toast('已清除 ' + r.ids.length + ' 条记录', 'success');
   }
-  catch (e) { toast('清除失败: ' + e.message, 'error'); }
+  catch (e) { toast('清除失败：' + e.message, 'error'); }
   finally { clearingTasks = false; $('btn-clear-tasks').disabled = false; }
 };
 if ($('parallel-limit').dataset && !$('parallel-limit').dataset.confirmedValue)
@@ -705,7 +697,7 @@ $('parallel-limit').onchange = async () => {
     toast('并行任务数已设为 ' + n, 'success');
   } catch (e) {
     sel.value = oldValue;
-    toast('设置失败: ' + e.message, 'error');
+    toast('设置失败：' + e.message, 'error');
   } finally {
     parallelSaving = false;
     sel.disabled = cfg?.canSetParallel === false;

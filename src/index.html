@@ -141,8 +141,8 @@
         </div>
         <div class="path-row">
           <textarea id="open-path" rows="1" placeholder="粘贴压缩包路径，每行一项" aria-label="压缩包路径，每行一项" aria-describedby="path-hint"></textarea>
-          <button id="btn-pick" class="primary" type="button" title="选择压缩包">选择压缩包</button>
-          <button id="btn-list" class="ghost" type="button" disabled>打开</button>
+          <button id="btn-pick" class="ghost" type="button" title="选择压缩包">选择压缩包</button>
+          <button id="btn-list" class="primary" type="button" disabled>打开</button>
         </div>
         <p class="form-error" id="open-error" role="alert" hidden></p>
         <div class="chips" id="extract-chips"></div>
@@ -150,9 +150,7 @@
            <label class="inline-field" for="codepage">文件名编码
              <select id="codepage" title="仅旧版 ZIP 文件名乱码时需要调整"></select>
            </label>
-           <span class="ex-pwd">
-             <button id="btn-set-password" class="ghost" type="button" title="提前设置解压密码或选择密码库中的密码">设置密码…</button>
-           </span>
+           <button id="btn-set-password" class="ghost" type="button" title="提前设置解压密码或选择密码库中的密码">设置密码</button>
          </div>
       </section>
 
@@ -181,39 +179,26 @@
         </div>
         <div class="filelist" id="filelist" role="region" aria-label="包内文件列表" tabindex="0"></div>
 
-       <div class="action-bar">
-         <div class="card-head"><h2>解压选项</h2><small>线程与同名处理自动保存为默认，其余仅本次</small></div>
-         <div class="action-fields">
-           <div class="action-fields-main">
-             <div class="action-options">
-               <label class="inline-field" for="ex-threads">线程数
-                 <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>3</option><option>4</option><option>8</option><option>16</option></select>
-               </label>
-               <div class="grow field">
-                 <label for="extract-dest">输出目录</label>
-                 <span class="path-row">
-                   <input id="extract-dest" type="text" placeholder="留空则解压到压缩包所在目录">
-                   <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
-                 </span>
-               </div>
-             </div>
-             <p class="hint" id="target-preview"></p>
-             <label>遇到同名目录<select id="policy"><option value="rename">自动重命名整个文件夹</option><option value="skip">合并，跳过同名文件</option><option value="overwrite">合并，覆盖同名文件</option></select></label>
-             <p class="warn hint" id="overwrite-warning" hidden>将替换同名文件。<button class="ghost" id="preview-files">查看覆盖清单</button></p>
-           </div>
-           <div class="action-fields-more">
-             <label class="check switch"><input id="once-recursive" type="checkbox">解压内层压缩包</label>
-             <details id="once-nested"><summary>嵌套与清理选项</summary>
-               <label class="check"><input id="once-clean" type="checkbox">解压成功后删除中间包</label>
-               <label class="check"><input id="once-protect-resources" type="checkbox">跳过程序资源目录</label>
-               <label class="check"><input id="once-pair-volumes" type="checkbox">自动配对并解压分卷</label>
-               <label class="check"><input id="once-hidden" type="checkbox">识别并解压隐藏压缩包（较慢）</label>
-               <label class="check"><input id="once-carriers" type="checkbox">保留隐藏压缩包载体</label>
-               <p id="limit-summary" class="hint"></p>
-             </details>
-             <label class="check switch"><input id="once-keep" type="checkbox" checked>本次保留原包</label>
-             <p class="warn hint" id="delete-warning" hidden>全部成功后删除原包；选择性解压仍保留。</p>
-           </div>
+        <div class="action-bar">
+          <div class="card-head"><h2>解压选项</h2><small>线程与同名处理自动保存，其余仅本次</small></div>
+          <div class="action-fields">
+            <div class="field">
+              <label for="ex-threads">线程数</label>
+              <select id="ex-threads"><option value="0" selected>自动</option><option>1</option><option>2</option><option>3</option><option>4</option><option>8</option><option>16</option></select>
+            </div>
+            <div class="field">
+              <label for="extract-dest">输出目录</label>
+              <span class="path-row">
+                <input id="extract-dest" type="text" placeholder="留空则解压到压缩包所在目录">
+                <button id="btn-pick-dest" class="ghost" type="button" title="选择保存目录">浏览…</button>
+              </span>
+            </div>
+            <div class="field">
+              <label for="policy">遇到同名目录</label>
+              <select id="policy"><option value="rename">自动重命名整个文件夹</option><option value="skip">合并，跳过同名文件</option><option value="overwrite">合并，覆盖同名文件</option></select>
+            </div>
+            <p class="hint" id="target-preview"></p>
+            <p class="warn hint" id="overwrite-warning" hidden>将覆盖同名文件。<button class="ghost" id="preview-files" type="button">查看覆盖清单</button></p>
           </div>
           <div class="run-bar"><button id="precheck-cancel" class="ghost" hidden>取消预检</button><span id="sel-count" aria-live="polite"></span><button id="btn-extract" class="primary" disabled>解压全部</button></div>
         </div>
@@ -263,7 +248,7 @@
           <label for="archive-codepage" id="archive-codepage-wrap">文件名编码 <select id="archive-codepage"></select></label>
           </div></details>
           <span class="pw-picker">
-            <button id="btn-archive-pwd" class="ghost" type="button" title="提前设置压缩密码或选择密码库中的密码">设置密码…</button>
+            <button id="btn-archive-pwd" class="ghost" type="button" title="提前设置压缩密码或选择密码库中的密码">设置密码</button>
           </span>
           <div class="grow field">
             <label for="archive-out">输出文件</label>
@@ -314,13 +299,13 @@
         <div class="card-head">
           <div class="head-main"><h2 id="download-heading">下载联动</h2><span class="hint" id="download-summary"></span></div>
           <div class="path-row">
-            <button class="ghost" id="download-toggle" type="button" aria-expanded="true" aria-controls="download-body">收起</button>
+            <button class="ghost fold" id="download-toggle" type="button" aria-expanded="true" aria-controls="download-body">收起</button>
           </div>
         </div>
         <div id="download-body">
         <div class="hint-line">
           <p class="hint">自动解压下载完成的压缩包。</p>
-          <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>通过飞牛 AI Agent 接口查询下载记录；未填监控目录时监控所选下载器的全部下载，仅处理当前账号有读写权限的目录。「检测」只检查下载器连接，不会触发解压。多个监控同时命中同一压缩包时，由列表靠前的监控优先处理且只提交一次，可用「上移」「下移」调整优先级；同一账号的多个监控共享每个下载器的查询结果。</p></span></button>
+          <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>通过飞牛 AI Agent 接口读取下载记录，目录留空则监控全部下载（仍需有权限）。多个监控命中同一文件时，由排序最前的处理且只提交一次。</p></span></button>
         </div>
         <details id="download-limited" hidden>
           <summary id="download-available"></summary>
@@ -359,15 +344,15 @@
             <label class="check"><input type="checkbox" id="download-provider-baidu" data-dl-provider value="baidu"> 百度网盘</label>
           </fieldset>
           <div class="field"><label for="download-source">监控目录（可选）</label>
-            <div class="path-row"><input type="text" id="download-source" placeholder="留空则监控所选下载器的全部下载"><button class="ghost" id="download-pick-source">选择目录</button></div>
+            <div class="path-row"><input type="text" id="download-source" placeholder="留空则监控所选下载器的全部下载"><button class="ghost" id="download-pick-source" type="button">浏览…</button></div>
             <small id="download-source-status" role="status"></small>
-            <p class="hint" id="download-full-hint" hidden>未指定目录：监控全部下载，仅处理有权限的目录。</p>
+            <p class="hint" id="download-full-hint" hidden>仅处理当前账号有权限的目录。</p>
           </div>
           <div class="path-row">
             <label class="check"><input id="download-recursive" type="checkbox" checked> 包含所有子目录</label>
           </div>
           <div class="field"><label for="download-dest">输出目录（可选）</label>
-            <div class="path-row"><input type="text" id="download-dest" placeholder="留空则解压到各压缩包所在目录"><button class="ghost" id="download-pick-dest">选择目录</button></div>
+            <div class="path-row"><input type="text" id="download-dest" placeholder="留空则解压到各压缩包所在目录"><button class="ghost" id="download-pick-dest" type="button">浏览…</button></div>
             <small id="download-dest-status" role="status"></small>
           </div>
           <div class="field" id="download-seed-row">
@@ -440,7 +425,7 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>密码库</h2></div>
-          <small>仅当前账号可见，点「保存」加入密码库</small>
+          <small>仅当前账号可见</small>
         </div>
         <div class="vault-add">
           <span class="pwd-field has-two-actions vault-pass-field">
@@ -448,7 +433,7 @@
             <button id="vault-pass-show" class="pwd-clear pwd-show" type="button" title="显示密码" aria-label="显示密码" aria-pressed="false"><span>显示</span></button>
             <button id="vault-pass-clear" class="pwd-clear" type="button" title="清除密码" aria-label="清除密码" hidden><span>清除</span></button>
           </span>
-          <input id="vault-label" type="text" placeholder="备注（可选，留空按时间命名）" title="方便在密码弹窗里认出来；留空时按保存时间命名" aria-label="备注" maxlength="80">
+          <input id="vault-label" type="text" placeholder="备注（可选，留空按时间命名）" title="留空时按保存时间命名" aria-label="备注" maxlength="80">
           <button id="btn-vault-add" class="primary" type="button">保存</button>
         </div>
         <div class="tree-tools"><input type="search" placeholder="搜索密码备注" id="vault-search" aria-label="搜索密码备注"><small id="vault-count"></small>
@@ -467,10 +452,7 @@
           <button class="ghost" id="grant-shared" type="button" hidden>添加共享目录</button>
           <button class="ghost" id="grant-refresh" type="button">刷新</button>
         </div>
-        <div class="hint-line">
-          <p class="hint">文件可多选，文件夹每次选一个；共享目录由管理员管理。</p>
-          <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>单文件授权不列在这里；每个账号仍受自身文件权限限制。</p></span></button>
-        </div>
+        <p class="hint">单文件授权不显示在列表中；共享目录由管理员管理。</p>
         <p id="grant-status" class="hint" role="status"></p>
         <ul id="grant-list" aria-label="已授权目录"></ul>
       </section>
@@ -478,35 +460,34 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>自动解压与密码</h2></div>
-          <small id="save-state" role="status">修改后自动保存，不影响已提交任务</small>
+          <small id="save-state" role="status">修改后自动保存</small>
         </div>
         <div class="settings-list">
           <div class="check-row">
-            <label class="check"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动解压</label>
-            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>确认是压缩包并列出内容后直接开始解压；仅凭扩展名尝试打开时只显示预览。</p></span></button>
+            <label class="check switch"><input type="checkbox" id="set-auto-start" autocomplete="off"> 从文件管理器打开后自动解压</label>
+            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>列出压缩包内容后自动开始解压；仅凭后缀打开时只预览。</p></span></button>
           </div>
           <div class="check-row">
-            <label class="check"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
-            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>打开或解压加密压缩包时自动试密码：先试当前输入的密码，再试记住的密码和密码库；都不对再弹窗输入。密码库里的密码按各自保存的编码尝试，条目越多等待越久。</p></span></button>
+            <label class="check switch"><input type="checkbox" id="set-auto-password" autocomplete="off"> 自动尝试密码</label>
+            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>依次尝试当前密码、记住的密码和密码库；库中密码按各自编码尝试，条目多时较慢。</p></span></button>
           </div>
           <div id="auto-password-cache-options" hidden>
-            <label class="inline-field" for="set-password-order">密码库尝试顺序
-              <select id="set-password-order">
-                <option value="saved">按保存顺序</option><option value="recent">最近成功优先</option>
-                <option value="frequent">成功次数优先</option><option value="smart">智能排序</option>
-              </select>
-            </label>
-            <div class="hint-line">
-              <p class="hint">只决定自动尝试顺序，不改变列表显示顺序。</p>
-              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>选后三项时才会记录成功次数和最近成功时间；智能排序会综合两者。</p></span></button>
+            <div class="check-row">
+              <label class="inline-field" for="set-password-order">密码库尝试顺序
+                <select id="set-password-order">
+                  <option value="saved">按保存顺序</option><option value="recent">最近成功优先</option>
+                  <option value="frequent">成功次数优先</option><option value="smart">智能排序</option>
+                </select>
+              </label>
+              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>仅影响自动尝试顺序；后三项需记录成功次数或最近成功时间。</p></span></button>
             </div>
             <div class="check-row">
               <label class="check"><input type="checkbox" id="set-batch-password"> 同一批解压共用已验证密码</label>
-              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>一次批量解压的多个压缩包算同一批；其中一个包试出正确密码后，会优先给同批其他包尝试，这一批结束就清空。</p></span></button>
+              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>一次批量解压的多个压缩包算同一批；一个包试出密码后优先给同批其他包用，批次结束清空。</p></span></button>
             </div>
             <div class="check-row">
               <label class="check"><input type="checkbox" id="set-auto-password-cache" autocomplete="off"> 记住已验证的密码</label>
-              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>应用运行期间按压缩包记住验证成功的密码，下次打开或解压同一文件时优先尝试；关闭本项或「自动尝试密码」后立即清空。</p></span></button>
+              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>按文件记住验证成功的密码；关闭本项或「自动尝试密码」后立即清空。</p></span></button>
             </div>
             <label class="inline-field" for="set-auto-password-cache-ttl">记住多久
               <select id="set-auto-password-cache-ttl">
@@ -514,7 +495,6 @@
                 <option value="60">1 小时</option><option value="360">6 小时</option><option value="1440">24 小时</option>
               </select>
             </label>
-            <p class="hint">到期后不再自动带入，需要重新验证。</p>
           </div>
         </div>
       </section>
@@ -522,16 +502,16 @@
       <section class="card">
         <div class="card-head">
           <div class="head-main"><h2>清理与嵌套</h2></div>
-          <small>只处理外层压缩包里新解出的压缩包</small>
+          <small>仅处理外层解出的内层包</small>
         </div>
         <div class="settings-list">
           <div class="check-row">
-            <label class="check"><input type="checkbox" id="set-delete-original" autocomplete="off"> 全部解压成功后删除原压缩包</label>
-            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>原压缩包和里面所有内层包都完整解压成功才删除；开启分卷配对时需等配对完整成功，失败、取消、有跳过内容或只解出部分成员时保留。</p></span></button>
+            <label class="check switch"><input type="checkbox" id="set-delete-original" autocomplete="off"> 全部解压成功后删除原压缩包</label>
+            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>原包与内层包全部成功解出才删除；有失败、跳过或未解出的成员时保留。</p></span></button>
           </div>
           <div class="check-row">
-            <label class="check"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动解压内层压缩包</label>
-            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>压缩包里如果还套着 zip、7z、rar、tar 等压缩包，解出后继续自动解压；不会拆开 docx、xlsx、pptx、apk、jar 等文档或程序包。</p></span></button>
+            <label class="check switch"><input type="checkbox" id="set-recursive" autocomplete="off"> 自动解压内层压缩包</label>
+            <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>继续解压外层解出的 zip、7z、rar 等压缩包；跳过 docx、xlsx 等文档或程序包。</p></span></button>
           </div>
           <div id="recursive-options" hidden>
             <label class="inline-field" for="set-recursive-depth">最多解压层数
@@ -541,36 +521,36 @@
                 <option value="7">7 层</option><option value="8">8 层</option>
               </select>
             </label>
-            <p class="hint">默认 3 层，最多 8 层；最外层直接包含的算第 1 层。</p>
+            <p class="hint">默认 3 层；最外层直接包含的内层包算第 1 层。</p>
             <label class="inline-field" for="set-recursive-limit">最多解压内层包数
               <input type="number" id="set-recursive-limit" min="1" max="10000" step="1" value="200" required inputmode="numeric" autocomplete="off" aria-describedby="recursive-limit-hint">
             </label>
-            <p class="hint" id="recursive-limit-hint">每任务各层合计上限，默认 200 个，超出保留原样。</p>
+            <p class="hint" id="recursive-limit-hint">每任务合计上限，超出部分保留不解。</p>
             <label class="inline-field" for="set-nested-budget">解压总大小上限（MiB）
               <input type="number" id="set-nested-budget" value="0" min="0" max="1048576" step="1" required inputmode="numeric" autocomplete="off">
             </label>
-            <p class="hint">所有解出文件合计上限，0 不限；超出后保留未解完的压缩包。</p>
+            <p class="hint">0 为不限；超出后保留未解完的包。</p>
             <div class="check-row">
               <label class="check"><input type="checkbox" id="set-cleanup-nested" autocomplete="off"> 解压成功后删除中间压缩包</label>
-              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>这个压缩包及其所有内层包都成功解出后才删除；失败、跳过密码或超出上限时保留。</p></span></button>
+              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>内层包及其更深层都成功解出后才删除；失败、缺密码或超限时保留。</p></span></button>
             </div>
             <div class="check-row">
               <label class="check"><input type="checkbox" id="set-protect-resources"> 跳过程序资源目录</label>
-              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>解出的文件里有普通程序（EXE、DLL、macOS 应用等）时，该目录及子目录里的压缩包不再处理，其他目录照常解压。</p></span></button>
+              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>含程序文件（EXE、DLL 等）的目录及其子目录不再自动解压内层包。</p></span></button>
             </div>
             <div class="check-row">
               <label class="check"><input type="checkbox" id="set-pair-volumes"> 自动配对并解压分卷</label>
-              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>一批压缩包处理完后，自动把解出的 .001、.002 或 .part1.rar 等分卷拼成完整包再解压，需要额外暂存空间。开启「解压成功后删除中间压缩包」时，配对成功后原分卷也会自动删除；关闭时保留原分卷。</p></span></button>
+              <button class="help" type="button" aria-label="说明">?<span class="help-pop" role="tooltip"><p>批量完成后把解出的分卷拼成完整包再解压，需要暂存空间；开启删除中间包时，配对成功后原分卷也会自动删除。</p></span></button>
             </div>
             <div class="check-row">
               <label class="check"><input type="checkbox" id="set-hidden-archives" autocomplete="off" aria-describedby="hidden-archives-hint"> 识别并解压隐藏压缩包（较慢）</label>
             </div>
-            <p class="hint" id="hidden-archives-hint">按内容检查图片、视频、无后缀等文件是否藏着压缩包并解压，较慢。</p>
+            <p class="hint" id="hidden-archives-hint">按内容检查图片、视频、无后缀文件中是否含压缩包。</p>
             <div id="hidden-carrier-options" hidden>
               <div class="check-row">
                 <label class="check"><input type="checkbox" id="set-keep-carriers" autocomplete="off" aria-describedby="keep-carriers-hint"> 保留隐藏压缩包载体</label>
               </div>
-              <p class="hint" id="keep-carriers-hint">清理中间包时默认一起删除；勾选后保留原始图片、视频等文件。</p>
+              <p class="hint" id="keep-carriers-hint">删除中间包时同时保留原始图片、视频等载体文件。</p>
             </div>
           </div>
         </div>

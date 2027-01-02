@@ -94,11 +94,12 @@ async function readAuthorizations(revoke, shared) {
 
 function showGrantError(e) {
   if (!authorizationCancelled(e) && pickerCancelled(e)) return;
-  const message = grantUnavailable(e) ? grantHelp :
+  const raw = grantUnavailable(e) ? grantHelp :
     authorizationCancelled(e) ? authorizationFailure(e).message :
       e.msg || e.message || '未能完成授权，请刷新列表后重试';
+  const message = formatUiMessage(raw);
   $('grant-status').textContent = message;
-  if (/本次保留原包/.test(message)) showAlert('无法删除原始压缩包', message);
+  if (/本次保留原包/.test(raw)) showAlert('无法删除原始压缩包', message);
   else toast(message, authorizationCancelled(e) ? 'warning' : 'error');
 }
 

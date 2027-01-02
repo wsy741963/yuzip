@@ -766,7 +766,7 @@ const path = require('node:path');
     assert(await page.locator('#panel-settings > .settings-bar > #theme-toggle').count());
     // 自动尝试密码提示不再写死密码库按 UTF-8 尝试。
     assert.doesNotMatch(await page.textContent('#panel-settings'),/密码库里的密码按 UTF-8 尝试/);
-    assert.match(await page.textContent('#panel-settings'),/密码库里的密码按各自保存的编码尝试/);
+    assert.match(await page.textContent('#panel-settings'),/库中密码按各自编码尝试/);
     // 主按钮悬浮保持蓝底白字，不能变白。
     await page.hover('#btn-vault-add');
     const primaryHover = await page.locator('#btn-vault-add').evaluate(el => {
@@ -819,13 +819,26 @@ const path = require('node:path');
     await page.waitForSelector('.tree-row');
     assert(await page.locator('.tree-row').count() < 100);
     assert.equal(await page.inputValue('#archive-fmt'),'zip');
-    await page.check('#once-keep');
+    assert.equal(await page.locator('#list-card #once-recursive, #list-card #once-keep').count(),0);
     await page.click('#tab-settings');
     assert.equal(await page.locator('.card.folded').count(),0);
     await page.check('#set-auto-password');
-    await page.waitForFunction(() => document.querySelector('#save-state').textContent==='已保存');
+    await page.evaluate(() => {
+      const card = document.getElementById('set-recursive').closest('.card');
+      if (card.classList.contains('folded')) card.querySelector('.fold').click();
+    });
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/api/settings') && r.request().method() === 'POST'),
+      page.check('#set-recursive')
+    ]);
     await page.click('#tab-extract');
-    assert(await page.isChecked('#once-keep'));
+    await page.click('#tab-settings');
+    assert(await page.isChecked('#set-recursive'),'设置页内层解压开关跨页保持');
+    await Promise.all([
+      page.waitForResponse(r => r.url().endsWith('/api/settings') && r.request().method() === 'POST'),
+      page.uncheck('#set-recursive')
+    ]);
+    await page.click('#tab-extract');
     await page.uncheck('#sel-all');
     assert(await page.isDisabled('#btn-extract'));
     await page.check('#sel-all');
@@ -844,7 +857,7 @@ const path = require('node:path');
     await page.waitForSelector('#panel-tasks:not([hidden])');
     assert(await page.isHidden('#panel-extract'));
     assert.equal(await page.textContent('#tab-tasks').then(t => t.includes('任务')), true);
-    assert.equal(submitted.options.keepOriginal,true);
+    assert.equal(submitted.options,undefined);
     assert.deepEqual(submitted.selection,{id:'test-ref',ids:[29999],exclude:true});
     assert(!('members' in submitted));
     paged = true;
@@ -1079,16 +1092,24 @@ const path = require('node:path');
     await page.click('#btn-list');
     await page.waitForSelector('#btn-extract:enabled');
     assert(grants.has('/vol1/手输') && !files.has('/vol1/手输/in.zip'));
-    await page.check('#once-recursive');
-    await page.click('#once-nested summary');
-    assert(await page.isChecked('#once-protect-resources'));
-    assert(await page.isChecked('#once-pair-volumes'));
-    assert.match(await page.textContent('#once-nested summary'),/跳过资源目录.*配对分卷/);
-    await page.uncheck('#once-protect-resources');
-    await page.uncheck('#once-pair-volumes');
-    assert.doesNotMatch(await page.textContent('#once-nested summary'),/跳过资源目录|配对分卷/);
+    assert.equal(await page.locator('#list-card #once-recursive').count(),0);
+    const setGlobalOption = async (id, value) => {
+      await page.click('#tab-settings');
+      await page.evaluate(sel => {
+        const card = document.querySelector(sel).closest('.card');
+        if (card.classList.contains('folded')) card.querySelector('.fold').click();
+      }, '#'+id);
+      if (await page.isChecked('#'+id) !== value) {
+        await Promise.all([
+          page.waitForResponse(r => r.url().endsWith('/api/settings') && r.request().method() === 'POST'),
+          value ? page.check('#'+id) : page.uncheck('#'+id)
+        ]);
+      }
+      await page.click('#tab-extract');
+    };
+    await setGlobalOption('set-recursive', true);
+    await setGlobalOption('set-delete-original', true);
     await page.fill('#extract-dest','/vol1/指定输出');
-    if (await page.isChecked('#once-keep')) await page.uncheck('#once-keep');
     const before = deleteChecks;
     submitted = null;
     denyDelete = true;
@@ -1099,14 +1120,15 @@ const path = require('node:path');
     assert.equal(submitted,null);
     assert(grants.has('/vol1/指定输出') && grants.has('/vol1/手输'));
     await page.click('#alert-ok');
-    await page.check('#once-keep');
+    await setGlobalOption('set-delete-original', false);
     await Promise.all([page.waitForResponse('**/api/extract'), page.waitForResponse('**/api/jobs?**'),
       page.click('#btn-extract')]);
     assert.equal(deleteChecks,before + 1);
-    assert(submitted.options.keepOriginal);
-    assert.equal(submitted.options.recursiveExtract,true);
-    assert.equal(submitted.options.protectResources,false);
-    assert.equal(submitted.options.pairVolumes,false);
+    assert.equal(submitted.options,undefined);
+    assert(submitted.options === undefined || !('recursiveExtract' in submitted.options));
+    await setGlobalOption('set-recursive', false);
+    await setGlobalOption('set-delete-original', true);
+    denyDelete = false;
     // 压缩摘要回归：设压缩密码后 packSummary 必须走 capabilities()，不能抛 archiveCaps ReferenceError。
     await page.click('#tab-create');
     await page.selectOption('#archive-fmt','7z');
@@ -1126,8 +1148,8 @@ const path = require('node:path');
     console.log('PASS direct file and folder grants, manual input, old host, shared administration, revoke, per-task options and delete preflight');
     await page.click('#tab-tasks');
     const downloadIntro = await page.textContent('#download-body');
-    assert.match(downloadIntro, /多个监控同时命中同一压缩包时，由列表靠前的监控优先处理且只提交一次/);
-    assert.match(downloadIntro, /「检测」只检查下载器连接，不会触发解压/);
+    assert.match(downloadIntro, /多个监控命中同一文件时，由排序最前的处理且只提交一次/);
+    assert.match(downloadIntro, /通过飞牛 AI Agent 接口读取下载记录/);
     assert.doesNotMatch(downloadIntro, /约每.*秒|全量读取完成记录/);
     assert.equal(await page.locator('#download-refresh').count(),0);
     assert.equal(await page.isVisible('#download-body'),false,'未连接下载器时默认收起');
@@ -1221,7 +1243,7 @@ const path = require('node:path');
     assert.equal(await page.isChecked('#download-provider-baidu'),true);
     assert.equal(await page.isDisabled('#download-recursive'),true);
     assert.equal(await page.isVisible('#download-full-hint'),true);
-    assert.match(await page.innerText('#download-full-hint'),/全部下载.*仅处理有权限的目录/);
+    assert.match(await page.innerText('#download-full-hint'),/仅处理当前账号有权限的目录/);
     await page.evaluate(() => { window.noPickGrant = true; });
     await pick('#download-pick-source',['/vol1/收件']);
     assert.equal(asked.at(-1),'/vol1/收件');
@@ -1498,23 +1520,24 @@ const path = require('node:path');
     await page.click('#tab-extract');
     await page.fill('#open-path','/vol1/u/批量/一.zip\n/vol1/u/批量/二.zip');
     await page.waitForSelector('#list-card.batch-mode');
-    await page.check('#once-recursive');
-    await page.click('#once-nested summary');
+    assert.equal(await page.locator('#list-card [id^="once-"]').count(),0);
     const batchLayout = await page.evaluate(() => {
-      const rect = id => document.getElementById(id).getBoundingClientRect();
-      const recursive = document.getElementById('once-recursive').closest('label').getBoundingClientRect();
-      const nested = rect('once-nested'), keep = document.getElementById('once-keep').closest('label').getBoundingClientRect();
-      const policy = rect('policy');
-      return {recursive:[recursive.left,recursive.top,recursive.right,recursive.bottom],
-        nested:[nested.left,nested.top,nested.right,nested.bottom],
-        keep:[keep.left,keep.top,keep.right,keep.bottom], policyLeft:policy.left};
+      const boxes = ['ex-threads','extract-dest','policy'].map(id => {
+        const el = document.getElementById(id), r = el.getBoundingClientRect();
+        return {id, visible:!!(el.offsetWidth && el.offsetHeight), left:r.left, top:r.top, right:r.right, bottom:r.bottom};
+      });
+      return {boxes, overflow:document.documentElement.scrollWidth > innerWidth};
     });
-    assert(Math.abs(batchLayout.nested[0] - batchLayout.recursive[0]) < 2,'嵌套设置应与解压内层压缩包同列');
-    assert(batchLayout.nested[1] >= batchLayout.recursive[3] - 1,'嵌套设置应紧跟在解压内层压缩包下方');
-    assert(Math.abs(batchLayout.keep[0] - batchLayout.recursive[0]) < 2,'保留原包开关应与嵌套设置同列');
-    assert(batchLayout.keep[1] >= batchLayout.nested[3] - 1,'保留原包开关应在嵌套设置之后');
-    assert(batchLayout.policyLeft < batchLayout.recursive[0],'普通字段与嵌套开关应分列');
-    console.log('PASS first settings open stays stable and batch nested options stay grouped');
+    assert(batchLayout.boxes.every(b => b.visible),'批量模式下线程、输出目录、同名策略均应可见');
+    assert.equal(batchLayout.overflow,false,'批量模式下不应横向溢出');
+    for (let i = 0; i < batchLayout.boxes.length; i++) {
+      for (let j = i + 1; j < batchLayout.boxes.length; j++) {
+        const a = batchLayout.boxes[i], b = batchLayout.boxes[j];
+        assert(!(a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom),
+          a.id + ' 与 ' + b.id + ' 不应重叠');
+      }
+    }
+    console.log('PASS first settings open stays stable and batch extract options have no temporary toggles or overlap');
 
     // 首刷无 jobParams 也要提示待处理任务，等待批次收尾的外包不能提前记为完成。
     const pending = {id:'outer',kind:'extract',title:'外包',done:true,ok:true,clearable:false,state:'settling'};

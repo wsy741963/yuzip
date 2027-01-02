@@ -164,7 +164,7 @@ function onPwdEncodingChange() {
       catch (e) {
         if (seq === pwdSelectionSeq && pwdSelected === selected) {
           setPwdEncodingValue(selected.encoding);
-          toast('读取密码库条目失败: ' + e.message, 'error');
+          toast('读取密码库条目失败：' + e.message, 'error');
         }
         return;
       }
@@ -172,7 +172,7 @@ function onPwdEncodingChange() {
     if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
     if (!pwd) {
       setPwdEncodingValue(selected.encoding);
-      toast('读取密码库条目失败，请重新选择', 'error');
+      toast('读取密码库条目失败：请重新选择', 'error');
       return;
     }
     selected.password = pwd;
@@ -184,7 +184,7 @@ function onPwdEncodingChange() {
     } catch (e) {
       if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
       moveSelectedToManual(pwd);
-      toast('核对密码库失败，已改为手动输入: ' + e.message, 'error');
+      toast('核对密码库失败：' + e.message + '，已改为手动输入', 'error');
       return;
     }
     if (seq !== pwdSelectionSeq || pwdSelected !== selected) return;
@@ -202,7 +202,7 @@ function onPwdEncodingChange() {
   })().catch(e => {
     if (seq === pwdSelectionSeq && pwdSelected === selected) {
       setPwdEncodingValue(selected.encoding);
-      toast('切换密码编码失败: ' + e.message, 'error');
+      toast('切换密码编码失败：' + e.message, 'error');
     }
   });
   pwdEncodingResolve = task;

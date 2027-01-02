@@ -119,7 +119,7 @@ const server = http.createServer(async (req, res) => {
     assert.equal(current.searchParams.get('from'),'desktop');
     assert.equal(current.hash,'#open');
     assert.equal(jobs[0].path,path);
-    assert.equal(jobs[0].options.keepOriginal,true);
+    assert.equal(jobs[0].options,undefined);
     assert.equal(jobs[0].overwrite,false);
     // 错误不能降级为按默认设置执行，重试必须读取最新配置。后缀兜底只允许预览。
     failed = true;
