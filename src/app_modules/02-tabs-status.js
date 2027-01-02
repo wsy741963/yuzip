@@ -9,6 +9,9 @@ function showTab(name) {
     startupPath = null;
     clearAutoStartPending();
   }
+  if (changed && activeTab === 'tasks' && name !== 'tasks' && typeof clearDownloadPoll === 'function') {
+    clearDownloadPoll();
+  }
   activeTab = name;
   const tabs = allTabs();
   for (const t of tabs) {
@@ -27,7 +30,10 @@ function showTab(name) {
   if (!cfg) return;
   if (name === 'settings') { loadVault(); loadAuthorizations(); }
   else if (changed) maskVaultPasswords();
-  if (name === 'tasks') { startMonitor(); loadRecoveries(); refreshDownloads(); }
+  if (name === 'tasks') {
+    startMonitor(); loadRecoveries(); refreshDownloads();
+    if (typeof scheduleDownloadPoll === 'function') scheduleDownloadPoll();
+  }
   // 离开任务页后，monitorTick 在空闲时自行停止。
 }
 for (const t of document.querySelectorAll('.tab')) {

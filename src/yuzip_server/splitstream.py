@@ -12,10 +12,10 @@ import zipfile
 from . import config as _yz_config
 
 def _cached_prefix_offset(path, cache, cache_max, compute):
-    """按 (大小, mtime) 缓存前缀探测结果；并发同一路径只写一次。"""
+    """按 (大小, mtime, dev, ino, ctime) 缓存前缀探测结果；并发同一路径只写一次。"""
     try:
         st = os.stat(path)
-        key = (st.st_size, st.st_mtime_ns)
+        key = (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, st.st_ctime_ns)
         with _yz_config._CACHE_LOCK:
             found, hit = _yz_core._lru_get(cache, path)
             if found and hit[0] == key:

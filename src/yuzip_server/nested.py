@@ -291,6 +291,15 @@ def _nested_detail(job, stats, path, depth, state, reason="", retry=False):
     return item
 
 
+def _retry_result_details(result):
+    if not isinstance(result, dict):
+        raise ValueError("任务结果异常，无法重试")
+    details = result.get("nestedDetails")
+    if not isinstance(details, list) or any(not isinstance(item, dict) for item in details):
+        raise ValueError("内层包记录异常，无法重试")
+    return details
+
+
 def retry_nested(jid, token, uid):
     """独立重试保留的内层包，不复用旧任务密码或删原包设置。"""
     if not isinstance(jid, str) or not isinstance(token, str):
@@ -302,16 +311,19 @@ def retry_nested(jid, token, uid):
         identity = parent.get("_nested_retry", {}).get(token)
         if not identity:
             raise ValueError("重试项已过期或已提交")
+        _retry_result_details(parent.get("result"))
     path = identity[0]
     _validate_retry_file(identity, uid)
     with _yz_core.JOBS_LOCK:
+        # 校验在锁外耗时期间另一 token 可能已提交，必须基于锁内最新快照构造，且先校验再消费 token。
+        result = parent.get("result")
+        details = _retry_result_details(result)
         if not parent["_nested_retry"].pop(token, None):
             raise ValueError("该项已经提交")
         # 替换结果快照，避免刷新任务页后显示已使用的按钮。
-        result = parent["result"]
         parent["result"] = dict(result, nestedDetails=[
             dict(item, token=None) if item.get("token") == token else item
-            for item in result["nestedDetails"]])
+            for item in details])
     params = {"path": path, "uid": int(uid), "autoRename": True}
     new_id = _yz_jobs.new_job("extract", "重试 " + os.path.basename(path), uid, params)
     with _yz_core.JOBS_LOCK:

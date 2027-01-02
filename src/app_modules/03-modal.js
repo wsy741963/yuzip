@@ -56,17 +56,27 @@ function clearFieldError(input) {
 // 弹窗回调队列：同一时刻只处理一项，结束后再取下一项
 function createCallbackQueue(deliver) {
   const items = [];
+  const cooldownMs = 250;
   let busy = false;
   let finish = null;
   let current = null;
+  let pumpTimer = null;
+  let cooldownUntil = 0;
   function pump() {
     if (busy || !items.length) return;
+    // 关闭上一条后的短冷却内不弹出下一条，避免双击第二击落到新弹窗确认键上。
+    const wait = cooldownUntil - Date.now();
+    if (wait > 0) {
+      if (pumpTimer == null) pumpTimer = setTimeout(() => { pumpTimer = null; pump(); }, wait);
+      return;
+    }
     busy = true;
     const item = items.shift();
     current = item;
     finish = () => {
       if (!busy) return;
       busy = false;
+      cooldownUntil = Date.now() + cooldownMs;
       finish = null;
       current = null;
       pump();

@@ -563,7 +563,7 @@ def _submission_fingerprint(identity):
 
 def _queue_download(uid, rule, state, path, size, prefs, task_key, provider, expected_prefs=None):
     from . import http_server
-    dest = rule["dest"] or os.path.dirname(path)
+    dest = rule["dest"] or pathutil.default_dest_dir(path, uid)
     marker = _delivery_marker(task_key, path, size)
     if marker in state.get("delivered", ()):
         return False
@@ -593,7 +593,7 @@ def _queue_download(uid, rule, state, path, size, prefs, task_key, provider, exp
                          if isinstance(r, dict) and r.get("id") == rid), None) if rid is not None else None
             if live is None or not live.get("enabled"):
                 raise DownloadRuleChanged("监控规则已暂停或删除，本次未提交")
-            if ((live.get("dest") or os.path.dirname(path)) != dest
+            if ((live.get("dest") or pathutil.default_dest_dir(path, uid)) != dest
                     or provider not in (live.get("providers") or ())):
                 raise DownloadRuleChanged("监控规则保存目录或下载器已变更，本次未按旧设置提交")
             live_prefs = _effective_settings(live, uid)
@@ -1164,8 +1164,8 @@ def _history_preview(uid, state, rule):
                     continue
                 if not rule["source"] and not sources.within_roots(os.path.dirname(path), roots):
                     continue
-                dest = rule["dest"] or os.path.dirname(path)
                 try:
+                    dest = rule["dest"] or pathutil.default_dest_dir(path, uid)
                     identity = verify_download(path, dest, uid, size, False)
                 except (ValueError, OSError, RuntimeError):
                     continue

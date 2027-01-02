@@ -271,8 +271,13 @@ async function openTaskFolder(button, folder) {
   }
 }
 
+function clampProgress(value) {
+  return Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+}
+
 function taskRow(j, expanded) {
   const st = jobStatus(j);
+  const progress = clampProgress(j.progress);
   const row = document.createElement('div');
   row.className = 'task-row ' + st.cls + (expanded ? ' expanded' : '');
   row.dataset.id = j.id;
@@ -293,10 +298,10 @@ function taskRow(j, expanded) {
   bar.setAttribute('aria-label', (j.title || '任务') + ' 进度');
   bar.setAttribute('aria-valuemin', '0');
   bar.setAttribute('aria-valuemax', '100');
-  bar.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, Math.round(j.progress || 0)))));
+  bar.setAttribute('aria-valuenow', String(progress));
   const fill = document.createElement('div');
   fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
-  fill.style.width = (j.progress || 0) + '%';
+  fill.style.width = progress + '%';
   bar.appendChild(fill);
 
   const meta = document.createElement('div');
@@ -376,6 +381,7 @@ function taskRow(j, expanded) {
 // 只更新变化部分，保留展开态/滚动位/焦点
 function updateTaskRow(row, j) {
   const st = jobStatus(j);
+  const progress = clampProgress(j.progress);
   row.className = 'task-row ' + st.cls + (row.classList.contains('expanded') ? ' expanded' : '');
   const status = row.querySelector('.task-status');
   if (status && (status.className !== 'task-status ' + st.cls || status.textContent !== st.text)) {
@@ -384,10 +390,10 @@ function updateTaskRow(row, j) {
   const fill = row.querySelector('.task-fill');
   if (fill) {
     fill.className = 'task-fill' + (j.cancelled ? ' cancelled' : '');
-    fill.style.width = (j.progress || 0) + '%';
+    fill.style.width = progress + '%';
   }
   const progressBar = row.querySelector('.progress');
-  if (progressBar?.setAttribute) progressBar.setAttribute('aria-valuenow', String(Math.max(0, Math.min(100, Math.round(j.progress || 0)))));
+  if (progressBar?.setAttribute) progressBar.setAttribute('aria-valuenow', String(progress));
   const meta = row.querySelector('.task-meta');
   if (meta) {
     const t = taskMetaText(j);
@@ -780,9 +786,66 @@ function startMonitor(skipRefresh) {
   scheduleMonitor(monitorDelay);
 }
 
+// —— 提交幂等键：仅内存保存“结果未知”的提交，超时/断网重试同 payload 时复用，成功后清理 ——
+const SUBMIT_ID_TTL_MS = 10 * 60 * 1000;
+const SUBMIT_ID_MAX = 128;
+const pendingSubmitIds = new Map();
+
+function stableSubmitText(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value === undefined ? null : value);
+  }
+  if (Array.isArray(value)) return '[' + value.map(stableSubmitText).join(',') + ']';
+  return '{' + Object.keys(value).filter(k => value[k] !== undefined).sort()
+    .map(k => JSON.stringify(k) + ':' + stableSubmitText(value[k])).join(',') + '}';
+}
+
+// 只把指纹放入内存键，避免密码等 payload 原文滞留在键里。
+function submitPayloadFingerprint(value) {
+  const text = stableSubmitText(value);
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16) + h2.toString(16);
+}
+
+function newClientRequestId() {
+  if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'req_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 12);
+}
+
+function clientRequestIdFor(endpoint, body) {
+  const now = Date.now();
+  for (const [k, v] of pendingSubmitIds) {
+    if (now - v.ts > SUBMIT_ID_TTL_MS) pendingSubmitIds.delete(k);
+  }
+  const key = String(endpoint) + '|' + submitPayloadFingerprint(body);
+  const hit = pendingSubmitIds.get(key);
+  if (hit) return {key, id: hit.id};
+  const id = newClientRequestId();
+  pendingSubmitIds.set(key, {id, ts: now});
+  while (pendingSubmitIds.size > SUBMIT_ID_MAX) {
+    pendingSubmitIds.delete(pendingSubmitIds.keys().next().value);
+  }
+  return {key, id};
+}
+
+function clearClientRequestId(key) {
+  pendingSubmitIds.delete(key);
+}
+
 async function startJob(endpoint, payload, title, onSubmitted) {
+  const body = Object.assign({}, payload, { title });
+  const submitReq = clientRequestIdFor(endpoint, body);
+  body.clientRequestId = submitReq.id;
   try {
-    const r = await api(endpoint, 'POST', Object.assign({}, payload, { title }));
+    const r = await api(endpoint, 'POST', body);
+    clearClientRequestId(submitReq.key);
     if (r.id) {
       jobParams.set(r.id, { endpoint, payload: {path: payload.path}, title });
       startMonitor();  // 内部会首次 refreshTasks，勿再重复轮询
@@ -791,6 +854,7 @@ async function startJob(endpoint, payload, title, onSubmitted) {
     return r.id || null;
   } catch (e) {
     if (e.needPassword) {
+      clearClientRequestId(submitReq.key);
       const bindPath = (payload && (payload.path || (payload.paths && payload.paths[0]))) || '';
       if (!sessionPasswordPath || sessionPasswordPath === bindPath) clearSessionPassword();
       askPassword(e.message, (pwd, encoding) => {
@@ -800,9 +864,23 @@ async function startJob(endpoint, payload, title, onSubmitted) {
       }, passwordModeForEndpoint(endpoint), () => toast('已取消，本次任务未提交'));
       return null;
     }
+    if (isUncertainSubmitError(e)) {
+      // 超时/断网时服务端可能已受理，只刷新确认，绝不自动重发 POST；保留幂等键供用户重试时复用。
+      toast('任务可能已进入队列，请先到任务页确认，避免重复创建', 'warning');
+      try { Promise.resolve(refreshTasks()).catch(() => {}); } catch (_) {}
+      return null;
+    }
+    clearClientRequestId(submitReq.key);
     toast('启动失败: ' + (e.message || (e.errorCode === 'unsafe_archive' ? '压缩包含不安全的路径或链接，已拦截' : '')), 'error');
     return null;
   }
+}
+
+// 只认 api 层 networkError 标记或超时/断网文案（含 Safari Load failed），避免把下游 onSubmitted 抛出的 TypeError/AbortError 误判为已受理。
+function isUncertainSubmitError(e) {
+  if (!e || e.status || e.needPassword) return false;
+  if (e.networkError === true) return true;
+  return /超时|无法连接|断网|Failed to fetch|Load failed|NetworkError/i.test(String(e.message || ''));
 }
 
 

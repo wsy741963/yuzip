@@ -2,7 +2,6 @@
 
 import bz2
 import gzip
-import lzma
 import os
 import struct
 
@@ -47,7 +46,12 @@ def is_tar_header(header):
 
 def _fallback_stream_head(path, kind, n=512):
     """无原生库时的纯 Python 限量流式解压：只取前 n 字节，IO 或压缩流损坏返回 None。"""
-    opener = {0: gzip.open, 1: bz2.open, 2: lzma.open}.get(kind)
+    if kind == 2:
+        try:
+            return _yz_extract._bounded_xz_stream_head(path, n)
+        except Exception:
+            return None
+    opener = {0: gzip.open, 1: bz2.open}.get(kind)
     if opener is None:
         return None
     try:
@@ -58,7 +62,7 @@ def _fallback_stream_head(path, kind, n=512):
 
 
 def is_gzip_tar(path):
-    """gzip/bzip2/xz 流解压后是 tar 时为 True；只解前 512 字节（优先 Rust 内核，缺库回退标准库）。"""
+    """gzip/bzip2 优先 Rust 内核、xz 用带内存上限的标准库解码前 512 字节，判定内层是否 tar。"""
     # 必须读满 6 字节，xz 魔数就是 6 字节。
     head = _head_bytes(path, 6)
     if head[:2] == b"\x1f\x8b":
@@ -69,6 +73,12 @@ def is_gzip_tar(path):
         kind = 2
     else:
         return ""
+    if kind == 2:
+        try:
+            inner = _yz_extract._bounded_xz_stream_head(path, 512)
+        except Exception:
+            return ""
+        return "tar" if is_tar_header(inner) else ""
     try:
         inner = _yz_extract._native_stream_head(path, kind, 512)
     except Exception:
@@ -79,10 +89,10 @@ def is_gzip_tar(path):
     return "tar" if is_tar_header(inner) else ""
 
 def detect_format(path):
-    """按魔数返回规范化格式标签（未知返回空串）；按 (大小, mtime) 缓存。"""
+    """按魔数返回规范化格式标签（未知返回空串）；按 (大小, mtime, dev, ino, ctime) 缓存。"""
     try:
         st = os.stat(path)
-        key = (st.st_size, st.st_mtime_ns)
+        key = (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, st.st_ctime_ns)
         with _yz_config._CACHE_LOCK:
             found, hit = _yz_core._lru_get(_yz_core._FORMAT_CACHE, path)
             if found and hit[0] == key:

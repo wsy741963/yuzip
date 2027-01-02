@@ -146,6 +146,14 @@ restoreFolds();
 renderSources();
 renderExtractChips();
 $('config-retry').onclick = () => initializeAccount(window.loadStartupConfig());
-initializeAccount(window.startupConfig);
+const startupConfigRequest = window.startupConfig;
 delete window.startupConfig;
-delete document.documentElement.dataset.starting;
+const accountStartup = Promise.resolve().then(() => initializeAccount(startupConfigRequest));
+accountStartup.then(() => {
+  // 成功或已展示「加载设置失败」错误 UI 的拒绝都清除启动遮罩，避免后续普通报错覆盖错误提示。
+  delete document.documentElement.dataset.starting;
+}, (error) => {
+  // 未预期的初始化异常先保留标记让 startupFailed 兜底接管，再异步抛出触发 window error。
+  setTimeout(() => { throw error; }, 0);
+  setTimeout(() => { delete document.documentElement.dataset.starting; }, 1000);
+});

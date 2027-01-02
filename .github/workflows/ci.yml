@@ -74,6 +74,21 @@ jobs:
           cargo test --release --locked --target x86_64-unknown-linux-gnu --manifest-path rust/yuzip-aes/Cargo.toml
           echo "YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/x86_64-unknown-linux-gnu/release/libyuzip_aes.so" >> "$GITHUB_ENV"
 
+      - name: Rust clippy 静态检查
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup component add clippy --toolchain 1.101.0
+          cargo clippy --release --locked --all-targets --manifest-path rust/yuzip-aes/Cargo.toml -- -D warnings
+
+      - name: Rust 依赖漏洞审计（cargo-audit）
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # crates.io 的 cargo-audit 0.23.0 包内已附 Cargo.lock，加 --locked 锁定安装依赖。
+          cargo install cargo-audit --version 0.23.0 --locked --root "$RUNNER_TEMP/cargo-audit"
+          (cd rust/yuzip-aes && "$RUNNER_TEMP/cargo-audit/bin/cargo-audit" audit)
+
       - name: 语法检查（Python）
         run: python3 -m py_compile src/server.py src/yuzip_server/*.py tools/*.py tools/regress_sections/*.py
 
@@ -92,64 +107,17 @@ jobs:
 
       # manifest 为权威，i18n 的 changelog/desc 须与之一致。
       - name: 校验 manifest 与 i18n 同步
-        run: |
-          python3 - <<'PY'
-          import configparser, sys
+        run: python3 tools/check_i18n.py
 
-          def manifest_kv(path):
-              out = {}
-              for line in open(path, encoding='utf-8'):
-                  line = line.strip()
-                  if '=' in line and not line.startswith('#'):
-                      k, v = line.split('=', 1)
-                      out[k.strip()] = v.strip().strip('"')
-              return out
-
-          def section(path):
-              cp = configparser.ConfigParser()
-              cp.optionxform = str
-              cp.read(path, encoding='utf-8')
-              return {k: v.strip('"') for k, v in cp['common'].items()}
-
-          import re
-          m = manifest_kv('src/manifest')
-          zh = section('src/i18n/zh-CN')
-          en = section('src/i18n/en-US')
-          errors = []
-          if m.get('desc') != zh.get('desc'):
-              errors.append('manifest.desc != zh-CN.desc')
-          if m.get('change_log') != zh.get('changelog'):
-              errors.append('manifest.change_log != zh-CN.changelog')
-          if set(zh) != set(en):
-              errors.append('zh-CN 与 en-US 的键不一致')
-          # en-US 文案必须跟随版本漂移：版本号前缀与中文一致，且两者都带版本号。
-          # 只比版本号而非整段文案（中英文本差异是预期的），防止升级时忘记同步英文 changelog。
-          ver = m.get('version', '')
-          if not ver:
-              errors.append('manifest 缺少 version')
-          else:
-              for label, text in (('zh-CN', zh.get('changelog', '')), ('en-US', en.get('changelog', ''))):
-                  head = re.match(r'v(\d+\.\d+\.\d+)', text.strip())
-                  if not head:
-                      errors.append('%s.changelog 缺少版本号前缀' % label)
-                  elif head.group(1) != ver:
-                      errors.append('%s.changelog 版本 %s != manifest %s' % (label, head.group(1), ver))
-          # 回归数不写入用户可见文案（manifest/i18n 只作描述），由下方 EXPECTED_REGRESS 守护。
-          if errors:
-              print('\n'.join(errors), file=sys.stderr)
-              sys.exit(1)
-          print('manifest/i18n 同步校验通过（含 en-US 版本号）')
-          PY
-
-      # 用例计数来源：tests-regress.py 与 tests-features.py 增删用例时同步下方期望值。
+      # 用例计数来源：tests-regress.py 与 tests-features.py 增删用例时同步 tools/test-counts.env。
       - name: 回归测试
         env:
           YUZIP_DEV_NO_ACL: '1'
-          EXPECTED_REGRESS: '241'
           SKIP_MAX: '5'
           YUZIP_TMP: /tmp/yuzip-ci
         run: |
           set -euo pipefail
+          source ./tools/test-counts.env
           python3 tools/tests-regress.py | tee /tmp/regress.out
           # pass+skip 须等于 EXPECTED_REGRESS；跳过属环境缺依赖的合法结果，不算失败。
           declared="$EXPECTED_REGRESS"
@@ -175,9 +143,9 @@ jobs:
         env:
           YUZIP_DEV_NO_ACL: '1'
           YUZIP_FEATURE_TMP: /tmp/yuzip-ci-features
-          EXPECTED_FEATURES: '96'
         run: |
           set -euo pipefail
+          source ./tools/test-counts.env
           python3 tools/tests-features.py | tee /tmp/features.out
           # 功能测试汇总行形如「90 pass, 0 fail」；缺行或有失败都要拦住。
           declared="$EXPECTED_FEATURES"
@@ -217,6 +185,8 @@ jobs:
           python3 tools/tests-uninstall.py
           python3 tools/test_trim_python.py
           PYTHONDONTWRITEBYTECODE=1 python3 tools/test_http_security.py
+          python3 -B tools/test_priority_backend.py
+          python3 -B tools/smoke_aes_native.py
 
       - name: 体检新增回归测试
         run: |
@@ -336,12 +306,11 @@ jobs:
       - name: 回归与功能测试（macOS 路径）
         env:
           YUZIP_DEV_NO_ACL: '1'
-          # 总数与平台无关；macOS 可能额外跳过 rar 等用例，SKIP_MAX 放宽到 8（Python 侧自检非空 env）。
-          EXPECTED_REGRESS: '241'
+          # SKIP_MAX 单独放宽：macOS 可能额外跳过 rar 等用例；计数统一来自 tools/test-counts.env。
           SKIP_MAX: '8'
-          EXPECTED_FEATURES: '96'
         run: |
           set -euo pipefail
+          source ./tools/test-counts.env
           python3 tools/tests-regress.py
           python3 tools/tests-features.py
           python3 tools/test_split_bigfile.py
@@ -398,13 +367,15 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           rustc --version
-          # 不在此预编到 target/release：统一由 build.sh 按 triple 编译一次并写缓存 stamp。
+          # 原生 aarch64 宿主可直接跑 Rust 测试；按 triple 输出，build.sh 后续编译命中缓存并统一写 .stamp。
+          cargo test --release --locked --target aarch64-unknown-linux-gnu --manifest-path rust/yuzip-aes/Cargo.toml
           source ./deps.lock.sh
           export FNPACK="$RUNNER_TEMP/fnpack"
           curl -fsSL --retry 3 -o "$FNPACK" "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-linux-arm"
           echo "${SHA_FNPACK_LINUX_ARM}  $FNPACK" | sha256sum -c -
           chmod +x "$FNPACK"
           bash build.sh
+          YUZIP_AES_LIB="$PWD/workdir/deps/yuzip-aes/lib/arm64/libyuzip_aes.so" python3 -B tools/smoke_aes_native.py
           python3 tools/smoke_fpk.py dist/*-arm.fpk
 
       - name: 检查 arm64 原生库 GLIBC 依赖版本

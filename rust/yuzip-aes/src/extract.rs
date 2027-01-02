@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Write};
 #[cfg(unix)]
@@ -21,7 +22,7 @@ use flate2::{Decompress, FlushDecompress, Status};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
-use crate::crypto::{constant_time_eq, pbkdf2_sha1, xor_keystream, Cipher, CtrStream};
+use crate::crypto::{constant_time_eq, pbkdf2_sha1, wipe_bytes, xor_keystream, Cipher, CtrStream};
 use crate::error::*;
 use crate::util::bytes_to_path;
 use crate::{ChunkCallback, OutputSpec, PartList};
@@ -29,6 +30,11 @@ use crate::{ChunkCallback, OutputSpec, PartList};
 const MIN_CHUNK: usize = 64 * 1024;
 const MAX_CHUNK: usize = 8 * 1024 * 1024;
 const MAX_THREADS: usize = 64;
+/// LZMA 字典与解码工作内存上限（256 MiB），避免恶意 props 触发超大字典分配。
+const LZMA_MEMLIMIT: usize = 256 * 1024 * 1024;
+const MAX_PARTS: usize = 65_536;
+const MAX_PATHS_BLOB: usize = 64 * 1024 * 1024;
+const MAX_PASSWORD_LEN: usize = 1024 * 1024;
 
 #[cfg(unix)]
 fn nofollow_open_flag() -> i32 {
@@ -83,6 +89,9 @@ impl Input {
     pub(crate) unsafe fn from_list(list: &PartList) -> Result<Self, Failure> {
         if list.count == 0 || list.path_offsets.is_null() || list.path_lengths.is_null() {
             return Err(Failure::new(CODE_IO, "缺少输入文件列表"));
+        }
+        if list.count > MAX_PARTS || list.paths_len > MAX_PATHS_BLOB {
+            return Err(Failure::new(CODE_IO, "输入分卷数量或路径缓冲超出上限"));
         }
         if list.paths.is_null() && list.paths_len > 0 {
             return Err(Failure::new(CODE_IO, "输入路径缓冲为空"));
@@ -241,7 +250,11 @@ impl Sink {
                 .write_all(data)
                 .map_err(|err| Failure::new(CODE_IO, format!("写入输出文件失败: {err}")))?,
             Output::Memory { ptr, cap, .. } => {
-                if self.written as usize + data.len() > cap {
+                let end = self
+                    .written
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| Failure::new(CODE_DATA, "输出写入长度溢出"))?;
+                if end > cap as u64 {
                     return Err(Failure::new(CODE_DATA, "输出内存缓冲区不足"));
                 }
                 unsafe {
@@ -316,7 +329,7 @@ fn aligned_chunk_size(chunk_size: usize, data_len: u64) -> usize {
         chunk = MIN_CHUNK;
     }
     if data_len > 0 && data_len < chunk as u64 {
-        let small = ((data_len as usize + 15) / 16) * 16;
+        let small = (data_len as usize).div_ceil(16) * 16;
         chunk = small.max(16);
     }
     chunk
@@ -386,7 +399,7 @@ fn extract_stored(
     let mut hmac = <Hmac<Sha1> as Mac>::new_from_slice(mac)
         .map_err(|_| Failure::new(CODE_INTERNAL, "HMAC 初始化失败"))?;
     let chunk = aligned_chunk_size(chunk_size, data_len);
-    let max_parallel = ((data_len + chunk as u64 - 1) / chunk as u64).max(1) as usize;
+    let max_parallel = data_len.div_ceil(chunk as u64).max(1) as usize;
     let workers = threads.clamp(1, MAX_THREADS).min(max_parallel);
     let mut sink = unsafe { Sink::from_spec(output)? };
 
@@ -629,7 +642,7 @@ fn extract_aes_deflate(
         .map_err(|_| Failure::new(CODE_INTERNAL, "HMAC 初始化失败"))?;
     let mut sink = unsafe { Sink::from_spec(output)? };
     let chunk = aligned_chunk_size(chunk_size, data_len);
-    let max_parallel = ((data_len + chunk as u64 - 1) / chunk as u64).max(1) as usize;
+    let max_parallel = data_len.div_ceil(chunk as u64).max(1) as usize;
     let workers = threads.clamp(1, MAX_THREADS).min(max_parallel);
     let mut output_buf = vec![0u8; 256 * 1024];
     let mut decompress = Decompress::new(false);
@@ -898,6 +911,66 @@ impl<'a> SectionReader<'a> {
     }
 }
 
+/// 包装底层读取 Failure 随 io::Error 透传，避免 bzip2/deflate64/LZMA 把 CODE_IO 降级成 CODE_DATA。
+#[derive(Debug)]
+struct FailureIo {
+    code: i32,
+    message: String,
+}
+
+impl fmt::Display for FailureIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for FailureIo {}
+
+fn failure_to_io(failure: Failure) -> io::Error {
+    io::Error::other(FailureIo {
+        code: failure.code,
+        message: failure.message,
+    })
+}
+
+fn io_to_failure(err: io::Error) -> Failure {
+    if let Some(inner) = err.get_ref().and_then(|e| e.downcast_ref::<FailureIo>()) {
+        return Failure::new(inner.code, inner.message.clone());
+    }
+    Failure::new(CODE_DATA, format!("解压数据损坏: {err}"))
+}
+
+fn check_lzma_props(props: &[u8]) -> Result<(), Failure> {
+    if props.len() < 5 || props[0] >= 225 {
+        return Err(Failure::new(CODE_DATA, "ZIP LZMA 属性字节无效"));
+    }
+    let dict_size = u32::from_le_bytes([props[1], props[2], props[3], props[4]]) as u64;
+    if dict_size > LZMA_MEMLIMIT as u64 {
+        return Err(Failure::new(
+            CODE_UNSUPPORTED,
+            format!("LZMA 字典大小 {dict_size} 超过内存上限 {LZMA_MEMLIMIT}"),
+        ));
+    }
+    Ok(())
+}
+
+fn lzma_options() -> lzma_rs::decompress::Options {
+    lzma_rs::decompress::Options {
+        memlimit: Some(LZMA_MEMLIMIT),
+        ..Default::default()
+    }
+}
+
+fn lzma_error_to_failure(err: lzma_rs::error::Error) -> Failure {
+    match err {
+        lzma_rs::error::Error::IoError(io_err) => io_to_failure(io_err),
+        lzma_rs::error::Error::HeaderTooShort(_) => {
+            Failure::new(CODE_DATA, "LZMA 头部数据不完整")
+        }
+        other => Failure::new(CODE_DATA, format!("LZMA 解压数据损坏: {other}")),
+    }
+}
+
 impl Read for SectionReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.end || buf.is_empty() {
@@ -906,7 +979,7 @@ impl Read for SectionReader<'_> {
         let take = (self.end - self.pos).min(buf.len() as u64) as usize;
         self.input
             .read_exact_at(self.pos, &mut buf[..take])
-            .map_err(|failure| io::Error::new(io::ErrorKind::Other, failure.message))?;
+            .map_err(failure_to_io)?;
         self.pos += take as u64;
         Ok(take)
     }
@@ -923,9 +996,7 @@ fn pump_decoder<R: Read>(
     let mut buf = vec![0u8; 256 * 1024];
     let mut first = true;
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| Failure::new(CODE_DATA, format!("解压数据损坏: {err}")))?;
+        let n = reader.read(&mut buf).map_err(io_to_failure)?;
         if n == 0 {
             break;
         }
@@ -983,6 +1054,10 @@ impl<'a> SinkWriter<'a> {
     }
 
     fn flush_buf(&mut self) -> Result<(), Failure> {
+        // 已有失败时禁止再把残留缓冲写进 Sink 或触发回调，避免错误路径重复输出。
+        if let Some(failure) = &self.failure {
+            return Err(Failure::new(failure.code, failure.message.clone()));
+        }
         if self.buf.is_empty() {
             return Ok(());
         }
@@ -998,14 +1073,14 @@ impl<'a> SinkWriter<'a> {
     fn record(&mut self, failure: Failure) -> io::Error {
         let message = failure.message.clone();
         self.failure = Some(failure);
-        io::Error::new(io::ErrorKind::Other, message)
+        io::Error::other(message)
     }
 }
 
 impl Write for SinkWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if let Some(failure) = &self.failure {
-            return Err(io::Error::new(io::ErrorKind::Other, failure.message.clone()));
+            return Err(io::Error::other(failure.message.clone()));
         }
         match self.push(data) {
             Ok(()) => Ok(data.len()),
@@ -1015,7 +1090,7 @@ impl Write for SinkWriter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         if let Some(failure) = &self.failure {
-            return Err(io::Error::new(io::ErrorKind::Other, failure.message.clone()));
+            return Err(io::Error::other(failure.message.clone()));
         }
         if let Err(failure) = self.flush_buf() {
             return Err(self.record(failure));
@@ -1025,9 +1100,7 @@ impl Write for SinkWriter<'_> {
 }
 
 fn read_exact_io<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<(), Failure> {
-    reader
-        .read_exact(buf)
-        .map_err(|err| Failure::new(CODE_DATA, format!("解压数据损坏: {err}")))
+    reader.read_exact(buf).map_err(io_to_failure)
 }
 
 /// 解压无加密 ZIP 的 bzip2 / LZMA / deflate64 成员（普通 ZIP 优先走 7-Zip，这里服务于 AES/特殊路径）。
@@ -1058,6 +1131,7 @@ fn extract_plain_rare<R: Read>(
             }
             let mut props = vec![0u8; props_size];
             read_exact_io(&mut reader, &mut props)?;
+            check_lzma_props(&props)?;
             let mut synthetic = Vec::with_capacity(13);
             synthetic.extend_from_slice(&props[..5]);
             synthetic.extend_from_slice(&expected_size.to_le_bytes());
@@ -1065,20 +1139,24 @@ fn extract_plain_rare<R: Read>(
             let mut buf_reader = BufReader::new(chained);
             let (result, failure) = {
                 let mut writer = SinkWriter::new(sink, expected_size, compressed_size, callback, ctx);
-                let res = lzma_rs::lzma_decompress(&mut buf_reader, &mut writer);
-                let flush_res = writer.flush_buf();
-                let failure = writer.failure.take();
-                let flush_failure = match flush_res {
-                    Ok(()) => None,
-                    Err(err) => Some(err),
+                let res = lzma_rs::lzma_decompress_with_options(
+                    &mut buf_reader,
+                    &mut writer,
+                    &lzma_options(),
+                );
+                let flush_res = if res.is_ok() && writer.failure.is_none() {
+                    writer.flush_buf()
+                } else {
+                    Ok(())
                 };
-                (res, failure.or(flush_failure))
+                let failure = writer.failure.take();
+                (res, failure.or_else(|| flush_res.err()))
             };
             if let Some(failure) = failure {
                 return Err(failure);
             }
             if let Err(err) = result {
-                return Err(Failure::new(CODE_DATA, format!("解压数据损坏: {err}")));
+                return Err(lzma_error_to_failure(err));
             }
             Ok(())
         }
@@ -1111,7 +1189,7 @@ impl Read for DecryptReader<'_> {
         let take = (self.data_len - pos).min(buf.len() as u64) as usize;
         self.input
             .read_exact_at(self.data_offset + pos, &mut buf[..take])
-            .map_err(|failure| io::Error::new(io::ErrorKind::Other, failure.message))?;
+            .map_err(failure_to_io)?;
         {
             let mut state = self.state.borrow_mut();
             if let Some(hmac) = state.hmac.as_mut() {
@@ -1200,6 +1278,7 @@ fn extract_aes_rare(
             }
             let mut props = vec![0u8; props_size];
             read_exact_io(&mut reader, &mut props)?;
+            check_lzma_props(&props)?;
             let mut synthetic = Vec::with_capacity(13);
             synthetic.extend_from_slice(&props[..5]);
             synthetic.extend_from_slice(&expected_size.to_le_bytes());
@@ -1207,20 +1286,24 @@ fn extract_aes_rare(
             let mut buf_reader = BufReader::new(chained);
             let (result, failure) = {
                 let mut writer = SinkWriter::new(&mut sink, expected_size, data_len, callback, ctx);
-                let res = lzma_rs::lzma_decompress(&mut buf_reader, &mut writer);
-                let flush_res = writer.flush_buf();
-                let failure = writer.failure.take();
-                let flush_failure = match flush_res {
-                    Ok(()) => None,
-                    Err(err) => Some(err),
+                let res = lzma_rs::lzma_decompress_with_options(
+                    &mut buf_reader,
+                    &mut writer,
+                    &lzma_options(),
+                );
+                let flush_res = if res.is_ok() && writer.failure.is_none() {
+                    writer.flush_buf()
+                } else {
+                    Ok(())
                 };
-                (res, failure.or(flush_failure))
+                let failure = writer.failure.take();
+                (res, failure.or_else(|| flush_res.err()))
             };
             if let Some(failure) = failure {
                 return Err(failure);
             }
             if let Err(err) = result {
-                return Err(Failure::new(CODE_DATA, format!("解压数据损坏: {err}")));
+                return Err(lzma_error_to_failure(err));
             }
         }
         other => {
@@ -1254,6 +1337,27 @@ fn extract_plain_zip(
     if &header[..4] != b"PK\x03\x04" {
         return Err(Failure::new(CODE_DATA, "ZIP 本地文件头损坏"));
     }
+    let local_flags = u16::from_le_bytes([header[6], header[7]]);
+    let local_method = u16::from_le_bytes([header[8], header[9]]);
+    if local_flags & 1 != 0 {
+        return Err(Failure::new(
+            CODE_DATA,
+            "ZIP 本地头加密标志与中央目录普通成员不一致",
+        ));
+    }
+    if method < 0 || method > u16::MAX as i32 {
+        return Err(Failure::new(
+            CODE_UNSUPPORTED,
+            format!("不支持的 ZIP 压缩方式: {method}"),
+        ));
+    }
+    let method_u16 = method as u16;
+    if local_method != method_u16 {
+        return Err(Failure::new(
+            CODE_DATA,
+            format!("ZIP 本地头压缩方式 {local_method} 与中央目录 {method_u16} 不一致"),
+        ));
+    }
     let name_len = u16::from_le_bytes([header[26], header[27]]) as u64;
     let extra_len = u16::from_le_bytes([header[28], header[29]]) as u64;
     let data_offset = header_offset
@@ -1265,7 +1369,6 @@ fn extract_plain_zip(
     if data_end > input.total {
         return Err(Failure::new(CODE_DATA, "ZIP 成员数据超出归档范围"));
     }
-    let method_u16 = method as u16;
     if !matches!(method_u16, 0 | 8 | 9 | 12 | 14) {
         return Err(Failure::new(
             CODE_UNSUPPORTED,
@@ -1386,6 +1489,9 @@ pub unsafe extern "C" fn yuzip_aes_extract(
         if password_ptr.is_null() && password_len > 0 {
             return Err(Failure::new(CODE_IO, "密码缓冲为空"));
         }
+        if password_len > MAX_PASSWORD_LEN {
+            return Err(Failure::new(CODE_IO, "密码长度超出上限"));
+        }
         let input = Input::from_list(&*parts)?;
         let password = if password_len > 0 {
             slice::from_raw_parts(password_ptr, password_len)
@@ -1407,13 +1513,15 @@ pub unsafe extern "C" fn yuzip_aes_extract(
         let key = &derived[..header.key_len];
         let mac = &derived[header.key_len..2 * header.key_len];
         if !constant_time_eq(&derived[2 * header.key_len..], &verifier) {
+            wipe_bytes(&mut derived);
+            wipe_bytes(&mut verifier);
             return Err(Failure::new(
                 CODE_BAD_PASSWORD,
                 format!("密码错误（按所选编码派生，strength={}）", header.strength),
             ));
         }
         let cipher_offset = header.data_offset + header.salt_len as u64 + 2;
-        match header.actual_method {
+        let outcome = match header.actual_method {
             0 => extract_stored(
                 &input,
                 cipher_offset,
@@ -1458,7 +1566,11 @@ pub unsafe extern "C" fn yuzip_aes_extract(
                 callback,
                 callback_ctx,
             ),
-        }
+        };
+        // 解压完成后立即清理自有派生 key/mac 缓冲；不触碰 Cipher/HMAC 内部状态。
+        wipe_bytes(&mut derived);
+        wipe_bytes(&mut verifier);
+        outcome
     }));
     match result {
         Ok(Ok(())) => 0,
@@ -1509,6 +1621,8 @@ pub unsafe extern "C" fn yuzip_zip_aes_verify(
         let mut derived = vec![0u8; 2 * header.key_len + 2];
         pbkdf2_sha1(password, &salt, 1000, &mut derived);
         let ok = constant_time_eq(&derived[2 * header.key_len..], &verifier);
+        wipe_bytes(&mut derived);
+        wipe_bytes(&mut verifier);
         if !verifier_ok.is_null() {
             *verifier_ok = if ok { 1 } else { 0 };
         }
@@ -1585,8 +1699,8 @@ pub unsafe extern "C" fn yuzip_aes_ctr_xor_be(
     error_cap: usize,
 ) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if key_ptr.is_null() || key_len == 0 || iv_ptr.is_null() || (data_ptr.is_null() && data_len > 0) {
-            return Err(Failure::new(CODE_IO, "AES-CTR 参数缺失"));
+        if key_ptr.is_null() || !matches!(key_len, 16 | 24 | 32) || iv_ptr.is_null() || (data_ptr.is_null() && data_len > 0) {
+            return Err(Failure::new(CODE_IO, "AES-CTR 参数缺失或密钥长度无效"));
         }
         let key = slice::from_raw_parts(key_ptr, key_len);
         let cipher = Cipher::new(key)?;
@@ -1624,8 +1738,8 @@ pub unsafe extern "C" fn yuzip_aes_ctr_xor_le(
     error_cap: usize,
 ) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if key_ptr.is_null() || key_len == 0 || (data_ptr.is_null() && data_len > 0) {
-            return Err(Failure::new(CODE_IO, "AES-CTR 参数缺失"));
+        if key_ptr.is_null() || !matches!(key_len, 16 | 24 | 32) || (data_ptr.is_null() && data_len > 0) {
+            return Err(Failure::new(CODE_IO, "AES-CTR 参数缺失或密钥长度无效"));
         }
         let key = slice::from_raw_parts(key_ptr, key_len);
         let cipher = Cipher::new(key)?;
@@ -1669,5 +1783,373 @@ pub unsafe extern "C" fn yuzip_crc32(data_ptr: *const u8, data_len: usize, init:
     match result {
         Ok(Some(crc)) => crc,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discard_sink() -> Sink {
+        Sink {
+            output: Output::Discard,
+            crc: Crc32Hasher::new(),
+            written: 0,
+        }
+    }
+
+    fn lzma_zip_payload(plain: &[u8], dict_size: u32) -> Vec<u8> {
+        let mut compressed = Vec::new();
+        let mut input = Cursor::new(plain);
+        lzma_rs::lzma_compress(&mut input, &mut compressed).unwrap();
+        let mut props = compressed[..5].to_vec();
+        props[1..5].copy_from_slice(&dict_size.to_le_bytes());
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[0x09, 0x04, 5, 0]);
+        payload.extend_from_slice(&props);
+        payload.extend_from_slice(&compressed[13..]);
+        payload
+    }
+
+    #[test]
+    fn lzma_rejects_oversized_dictionary_before_decode() {
+        let payload = lzma_zip_payload(b"hello lzma", 1u32 << 30);
+        let compressed_size = payload.len() as u64;
+        let mut sink = discard_sink();
+        let err = extract_plain_rare(
+            Cursor::new(payload),
+            14,
+            compressed_size,
+            10,
+            &mut sink,
+            None,
+            std::ptr::null_mut(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, CODE_UNSUPPORTED);
+        assert!(err.message.contains("LZMA 字典"), "{}", err.message);
+        assert_eq!(sink.written, 0);
+    }
+
+    #[test]
+    fn lzma_normal_payload_still_decodes() {
+        let plain = b"hello lzma zip payload 0123456789".repeat(10);
+        let payload = lzma_zip_payload(&plain, 1 << 16);
+        let compressed_size = payload.len() as u64;
+        let mut sink = discard_sink();
+        extract_plain_rare(
+            Cursor::new(payload),
+            14,
+            compressed_size,
+            plain.len() as u64,
+            &mut sink,
+            None,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        assert_eq!(sink.written, plain.len() as u64);
+    }
+
+    #[test]
+    fn sink_writer_does_not_flush_after_failure() {
+        let mut sink = discard_sink();
+        let mut writer = SinkWriter::new(&mut sink, 100, 10, None, std::ptr::null_mut());
+        writer.push(b"abc").unwrap();
+        writer.record(Failure::new(CODE_IO, "模拟写入失败"));
+        assert!(writer.flush_buf().is_err());
+        assert!(writer.flush().is_err());
+        assert_eq!(writer.sink.written, 0);
+        assert_eq!(writer.buf.len(), 3);
+    }
+
+    fn local_header(flags: u16, method: u16) -> [u8; 30] {
+        let mut header = [0u8; 30];
+        header[..4].copy_from_slice(b"PK\x03\x04");
+        header[6..8].copy_from_slice(&flags.to_le_bytes());
+        header[8..10].copy_from_slice(&method.to_le_bytes());
+        header
+    }
+
+    fn temp_input(tag: &str, header: &[u8; 30], data: &[u8]) -> (Input, std::path::PathBuf) {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "yuzip-extract-{}-{}-{}.bin",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut blob = header.to_vec();
+        blob.extend_from_slice(data);
+        std::fs::write(&path, &blob).unwrap();
+        let file = File::open(&path).unwrap();
+        let total = blob.len() as u64;
+        (
+            Input {
+                parts: vec![Part {
+                    file,
+                    start: 0,
+                    len: total,
+                }],
+                total,
+            },
+            path,
+        )
+    }
+
+    #[test]
+    fn plain_zip_rejects_local_header_encryption_flag() {
+        let header = local_header(1, 0);
+        let (input, path) = temp_input("flag", &header, b"hello");
+        let err = extract_plain_zip(
+            &input,
+            0,
+            5,
+            5,
+            0,
+            0,
+            None,
+            0,
+            None,
+            std::ptr::null_mut(),
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.code, CODE_DATA);
+        assert!(err.message.contains("加密"), "{}", err.message);
+    }
+
+    #[test]
+    fn plain_zip_rejects_local_header_method_mismatch() {
+        let header = local_header(0, 8);
+        let (input, path) = temp_input("method", &header, b"hello");
+        let err = extract_plain_zip(
+            &input,
+            0,
+            5,
+            5,
+            0,
+            0,
+            None,
+            0,
+            None,
+            std::ptr::null_mut(),
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(err.code, CODE_DATA);
+        assert!(err.message.contains("压缩方式"), "{}", err.message);
+    }
+
+    #[test]
+    fn plain_zip_allows_data_descriptor_flag() {
+        let header = local_header(0x08, 0);
+        let data = b"hello";
+        let mut crc = Crc32Hasher::new();
+        crc.update(data);
+        let expected_crc = crc.finalize();
+        let (input, path) = temp_input("descriptor", &header, data);
+        extract_plain_zip(
+            &input,
+            0,
+            5,
+            5,
+            0,
+            expected_crc,
+            None,
+            0,
+            None,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn raw_deflate_stored(plain: &[u8]) -> Vec<u8> {
+        assert!(plain.len() <= u16::MAX as usize);
+        let len = plain.len() as u16;
+        let mut out = Vec::new();
+        out.push(0x01); // BFINAL=1、BTYPE=00（stored block），后续字节对齐
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(plain);
+        out
+    }
+
+    #[test]
+    fn plain_zip_deflate64_method9_decodes_raw_deflate_stream() {
+        let plain = b"deflate64 stored block payload 0123456789".repeat(20);
+        let compressed = raw_deflate_stored(&plain);
+        let header = local_header(0, 9);
+        let (input, path) = temp_input("deflate64", &header, &compressed);
+        let mut crc = Crc32Hasher::new();
+        crc.update(&plain);
+        let expected_crc = crc.finalize();
+        let mut out = vec![0u8; plain.len() + 8];
+        let mut written = 0u64;
+        let spec = OutputSpec {
+            kind: 2,
+            path: std::ptr::null(),
+            path_len: 0,
+            memory: out.as_mut_ptr(),
+            memory_cap: out.len(),
+            memory_written: &mut written,
+        };
+        extract_plain_zip(
+            &input,
+            0,
+            compressed.len() as u64,
+            plain.len() as u64,
+            9,
+            expected_crc,
+            Some(&spec),
+            0,
+            None,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(written, plain.len() as u64);
+        assert_eq!(&out[..written as usize], &plain[..]);
+    }
+
+    fn build_aes_stored_member(strength: u8, password: &[u8], plain: &[u8]) -> (Vec<u8>, u64) {
+        let salt_len = 4 * (strength as usize + 1);
+        let key_len = 8 * (strength as usize + 1);
+        assert!(matches!((strength, key_len), (1, 16) | (2, 24)));
+        let salt: Vec<u8> = (0..salt_len)
+            .map(|i| 0x31u8.wrapping_add((i as u8) * 7))
+            .collect();
+        let mut derived = vec![0u8; 2 * key_len + 2];
+        pbkdf2_sha1(password, &salt, 1000, &mut derived);
+        let key = &derived[..key_len];
+        let mac_key = &derived[key_len..2 * key_len];
+        let verifier = &derived[2 * key_len..];
+        let mut encrypted = plain.to_vec();
+        xor_keystream(&Cipher::new(key).unwrap(), 1, &mut encrypted);
+        let mut hmac = <Hmac<Sha1> as Mac>::new_from_slice(mac_key).unwrap();
+        hmac.update(&encrypted);
+        let tag = hmac.finalize().into_bytes();
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&0x9901u16.to_le_bytes());
+        extra.extend_from_slice(&7u16.to_le_bytes());
+        extra.extend_from_slice(&1u16.to_le_bytes());
+        extra.extend_from_slice(b"AE");
+        extra.push(strength);
+        extra.extend_from_slice(&0u16.to_le_bytes());
+        let mut header = [0u8; 30];
+        header[..4].copy_from_slice(b"PK\x03\x04");
+        header[6..8].copy_from_slice(&1u16.to_le_bytes());
+        header[8..10].copy_from_slice(&99u16.to_le_bytes());
+        header[28..30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&header);
+        blob.extend_from_slice(&extra);
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(verifier);
+        blob.extend_from_slice(&encrypted);
+        blob.extend_from_slice(&tag[..10]);
+        let compress_size = (salt.len() + 2 + encrypted.len() + 10) as u64;
+        (blob, compress_size)
+    }
+
+    fn run_aes_extract(
+        strength: u8,
+        member_password: &[u8],
+        provided_password: &[u8],
+        plain: &[u8],
+    ) -> (i32, Vec<u8>, String) {
+        let (blob, compress_size) = build_aes_stored_member(strength, member_password, plain);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "yuzip-aes-{}-{}-{}.zip",
+            strength,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &blob).unwrap();
+        let path_bytes = path.to_string_lossy().as_bytes().to_vec();
+        let offsets = [0usize];
+        let lengths = [path_bytes.len()];
+        let list = PartList {
+            paths: path_bytes.as_ptr(),
+            paths_len: path_bytes.len(),
+            path_offsets: offsets.as_ptr(),
+            path_lengths: lengths.as_ptr(),
+            count: 1,
+        };
+        let mut out = vec![0u8; plain.len() + 16];
+        let mut written = 0u64;
+        let spec = OutputSpec {
+            kind: 2,
+            path: std::ptr::null(),
+            path_len: 0,
+            memory: out.as_mut_ptr(),
+            memory_cap: out.len(),
+            memory_written: &mut written,
+        };
+        let mut err = [0u8; 256];
+        let mut crc = Crc32Hasher::new();
+        crc.update(plain);
+        let code = unsafe {
+            yuzip_aes_extract(
+                &list,
+                0,
+                compress_size,
+                provided_password.as_ptr(),
+                provided_password.len(),
+                crc.finalize(),
+                plain.len() as u64,
+                &spec,
+                1,
+                0,
+                None,
+                std::ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let _ = std::fs::remove_file(&path);
+        let msg = String::from_utf8_lossy(&err)
+            .trim_end_matches('\0')
+            .to_string();
+        out.truncate(written as usize);
+        (code, out, msg)
+    }
+
+    #[test]
+    fn aes_128_and_192_members_decrypt_with_real_key_lengths() {
+        let password = b"correct-horse-battery-staple";
+        let plain = b"WinZip AES-128/192 payload verification 0123456789".repeat(4);
+        for strength in [1u8, 2u8] {
+            let (code, out, msg) = run_aes_extract(strength, password, password, &plain);
+            assert_eq!(code, 0, "strength={strength}: {msg}");
+            assert_eq!(out, plain, "strength={strength}");
+            // 成员仍用正确密码加密，仅提取时给错密码：必须被 verifier 拒绝。
+            let (bad_code, _, bad_msg) = run_aes_extract(strength, password, b"wrong-password", &plain);
+            assert_eq!(bad_code, CODE_BAD_PASSWORD, "strength={strength}: {bad_msg}");
+        }
+    }
+
+    #[test]
+    fn part_list_count_cap_rejects_before_slice() {
+        let list = PartList {
+            paths: std::ptr::null(),
+            paths_len: 0,
+            path_offsets: std::ptr::dangling::<usize>(),
+            path_lengths: std::ptr::dangling::<usize>(),
+            count: MAX_PARTS + 1,
+        };
+        let err = match unsafe { Input::from_list(&list) } {
+            Ok(_) => panic!("应拒绝超限分卷数量"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, CODE_IO);
+        assert!(err.message.contains("上限"), "{}", err.message);
     }
 }

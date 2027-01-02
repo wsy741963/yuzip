@@ -111,6 +111,8 @@ def _resolve_out_conflict(out, overwrite, auto_rename, job=None):
             if marker is not None:
                 if job is not None:
                     _yz_core._job_update(job, _claim=marker)
+                else:
+                    _release_claim(marker)
                 if candidate != out:
                     return candidate, "输出文件已存在，本次另存为 %s" % os.path.basename(candidate)
                 return candidate, ""
@@ -120,8 +122,11 @@ def _resolve_out_conflict(out, overwrite, auto_rename, job=None):
             candidate = os.path.join(folder, "%s_%d%s" % (stem, number, ext))
     if not os.path.exists(_first_volume(out)):
         marker = _claim_output(out)
-        if marker is not None and job is not None:
-            _yz_core._job_update(job, _claim=marker)
+        if marker is not None:
+            if job is not None:
+                _yz_core._job_update(job, _claim=marker)
+            else:
+                _release_claim(marker)
             return out, ""
         # 名字被并发任务占用：当作已存在处理。
         if not overwrite:
@@ -134,6 +139,8 @@ def _resolve_out_conflict(out, overwrite, auto_rename, job=None):
                              os.path.basename(out))
         if job is not None:
             _yz_core._job_update(job, _claim=marker)
+        else:
+            _release_claim(marker)
         return out, ""
     raise ValueError("输出文件已存在: %s；如需替换请勾选「覆盖已有文件」，"
                      "或勾选「自动重命名」另存一份" % os.path.basename(out))

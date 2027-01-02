@@ -359,13 +359,31 @@ async function onBatchExtract() {
       overwrite: $('policy').value === 'overwrite', autoRename: $('policy').value !== 'skip' && $('policy').value !== 'overwrite', options,
       threads: Number($('ex-threads').value)
     };
+    const batchBody = Object.assign({}, batchPayload);
+    const trackBatchId = typeof clientRequestIdFor === 'function' && typeof clearClientRequestId === 'function';
+    const batchReq = trackBatchId
+      ? clientRequestIdFor('/api/batch-extract', batchPayload)
+      : {key: '', id: (typeof newClientRequestId === 'function'
+          ? newClientRequestId() : 'req_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 12))};
+    batchBody.clientRequestId = batchReq.id;
     let res;
     try {
-      res = await api('/api/batch-extract', 'POST', batchPayload);
+      res = await api('/api/batch-extract', 'POST', batchBody);
     } catch (e) {
-      showAlert('批量解压提交失败', e.message);
+      const uncertain = typeof isUncertainSubmitError === 'function'
+        ? isUncertainSubmitError(e)
+        : (!e || (!e.status && !e.needPassword && (e.networkError === true ||
+            /超时|无法连接|断网|Failed to fetch|Load failed|NetworkError/i.test(String(e.message || '')))));
+      if (uncertain) {
+        toast('批量任务可能已进入队列，请先到任务页确认，避免重复创建', 'warning');
+        try { Promise.resolve(refreshTasks()).catch(() => {}); } catch (_) {}
+      } else {
+        if (trackBatchId) clearClientRequestId(batchReq.key);
+        showAlert('批量解压提交失败', e.message);
+      }
       return;
     }
+    if (trackBatchId) clearClientRequestId(batchReq.key);
     // ids 按提交顺序对应 paths，逐个写入标题以显示对应文件名
     
     const ids = (res && res.ids) || [];

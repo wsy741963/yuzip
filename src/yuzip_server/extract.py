@@ -1,6 +1,7 @@
 # —— 职责：解压：探测、列表、ZIP/AES/tar 解压、名称修复、智能布局 ——
 import collections
 import ctypes
+import lzma
 import os
 import re
 import shutil
@@ -326,6 +327,21 @@ def _set_stage(job, text, **fields):
         if prefix:
             text = "%s · %s" % (prefix, text)
     _yz_core._job_update(job, stage=text, **fields)
+
+
+def _member_matches_wanted(name, wanted):
+    """成员是否命中选中项（含目录前缀）；wanted 须为规范化路径集合。"""
+    norm = _yz_listing._normalize_member_path(name)
+    if not norm or not wanted:
+        return False
+    if norm in wanted:
+        return True
+    idx = norm.rfind("/")
+    while idx > 0:
+        if norm[:idx] in wanted:
+            return True
+        idx = norm.rfind("/", 0, idx)
+    return False
 
 
 def _zip_plan_from_infos(zinfos, dest, members, name_codec, job, size_confirmed, verify_only=False):
@@ -718,8 +734,31 @@ def _native_crc32(data, init=0):
     return int(lib.yuzip_crc32(ptr, len(raw), int(init) & 0xFFFFFFFF))
 
 
+_XZ_PROBE_MEMLIMIT = 256 * 1024 * 1024
+
+
+def _bounded_xz_stream_head(path, out_cap=512):
+    """用带字典内存硬上限的标准库解码 xz 流前 out_cap 字节；解码/内存/IO 异常抛给调用方。"""
+    out_cap = int(out_cap)
+    if out_cap <= 0:
+        return b""
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=_XZ_PROBE_MEMLIMIT)
+    out = bytearray()
+    with open(path, "rb") as fh:
+        while len(out) < out_cap:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            out.extend(dec.decompress(chunk, max_length=out_cap - len(out)))
+            if dec.eof:
+                break
+    return bytes(out)
+
+
 def _native_stream_head(path, kind, out_cap=512):
-    """用 Rust 内核解出压缩流开头 out_cap 字节（gzip=0, bzip2=1, xz=2）。"""
+    """用 Rust 内核解出压缩流开头 out_cap 字节（gzip=0, bzip2=1）；xz=2 走 Python 有内存上限解码。"""
+    if kind == 2:
+        return _bounded_xz_stream_head(path, out_cap)
     lib = _require_native_lib()
     raw = os.fsencode(path)
     path_buf = ctypes.create_string_buffer(raw)
@@ -908,6 +947,7 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
     with _yz_splitstream.zip_open_stream(path) as (zf, f):
         infos = zf.infolist()
         need, wanted = _zip_plan_from_infos(infos, dest, members, name_codec, job, size_confirmed, verify_only)
+        wanted_norm = {_yz_listing._normalize_member_path(w) for w in wanted} if wanted else None
         workers = _zip_worker_count(threads, sum(1 for zi in infos if not zi.is_dir()))
         total = len(infos) or 1
         if not verify_only:
@@ -970,10 +1010,8 @@ def extract_zip_aes(job, path, dest, password, encoding, members=None, overwrite
                         break
                 if not aligned:
                     raise RuntimeError("成员 %s 的局部头文件名与中央目录不一致，已拒绝解压" % zi.filename)
-            if wanted and not (zi.filename in wanted
-                               or zi.filename.replace("\\", "/") in wanted
-                               or name in wanted
-                               or name.replace("\\", "/") in wanted):
+            if wanted_norm and not any(_member_matches_wanted(cand, wanted_norm)
+                                       for cand in (zi.filename, name)):
                 return None
             target = str(idx) if verify_only else _yz_pathutil.safe_join(dest, name)
             if zi.is_dir():
@@ -2222,7 +2260,7 @@ def _extract_context(job, params):
     if dest_arg:
         container = _yz_pathutil.safe_path(dest_arg)
     else:
-        container = _yz_pathutil.safe_path(os.path.dirname(path) or ".")
+        container = _yz_pathutil.safe_path(_yz_pathutil.default_dest_dir(path, uid))
     # 容器被同名文件占用时明确报错；智能解压只重命名文件夹，不改输出位置。
     if os.path.exists(container) and not os.path.isdir(container):
         raise ValueError("输出位置被同名文件占用：%s" % container)
@@ -2581,8 +2619,9 @@ def _discard_job_stage(job):
 
 
 def preview_overwrite(data, entries, uid):
-    path = data["path"]
-    container = _yz_pathutil.safe_path((data.get("dest") or "").strip() or os.path.dirname(path))
+    path = _yz_pathutil.safe_path(data["path"], must_exist=True)
+    container = _yz_pathutil.safe_path(
+        (data.get("dest") or "").strip() or _yz_pathutil.default_dest_dir(path, uid))
     # 预览只读查看同名目标，不要求/申请目标目录写入权限；写入权限留到点击解压时再处理。
     layout = _smart_layout(path, {"autoRename": False}, container, entries, None)
     target = layout["final"]
@@ -2595,7 +2634,7 @@ def preview_overwrite(data, entries, uid):
         if _entry_is_folder(row):
             continue
         name = _yz_listing._normalize_member_path(row.get("FixedPath") or row.get("Path", ""))
-        if not name or (wanted and name not in wanted):
+        if not name or (wanted and not _member_matches_wanted(name, wanted)):
             continue
         if checked >= 5000:
             return {"target": target, "paths": found, "count": count, "limited": True}

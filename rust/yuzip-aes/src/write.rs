@@ -14,11 +14,14 @@ use flate2::{Compress, Compression, FlushCompress, Status};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 
-use crate::crypto::{pbkdf2_sha1, random_bytes, Cipher, CtrStream};
+use crate::crypto::{pbkdf2_sha1, random_bytes, wipe_bytes, Cipher, CtrStream};
 use crate::error::*;
 use crate::util::bytes_to_path;
 
 const MAX32: u64 = 0xFFFF_FFFE;
+const MAX_WRITE_ENTRIES: usize = 1_000_000;
+const MAX_FFI_FIELD_LEN: usize = 16 * 1024 * 1024;
+const MAX_PASSWORD_LEN: usize = 1024 * 1024;
 
 type WriteCallback = extern "C" fn(i32, u64, u64, *mut c_void) -> i32;
 
@@ -101,6 +104,7 @@ fn write_all(file: &mut File, data: &[u8]) -> Result<(), Failure> {
         .map_err(|err| io_failure("写入 ZIP 失败", err))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_local_header(
     file: &mut File,
     name: &[u8],
@@ -505,6 +509,8 @@ fn write_archive(
             let mut ctr = CtrStream::new(cipher);
             let mut hmac = <Hmac<Sha1> as Mac>::new_from_slice(mac_key)
                 .map_err(|_| Failure::new(CODE_INTERNAL, "HMAC 初始化失败"))?;
+            // key/mac/verifier 已分别导入 Cipher、HMAC 与本地头，原派生缓冲立即清理。
+            wipe_bytes(&mut derived);
             let (crc, usize, encrypted_len) = {
                 let out_file = &mut file;
                 deflate_file(
@@ -613,6 +619,9 @@ pub unsafe extern "C" fn yuzip_zip_write(
         if entries.is_null() && entry_count > 0 {
             return Err(Failure::new(CODE_IO, "ZIP 条目列表为空"));
         }
+        if entry_count > MAX_WRITE_ENTRIES || out_path_len > MAX_FFI_FIELD_LEN {
+            return Err(Failure::new(CODE_IO, "ZIP 写入参数规模超出上限"));
+        }
         let out_bytes = slice::from_raw_parts(out_path, out_path_len);
         let out = bytes_to_path(out_bytes)?;
         let opts = &*options;
@@ -621,6 +630,9 @@ pub unsafe extern "C" fn yuzip_zip_write(
         }
         if opts.encrypt != 0 && opts.password.is_null() && opts.password_len > 0 {
             return Err(Failure::new(CODE_IO, "密码缓冲为空"));
+        }
+        if opts.password_len > MAX_PASSWORD_LEN {
+            return Err(Failure::new(CODE_IO, "密码长度超出上限"));
         }
         let password = if opts.password_len > 0 && !opts.password.is_null() {
             slice::from_raw_parts(opts.password, opts.password_len).to_vec()
@@ -636,6 +648,9 @@ pub unsafe extern "C" fn yuzip_zip_write(
         for entry in raw_entries {
             if entry.path.is_null() || entry.name.is_null() {
                 return Err(Failure::new(CODE_IO, "ZIP 条目路径或名称为空"));
+            }
+            if entry.path_len > MAX_FFI_FIELD_LEN || entry.name_len > MAX_FFI_FIELD_LEN {
+                return Err(Failure::new(CODE_IO, "ZIP 条目路径或名称过长"));
             }
             let path_bytes = if entry.path_len > 0 {
                 slice::from_raw_parts(entry.path, entry.path_len)
@@ -655,13 +670,16 @@ pub unsafe extern "C" fn yuzip_zip_write(
                 ddate: entry.ddate,
             });
         }
-        let config = WriteConfig {
+        let mut config = WriteConfig {
             level: opts.level as u32,
             encrypt: opts.encrypt != 0,
             password,
             zip64_threshold: opts.zip64_threshold,
         };
-        write_archive(&out, &owned, &config, callback, ctx)
+        let result = write_archive(&out, &owned, &config, callback, ctx);
+        // 无论成功或失败，释放配置前清理自有密码副本。
+        wipe_bytes(&mut config.password);
+        result
     }));
     match result {
         Ok(Ok(())) => 0,

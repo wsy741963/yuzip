@@ -6,6 +6,7 @@ import contextlib
 import glob
 import gzip
 import hashlib
+import json
 import fcntl
 import functools
 import os
@@ -35,6 +36,141 @@ _REQUEST_SLOTS = threading.BoundedSemaphore(64)
 _prechecks = {}
 _precheck_lock = threading.Lock()
 
+# 创建任务接口的提交幂等缓存：仅内存保存结果快照，键为 (uid, clientRequestId)。
+_CREATE_IDEMPOTENT_PATHS = frozenset({"/api/extract", "/api/archive", "/api/test", "/api/batch-extract"})
+_CLIENT_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,80}")
+_SUBMIT_IDEM_TTL = 600.0
+_SUBMIT_IDEM_MAX = 512
+_SUBMIT_IDEM_WAIT = 20.0
+_submit_idem = collections.OrderedDict()
+_submit_idem_lock = threading.Lock()
+
+
+class _TeeWFile:
+    def __init__(self, raw, buf):
+        self._raw = raw
+        self._buf = buf
+
+    def write(self, data):
+        self._buf.extend(data)
+        return self._raw.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+class _ResponseCapture:
+    """透传响应到底层 handler，同时记录状态码与响应体供幂等缓存复用。"""
+    def __init__(self, real):
+        self._real = real
+        self.code = None
+        self.body_buf = bytearray()
+        self.wfile = _TeeWFile(real.wfile, self.body_buf)
+
+    def send_response(self, code, *args, **kwargs):
+        self.code = code
+        return self._real.send_response(code, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    @property
+    def _yz_responded(self):
+        return self._real._yz_responded
+
+    @_yz_responded.setter
+    def _yz_responded(self, value):
+        self._real._yz_responded = value
+
+
+def _prune_submit_idem_locked(now):
+    for k in list(_submit_idem.keys()):
+        if now - _submit_idem[k]["ts"] > _SUBMIT_IDEM_TTL:
+            _submit_idem.pop(k, None)
+
+
+def _dispatch_create_post(handler, path, data, uid, dispatch):
+    """仅对创建任务接口按 clientRequestId 幂等；未提供该字段时兼容旧客户端直接透传。"""
+    if path not in _CREATE_IDEMPOTENT_PATHS or "clientRequestId" not in data:
+        return dispatch(handler, path, data, uid)
+    cid = data.get("clientRequestId")
+    if not isinstance(cid, str) or not _CLIENT_REQUEST_ID_RE.fullmatch(cid):
+        _yz_http_helpers.error(handler, 400, "clientRequestId 格式无效（需 8-80 位字母、数字、下划线或连字符）")
+        return
+    clean_data = {k: v for k, v in data.items() if k != "clientRequestId"}
+    try:
+        canonical = json.dumps(clean_data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        _yz_http_helpers.error(handler, 400, "请求参数无法序列化")
+        return
+    # 指纹只在内存计算与保存，不落盘、不写日志（包含密码的 payload 不外泄原文）。
+    fp = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    key = (str(uid), cid)
+    now = time.time()
+    entry = None
+    action, cached_code, cached_body = "run", None, None
+    with _submit_idem_lock:
+        _prune_submit_idem_locked(now)
+        entry = _submit_idem.get(key)
+        if entry is None:
+            while len(_submit_idem) >= _SUBMIT_IDEM_MAX:
+                done_key = next((k for k, v in _submit_idem.items() if v["done"]), next(iter(_submit_idem)))
+                _submit_idem.pop(done_key, None)
+            entry = {"fp": fp, "done": False, "event": threading.Event(), "code": None, "body": None, "ts": now}
+            _submit_idem[key] = entry
+        elif entry["fp"] != fp:
+            action = "conflict"
+        elif entry["done"]:
+            action, cached_code, cached_body = "replay", entry["code"], dict(entry["body"])
+        else:
+            action = "wait"
+
+    if action == "conflict":
+        _yz_http_helpers.error(handler, 409, "相同 clientRequestId 对应不同的请求内容")
+        return
+    if action == "replay":
+        _yz_http_helpers.json_response(handler, cached_code, cached_body)
+        return
+    if action == "wait":
+        if not entry["event"].wait(_SUBMIT_IDEM_WAIT):
+            _yz_http_helpers.error(handler, 503, "相同请求仍在处理中，请稍后到任务页确认")
+            return
+        with _submit_idem_lock:
+            cur = _submit_idem.get(key)
+            body = dict(cur["body"]) if cur is not None and cur.get("done") else None
+            code = cur["code"] if body is not None else None
+        if body is not None:
+            _yz_http_helpers.json_response(handler, code, body)
+        else:
+            _yz_http_helpers.error(handler, 409, "相同请求未完成创建，请确认后重试")
+        return
+
+    cap = _ResponseCapture(handler)
+    try:
+        result = dispatch(cap, path, clean_data, uid)
+    except BaseException:
+        with _submit_idem_lock:
+            if _submit_idem.get(key) is entry:
+                _submit_idem.pop(key, None)
+            entry["event"].set()
+        raise
+    body_obj = None
+    if cap.code is not None and 200 <= cap.code < 300:
+        try:
+            body_obj = json.loads(bytes(cap.body_buf).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            body_obj = None
+    with _submit_idem_lock:
+        if isinstance(body_obj, dict) and body_obj.get("ok") is True:
+            entry["done"] = True
+            entry["code"] = cap.code
+            entry["body"] = dict(body_obj)
+        else:
+            if _submit_idem.get(key) is entry:
+                _submit_idem.pop(key, None)
+        entry["event"].set()
+    return result
+
 # 单账号同时进入同步预检/列表/probe 的请求数上限，防止单用户占满全局 HEAVY_SYNC 槽位。
 _SYNC_UID_MAX = 4
 _sync_uid_counts = collections.Counter()
@@ -54,8 +190,10 @@ def _request_is_admin(handler):
     """管理员判定默认认网关 X-Trim-Isadmin；信任边界在网关剥头重注入与 0600 socket。
     本地收紧可设 YUZIP_TRUST_ISADMIN_HEADER=0 关闭网关头信任，只认本地白名单或 uid 0；
     YUZIP_PARALLEL_ADMINS/YUZIP_ADMIN_UIDS 白名单内 uid 在两种模式下均被认可。"""
-    if (os.environ.get("YUZIP_TRUST_ISADMIN_HEADER", "1") != "0"
-            and handler.headers.get("X-Trim-Isadmin", "").lower() == "true"):
+    trust_env = os.environ.get("YUZIP_TRUST_ISADMIN_HEADER")
+    # socket 非仅属主可访问时，默认不信任网关管理员头，须显式开启。
+    trust = (trust_env == "1") if _yz_config.SOCKET_MODE & 0o077 else (trust_env != "0")
+    if trust and handler.headers.get("X-Trim-Isadmin", "").lower() == "true":
         return True
     uid = handler.headers.get("X-Trim-Userid", "")
     return bool(_yz_core.valid_uid(uid) and str(int(uid)) in _local_admin_uids())
@@ -1461,15 +1599,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path not in ("/api/extract", "/api/test", "/api/archive", "/api/batch-extract"):
                 return Handler._dispatch(self, path, data, uid)
-            paths = data.get("paths")
-            count = len(paths) if path == "/api/batch-extract" and isinstance(paths, list) else 1
-            if not _reserve(uid, count):
-                _yz_http_helpers.error(self, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
-                return
-            try:
-                return Handler._dispatch(self, path, data, uid)
-            finally:
-                _release_admission(uid, count)
+
+            def _admitted(handler, p, clean_data, user):
+                # 幂等重放/冲突不占名额，只有真正创建任务才走配额预占。
+                paths = clean_data.get("paths")
+                count = len(paths) if p == "/api/batch-extract" and isinstance(paths, list) else 1
+                if not _reserve(user, count):
+                    _yz_http_helpers.error(handler, 429, "账号最多同时提交 200 项，请等待部分任务完成后再试")
+                    return
+                try:
+                    return Handler._dispatch(handler, p, clean_data, user)
+                finally:
+                    _release_admission(user, count)
+
+            return _dispatch_create_post(self, path, data, uid, _admitted)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception as exc:

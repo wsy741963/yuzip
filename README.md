@@ -126,7 +126,7 @@ fnOS 应用中心手动安装对应架构 FPK（当前 `1.1.7`），内置 Pytho
 
 ## 构建
 
-需 Bash、curl、tar、gzip、xz、Python 3、Rust（cargo/rustc）。飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack) 与 `deps.lock.sh` 其余依赖一样按版本和 SHA256 锁定：默认按**宿主机平台与架构**自动下载校验到 `workdir/deps/fnpack/`，不再默认使用 PATH 或 `workdir/fnpack` 里的任意版本；也可用 `FNPACK` 显式指定路径（仍校验与 `deps.lock.sh` 锁定的 SHA256 一致）、`YUZIP_PY` 指定 Python。`build.sh` 按架构下载校验依赖，编译或按源码 stamp 复用 `libyuzip_aes.so`，在 `stage-<arch>/` 生成打包目录并输出 FPK 到 `dist/`（每个架构在独立临时目录调 `fnpack build`，不依赖根目录同名 `.fpk` 内容变化）。
+需 Bash、curl、tar、gzip、xz、Python 3、Rust 1.101.0（cargo/rustc，仓库根 `rust-toolchain.toml` 固定该版本，rustup 会按需安装）。飞牛 [fnpack](https://developer.fnnas.com/docs/cli/fnpack) 与 `deps.lock.sh` 其余依赖一样按版本和 SHA256 锁定：默认按**宿主机平台与架构**自动下载校验到 `workdir/deps/fnpack/`，不再默认使用 PATH 或 `workdir/fnpack` 里的任意版本；也可用 `FNPACK` 显式指定路径（仍校验与 `deps.lock.sh` 锁定的 SHA256 一致）、`YUZIP_PY` 指定 Python。`build.sh` 按架构下载校验依赖，编译或按源码 stamp 复用 `libyuzip_aes.so`，在 `stage-<arch>/` 生成打包目录并输出 FPK 到 `dist/`（每个架构在独立临时目录调 `fnpack build`，不依赖根目录同名 `.fpk` 内容变化）。打包前还会校验 manifest/i18n 同步（`tools/check_i18n.py`）、app.js 一致性，以及 SDK 解压出的 `index.js` 与 `src/vendor/trimjs.js` 是否一致。
 
 ```bash
 # 默认同时构建 x86 和 ARM64
@@ -142,7 +142,7 @@ YUZIP_REQUIRE_SIGN=1 ./build.sh
 ./build.sh --deps-only
 ```
 
-常用变量：`YUZIP_ARCHS`（默认 `"x86 arm"`）、`YUZIP_7Z_VER`（默认 `26.06`；覆盖 `YUZIP_7Z_VER` 时须同时通过 `YUZIP_7Z_SHA`（或分架构 `YUZIP_7Z_SHA_X64` / `YUZIP_7Z_SHA_ARM64`）指定对应包 SHA256（不覆盖 SHA 会用 `deps.lock.sh` 默认 SHA 校验失败），下载文件名去掉版本号所有点）、`YUZIP_NOSIGN=1`、`YUZIP_REQUIRE_SIGN=1`。升级 `fnpack` 只改 `deps.lock.sh` 的 `FNPACK_VER` 与 `SHA_FNPACK_*`，CI 与 `build.sh` 同步生效。签名仅在 `fnpack cert status` 输出明确表明未配置证书/证书文件不存在时才降级 `--nosign`，其它异常直接报错。原生库缓存复用要求 ELF 架构匹配且 `.stamp`（target triple、`rustc --version` 与 Rust 源码/Cargo 清单聚合哈希）一致：源码变更或旧缓存缺少 stamp 时，有 cargo 自动重编，无 cargo 明确报错退出（旧缓存不再无条件复用）。`--clean` 清理 `dist/` 及仓库根目录的 `com.yu.yuzip-*.fpk` 残留。
+常用变量：`YUZIP_ARCHS`（默认 `"x86 arm"`）、`YUZIP_7Z_VER`（默认 `26.06`；覆盖 `YUZIP_7Z_VER` 时须同时通过 `YUZIP_7Z_SHA`（或分架构 `YUZIP_7Z_SHA_X64` / `YUZIP_7Z_SHA_ARM64`）指定对应包 SHA256（不覆盖 SHA 会用 `deps.lock.sh` 默认 SHA 校验失败），下载文件名去掉版本号所有点）、`YUZIP_NOSIGN=1`、`YUZIP_REQUIRE_SIGN=1`。升级 `fnpack` 只改 `deps.lock.sh` 的 `FNPACK_VER` 与 `SHA_FNPACK_*`，CI 与 `build.sh` 同步生效。签名仅在 `fnpack cert status` 输出明确表明未配置证书/证书文件不存在时才降级 `--nosign`，其它异常直接报错。原生库缓存复用要求 ELF 架构匹配且 `.stamp`（target triple、`rustc --version`、`RUSTFLAGS`/`CARGO_PROFILE_*` 编译参数与 Rust 源码/Cargo 清单聚合哈希）一致：源码变更或旧缓存缺少 stamp 时，有 cargo 自动重编，无 cargo 明确报错退出（旧缓存不再无条件复用）。`--clean` 清理 `dist/` 及仓库根目录的 `com.yu.yuzip-*.fpk` 残留。
 
 交叉编译仅在真正执行 `cargo build`（缓存未命中）时预检：若目标 triple（如 `aarch64-unknown-linux-gnu`）与宿主 triple 不同，需先 `rustup target add <triple>`，并安装对应交叉 C linker（如 Debian/Ubuntu `sudo apt-get install gcc-aarch64-linux-gnu`、`gcc-x86-64-linux-gnu`；或设置 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`）。macOS 交叉 Linux 建议用 Linux 容器/虚拟机执行构建。
 
@@ -159,9 +159,12 @@ cargo build --release --locked --manifest-path rust/yuzip-aes/Cargo.toml
 export YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/release/libyuzip_aes.dylib
 # Linux：export YUZIP_AES_LIB=$PWD/rust/yuzip-aes/target/release/libyuzip_aes.so
 
+# 原生 AES 写/解端到端冒烟（不依赖 7-Zip，沿用上面的 YUZIP_AES_LIB）
+python3 tools/smoke_aes_native.py
 node --check src/app.js
 node --test tools/test_auto_start.cjs tools/test_tree_virtual.cjs
 python3 tools/test_split_integrity.py
+python3 tools/check_i18n.py
 python3 tools/test_trim_python.py
 python3 tools/tests-uninstall.py
 
@@ -176,6 +179,8 @@ python3 tools/test_split_bigfile.py
 ```
 
 若显式指定自定义 `YUZIP_TMP` 或 `YUZIP_FEATURE_TMP`（测试只在其下创建子目录），用完后需自行 `rm -rf` 清理该自定义目录。
+
+回归与功能测试的期望用例数统一维护在 `tools/test-counts.env`（CI 的 x86 与 macOS 步骤共用，外部显式设置 `EXPECTED_REGRESS`/`EXPECTED_FEATURES` 可覆盖）。
 
 浏览器回归用 Playwright：`node tools/test_browser.cjs`、`node tools/test_startup.cjs`，可用 `YUZIP_CHANNEL=chrome` 或 `YUZIP_WEBKIT=1` 切换。若 Playwright 装在独立目录，需先设 `NODE_PATH` 指向其 `node_modules`（例如 `npm install --prefix /tmp/yuzip-ui --no-save playwright@1.62.1` 后 `export NODE_PATH=/tmp/yuzip-ui/node_modules`）。打包后可跑 `python3 tools/smoke_fpk.py <fpk路径>` 验证原生 AES 内核可加载、未签名包启动与接口，`python3 tools/bench-extract.py --runs 5` 测解压性能。完整流程见 [CI 配置](.github/workflows/ci.yml)。
 

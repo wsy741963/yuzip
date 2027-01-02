@@ -37,6 +37,35 @@ verify_sha() {
   [ "$got" = "$want" ] || { rm -f "$file"; die "sha256 mismatch for $file: $got != $want"; }
 }
 
+# 下载并校验单个文件（URL 依次回退）；缓存损坏或内容不符时重下一次，仍失败则 die。
+fetch_file() {
+  local dest=$1 sha=$2 got attempt url
+  shift 2
+  for attempt in 1 2; do
+    if [ -s "$dest" ]; then
+      got=$(file_sha "$dest")
+      [ "$got" = "$sha" ] && return 0
+      log "cached file sha256 mismatch, redownloading: $dest"
+      rm -f "$dest"
+    fi
+    for url in "$@"; do
+      if curl -fsSL --retry 3 -o "$dest.part" "$url"; then
+        mv "$dest.part" "$dest"
+        break
+      fi
+    done
+    if [ ! -s "$dest" ]; then
+      rm -f "$dest.part"
+      die "download failed: $dest"
+    fi
+    got=$(file_sha "$dest")
+    [ "$got" = "$sha" ] && return 0
+    log "downloaded file sha256 mismatch, retrying: $dest"
+    rm -f "$dest"
+  done
+  die "sha256 mismatch for $dest: $got != $sha"
+}
+
 cache_stamp_ok() {
   local dir=$1 sha=$2 marker=$3
   [ -s "$dir/$marker" ] && [ "$(cat "$dir/$marker" 2>/dev/null)" = "$sha" ]
@@ -113,12 +142,8 @@ ensure_fnpack() {
   fi
   mkdir -p "$DEPS/fnpack"
   bin="$DEPS/fnpack/fnpack-${FNPACK_VER}-${suffix}"
-  if [ ! -s "$bin" ]; then
-    log "downloading fnpack ${FNPACK_VER} ($suffix)"
-    curl -fsSL --retry 3 -o "$bin.part" \
-      "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-${suffix}" || die "fnpack 下载失败（${suffix}）"
-    mv "$bin.part" "$bin"
-  fi
+  [ -s "$bin" ] || log "downloading fnpack ${FNPACK_VER} ($suffix)"
+  fetch_file "$bin" "$sha" "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VER}-${suffix}"
   verify_sha "$bin" "$sha"
   chmod +x "$bin"
   FNPACK=$bin
@@ -131,14 +156,10 @@ fetch_sevenz() {
   # 覆盖 YUZIP_7Z_VER 时可用 YUZIP_7Z_SHA 或分架构 YUZIP_7Z_SHA_X64 / YUZIP_7Z_SHA_ARM64 指定对应包 SHA256。
   local sha=${YUZIP_7Z_SHA_X64:-${YUZIP_7Z_SHA:-$SHA_7Z_X64}}
   [ "$arch" = arm64 ] && sha=${YUZIP_7Z_SHA_ARM64:-${YUZIP_7Z_SHA:-$SHA_7Z_ARM64}}
-  if [ ! -s "$tarball" ]; then
-    log "downloading 7-Zip ${SEVENZ_VER} (${arch})"
-    curl -fsSL --retry 3 -o "$tarball.part" \
-      "https://github.com/ip7z/7zip/releases/download/${SEVENZ_VER}/7z${SEVENZ_VER//./}-linux-${arch}.tar.xz" \
-      || curl -fsSL --retry 3 -o "$tarball.part" \
-        "https://www.7-zip.org/a/7z${SEVENZ_VER//./}-linux-${arch}.tar.xz"
-    mv "$tarball.part" "$tarball"
-  fi
+  [ -s "$tarball" ] || log "downloading 7-Zip ${SEVENZ_VER} (${arch})"
+  fetch_file "$tarball" "$sha" \
+    "https://github.com/ip7z/7zip/releases/download/${SEVENZ_VER}/7z${SEVENZ_VER//./}-linux-${arch}.tar.xz" \
+    "https://www.7-zip.org/a/7z${SEVENZ_VER//./}-linux-${arch}.tar.xz"
   verify_sha "$tarball" "$sha"
   if ! cache_stamp_ok "$out" "$sha" 7zzs.sha || [ ! -s "$out/7zzs" ]; then
     mkdir -p "$out"
@@ -155,11 +176,9 @@ fetch_fncli() {
   local name="fnos-cli-$FNCLI_VER-linux-$arch.gz" src=fnnas-labs/fnos-cli-skill
   local dir="$DEPS/fnos-cli-$FNCLI_VER"
   mkdir -p "$dir"
-  if [ ! -s "$dir/$name" ]; then
-    curl -fsSL --retry 3 -o "$dir/$name.part" "https://github.com/$src/releases/download/v$FNCLI_VER/$name" ||
-      curl -fsSL --retry 3 -o "$dir/$name.part" "https://registry.npmmirror.com/-/binary/fnos-cli/v$FNCLI_VER/$name"
-    mv "$dir/$name.part" "$dir/$name"
-  fi
+  fetch_file "$dir/$name" "$sha" \
+    "https://github.com/$src/releases/download/v$FNCLI_VER/$name" \
+    "https://registry.npmmirror.com/-/binary/fnos-cli/v$FNCLI_VER/$name"
   verify_sha "$dir/$name" "$sha"
   if ! cache_stamp_ok "$dir" "$sha" "$arch.sha" || [ ! -s "$dir/$arch" ]; then
     gzip -dc "$dir/$name" > "$dir/$arch.part"
@@ -167,24 +186,18 @@ fetch_fncli() {
     printf '%s\n' "$sha" > "$dir/$arch.sha"
   fi
   for name in LICENSE THIRD_PARTY_NOTICES.txt; do
-    if [ ! -s "$dir/$name" ]; then
-      curl -fsSL --retry 3 -o "$dir/$name.part" "https://raw.githubusercontent.com/$src/$FNCLI_DOC_REV/$name"
-      mv "$dir/$name.part" "$dir/$name"
-    fi
     sha=$SHA_FNCLI_LICENSE
     [ "$name" = THIRD_PARTY_NOTICES.txt ] && sha=$SHA_FNCLI_NOTICES
+    fetch_file "$dir/$name" "$sha" "https://raw.githubusercontent.com/$src/$FNCLI_DOC_REV/$name"
     verify_sha "$dir/$name" "$sha"
   done
 }
 
 fetch_sdk() {
   local tgz=$DEPS/trimjs-web-app-${SDK_VER}.tgz out=$DEPS/trimjs-${SDK_VER}
-  if [ ! -s "$tgz" ]; then
-    log "downloading ${SDK_PKG}@${SDK_VER}"
-    curl -fsSL --retry 3 -o "$tgz.part" \
-      "https://registry.npmjs.org/${SDK_PKG}/-/${SDK_PKG##*/}-${SDK_VER}.tgz"
-    mv "$tgz.part" "$tgz"
-  fi
+  [ -s "$tgz" ] || log "downloading ${SDK_PKG}@${SDK_VER}"
+  fetch_file "$tgz" "$SHA_TRIMJS" \
+    "https://registry.npmjs.org/${SDK_PKG}/-/${SDK_PKG##*/}-${SDK_VER}.tgz"
   verify_sha "$tgz" "$SHA_TRIMJS"
   if ! cache_stamp_ok "$out" "$SHA_TRIMJS" index.js.sha || [ ! -s "$out/package/dist/index.js" ]; then
     mkdir -p "$out"
@@ -203,13 +216,10 @@ fetch_python() {
   local trimmed=$DEPS/python/trim-${arch}
   local sha=$SHA_PY_X64
   [ "$arch" = aarch64 ] && sha=$SHA_PY_ARM64
-  if [ ! -s "$tarball" ]; then
-    log "downloading python-build-standalone (${arch})"
-    mkdir -p "$DEPS/python"
-    curl -fsSL --retry 3 -o "$tarball.part" \
-      "https://github.com/astral-sh/python-build-standalone/releases/download/${PYSTANDALONE_TAG}/$(basename "$tarball")"
-    mv "$tarball.part" "$tarball"
-  fi
+  mkdir -p "$DEPS/python"
+  [ -s "$tarball" ] || log "downloading python-build-standalone (${arch})"
+  fetch_file "$tarball" "$sha" \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/${PYSTANDALONE_TAG}/$(basename "$tarball")"
   verify_sha "$tarball" "$sha"
   # 缓存需随版本/裁剪脚本/校验和失效；否则升级 Python 或改 trim_python.py 后仍静默用旧运行时。
   local stamp=$trimmed/.trim-stamp
@@ -246,13 +256,20 @@ sys.exit(0 if machine == expected else 1)
 PY
 }
 
-# 源码聚合哈希：target triple + 排序后的 src/**/*.rs、Cargo.toml、Cargo.lock。
+# 源码与编译参数聚合哈希：target triple + RUSTFLAGS/profile 环境变量 + 排序后的 src/**/*.rs、Cargo.toml、Cargo.lock。
 aes_source_hash() {
   local triple=$1
   (
     cd "$ROOT/rust/yuzip-aes"
     printf '%s\n' "$triple"
     if command -v rustc >/dev/null 2>&1; then rustc --version; else printf '%s\n' 'rustc-unavailable'; fi
+    # 编译参数影响产物，纳入 stamp 防同机不同 flags 复用旧库；未设置按空值处理。
+    for name in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_PROFILE \
+      CARGO_PROFILE_RELEASE_OPT_LEVEL CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+      CARGO_PROFILE_RELEASE_DEBUG CARGO_PROFILE_RELEASE_PANIC CARGO_PROFILE_RELEASE_STRIP \
+      CARGO_PROFILE_RELEASE_RUSTFLAGS; do
+      printf '%s=%s\n' "$name" "${!name:-}"
+    done
     find src -type f -name '*.rs' | LC_ALL=C sort | while IFS= read -r f; do
       printf '%s  %s\n' "$(file_sha "$f")" "$f"
     done
@@ -326,6 +343,9 @@ case " $ARCHS " in *" arm "*) SEVENZ_ARM64=$(fetch_sevenz arm64); PY_ARM64=$(fet
 [ -z "$SEVENZ_X64" ] || fetch_fncli x64
 [ -z "$SEVENZ_ARM64" ] || fetch_fncli arm64
 TRIMJS=$(fetch_sdk)
+# SDK 双来源门禁：SHA_TRIMJS 锁的是 tarball，这里比对解压后的 JS 与仓库 vendor 文件是否一致。
+[ "$(file_sha "$TRIMJS")" = "$(file_sha "$ROOT/src/vendor/trimjs.js")" ] \
+  || die "SDK 解压出的 index.js 与 src/vendor/trimjs.js 不一致（SDK ${SDK_VER}）；请同步更新 vendor 文件或锁定 SDK 版本"
 ensure_fnpack
 log "dependencies ready"
 
@@ -343,7 +363,9 @@ AES_LIB_X64="" AES_LIB_ARM64=""
 case " $ARCHS " in *" x86 "*) prepare_aes_lib x86 ;; esac
 case " $ARCHS " in *" arm "*) prepare_aes_lib arm ;; esac
 
-# 打包前校验 app.js 与分片一致，防直接改生成物导致漂移（同 CI）。
+# 打包前校验 manifest/i18n 同步与 app.js 一致性，防直接改生成物导致漂移（同 CI）。
+log "checking manifest/i18n sync"
+"$PY" "$ROOT/tools/check_i18n.py"
 log "checking app.js is in sync with app_modules/"
 "$PY" "$ROOT/tools/build_appjs.py" --check
 

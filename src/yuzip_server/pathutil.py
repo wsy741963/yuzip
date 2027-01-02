@@ -34,6 +34,18 @@ def safe_path(path, must_exist=False):
     # 返回解析后的 realpath，让校验与后续读写针对同一个名称。
     return real
 
+def default_dest_dir(path, uid):
+    """默认解压目标：非卷根取所在目录；卷根优先落到对应用户目录，否则提示手动选择。"""
+    parent = os.path.dirname(os.path.normpath(path))
+    if not _yz_config.VOL_ROOT_RE.match(parent):
+        return parent
+    if _yz_core.valid_uid(uid):
+        user_dir = os.path.join(parent, str(int(uid)))
+        if os.path.isdir(user_dir):
+            return user_dir
+    raise ValueError("无法确定默认解压目录，请手动选择解压目标目录")
+
+
 def recheck_path(path):
     """写入前复核：重新求 realpath，与传入值不一致即拦下 TOCTOU 越界写。"""
     if os.path.realpath(path) != path:

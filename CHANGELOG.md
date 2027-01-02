@@ -2,6 +2,14 @@
 
 版本号遵循语义化版本，只记录每版的主要改动。
 
+## [Unreleased]
+
+- 修复：AES 目录选择、覆盖预览（含路径规范化与默认目标目录）、LZMA 字典上限校验与任务提交超时提示；收紧非独占 socket 下管理员头默认信任；补输出占用释放、嵌套重试并发快照与缓存键校验。
+- 前端：完善任务提交错误分类、进度夹取、轮询清理、连续确认冷却、备份导出与启动错误兜底。
+- 服务端：clientRequestId 幂等去重与 xz 探测 memlimit 限制。
+- 构建：i18n 同步校验抽为 `tools/check_i18n.py`（CI 与 `build.sh` 共用）；新增 `rust-toolchain.toml` 固定 Rust 1.101.0；打包前校验 SDK 解压产物与 `src/vendor/trimjs.js` 一致；原生库缓存 stamp 纳入编译参数；依赖缓存损坏时自动重下一次；CI 增加 Rust clippy（`-D warnings`）与固定 0.23.0 的 cargo-audit 漏洞审计门禁。
+- 测试：CI 接入新增后端回归（`test_priority_backend.py`）与不依赖 7-Zip 的原生 AES 端到端冒烟（`smoke_aes_native.py`），arm64 作业增加 Rust 单测；补充 method 9 与 AES-128/192 常驻测试；CI 期望用例计数收敛到 `tools/test-counts.env` 单一来源。
+
 ## [1.1.7] - 2026-12-22
 
 - 性能：下载联动并发检查、列目录缓存、批量 ACL（按批聚合查询）与落盘合并、设置与密码库缓存、任务分页与实时速度；ZipCrypto 验密只测最小加密成员；Rust 块缓冲与 PBKDF2 HMAC 复用。

@@ -285,8 +285,11 @@ async function vaultBackup(file) {
       const data = await crypto.subtle.encrypt(params,key,utf.encode(JSON.stringify(items)));
       const blob = new Blob([JSON.stringify({format:'YuZip-1',salt:encode(salt),iv:encode(iv),data:encode(data)})]);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob); a.download = 'YuZip-vault.json'; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      const blobUrl = URL.createObjectURL(blob);
+      a.href = blobUrl; a.download = 'YuZip-vault.json';
+      document.body.appendChild(a);
+      try { a.click(); } finally { a.remove(); }
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
       toast('密码库备份已导出', 'success');
     }
   } catch(e) { toast('备份操作失败，请核对密码和文件。' + e.message, 'error'); }

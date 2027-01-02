@@ -64,7 +64,7 @@ fn xor_keystream_ordered(cipher: &Cipher, start_block: u128, data: &mut [u8], to
     let mut blocks = [Block16::default(); BATCH];
     while position < data.len() {
         let remaining = data.len() - position;
-        let block_count = (remaining + 15) / 16;
+        let block_count = remaining.div_ceil(16);
         let take = block_count.min(BATCH);
         for block in blocks[..take].iter_mut() {
             *block = GenericArray::clone_from_slice(&to_bytes(counter));
@@ -178,6 +178,14 @@ pub fn random_bytes(out: &mut [u8]) -> Result<(), Failure> {
     getrandom::fill(out).map_err(|err| Failure::new(CODE_INTERNAL, format!("生成随机数失败: {err}")))
 }
 
+/// 用 volatile 写与编译器栅栏清零自有密钥/密码缓冲；不覆盖 Cipher 内部轮密钥与 HMAC 状态。
+pub fn wipe_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,5 +275,16 @@ mod tests {
         let mut back = be.clone();
         ctr_xor_be(&cipher, &iv, &mut back);
         assert_eq!(back, data);
+    }
+
+    #[test]
+    fn wipe_bytes_clears_owned_buffer_and_keeps_vectors() {
+        let mut secret = vec![0x5au8; 66];
+        wipe_bytes(&mut secret);
+        assert!(secret.iter().all(|&b| b == 0));
+        let mut derived = [0u8; 20];
+        pbkdf2_sha1(b"password", b"salt", 1, &mut derived);
+        wipe_bytes(&mut derived);
+        assert_eq!(derived, [0u8; 20]);
     }
 }

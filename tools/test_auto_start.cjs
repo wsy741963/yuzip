@@ -483,3 +483,362 @@ test('loadDefaults 后触发 archive-fmt onchange 仍刷新格式能力并保存
   assert.deepEqual(saved, [{ defaultFormat: 'zip' }, { defaultLevel: '9' }]);
   assert.equal(ctx.cfg.settings.defaultLevel, '9');
 });
+
+// —— 任务提交超时/断网防重复与 HTTP 业务错误区分 ——
+test('startJob 超时/断网提示先到任务页确认并刷新，HTTP 业务错误保留原提示且不重发 POST', async () => {
+  const app = setupTasks();
+  app.startMonitor = () => {};
+  const toasts = [];
+  app.toast = (msg, type) => toasts.push({ msg, type });
+  let refreshCalls = 0, posts = 0;
+  app.refreshTasks = () => { refreshCalls++; return Promise.resolve([]); };
+
+  app.api = async () => { posts++; throw new Error('请求超时，请稍后重试'); };
+  assert.equal(await app.startJob('/api/extract', { path: '/a.zip' }, '解压'), null);
+  assert.equal(posts, 1);
+  assert.equal(refreshCalls, 1);
+  assert.equal(toasts[0].type, 'warning');
+  assert.match(toasts[0].msg, /任务可能已进入队列/);
+  assert.match(toasts[0].msg, /避免重复创建/);
+
+  // 刷新本身 reject 也不能向外抛未处理 rejection。
+  app.refreshTasks = () => Promise.reject(new Error('refresh failed'));
+  const netErr = new Error('无法连接服务，请检查网络后重试');
+  netErr.networkError = true;
+  app.api = async () => { posts++; throw netErr; };
+  assert.equal(await app.startJob('/api/extract', { path: '/a.zip' }, '解压'), null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(posts, 2);
+  assert.equal(refreshCalls, 1);
+
+  app.api = async () => { posts++; const e = new Error('磁盘空间不足'); e.status = 400; throw e; };
+  assert.equal(await app.startJob('/api/extract', { path: '/a.zip' }, '解压'), null);
+  assert.equal(posts, 3);
+  assert.equal(toasts.at(-1).type, 'error');
+  assert.match(toasts.at(-1).msg, /启动失败: 磁盘空间不足/);
+
+  // 明确 HTTP 504 带 status，按 HTTP 错误处理。
+  app.api = async () => { posts++; const e = new Error('服务响应超时，请稍后重试'); e.status = 504; throw e; };
+  await app.startJob('/api/extract', { path: '/a.zip' }, '解压');
+  assert.equal(toasts.at(-1).type, 'error');
+});
+
+test('startJob 下游 onSubmitted 抛 TypeError/AbortError 不误判已入队，Safari Load failed 按结果未知处理', async () => {
+  const app = setupTasks();
+  app.startMonitor = () => {};
+  const toasts = [];
+  app.toast = (msg, type) => toasts.push({ msg, type });
+  let refreshCalls = 0;
+  app.refreshTasks = () => { refreshCalls++; return Promise.resolve([]); };
+
+  app.api = async () => ({ id: 'job-ok' });
+  assert.equal(await app.startJob('/api/extract', { path: '/a.zip' }, '解压', () => {
+    throw new TypeError('onSubmitted is not a function');
+  }), null);
+  assert.equal(toasts.at(-1).type, 'error');
+  assert.match(toasts.at(-1).msg, /启动失败: onSubmitted is not a function/);
+  assert.equal(refreshCalls, 0);
+
+  const abort = new Error('The operation was aborted');
+  abort.name = 'AbortError';
+  assert.equal(await app.startJob('/api/extract', { path: '/a.zip' }, '解压', () => { throw abort; }), null);
+  assert.equal(toasts.at(-1).type, 'error');
+  assert.equal(refreshCalls, 0);
+
+  app.api = async () => { throw new TypeError('Load failed'); };
+  assert.equal(await app.startJob('/api/extract', { path: '/a.zip' }, '解压'), null);
+  assert.equal(toasts.at(-1).type, 'warning');
+  assert.match(toasts.at(-1).msg, /任务可能已进入队列/);
+  assert.equal(refreshCalls, 1);
+});
+
+test('进度条 width 与 aria-valuenow 共用 0-100 夹取值', () => {
+  const app = setupTasks();
+  const created = [];
+  app.document.createElement = () => {
+    const el = { style: {}, dataset: {}, attrs: {}, className: '',
+      classList: { contains: () => false, toggle() {} },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      append() {}, appendChild() {}, querySelector: () => null };
+    created.push(el);
+    return el;
+  };
+  app.makeTaskAction = () => ({ style: {}, dataset: {}, classList: { contains: () => false }, setAttribute() {}, appendChild() {} });
+  for (const [raw, expected] of [[180, '100'], [-5, '0'], [37.4, '37'], [undefined, '0']]) {
+    created.length = 0;
+    app.taskRow({ id: 'r1', kind: 'extract', done: true, progress: raw }, false);
+    const bar = created.find(el => el.className === 'progress task-bar');
+    const fill = created.find(el => el.className.startsWith('task-fill'));
+    assert.equal(fill.style.width, expected + '%');
+    assert.equal(bar.attrs['aria-valuenow'], expected);
+  }
+
+  const fill = { style: {}, className: '' };
+  const bar = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); } };
+  const fakeRow = { className: '', classList: { contains: () => false },
+    querySelector(sel) {
+      if (sel === '.task-fill') return fill;
+      if (sel === '.progress') return bar;
+      return null;
+    } };
+  for (const [raw, expected] of [[180, '100'], [-5, '0'], [37.4, '37']]) {
+    app.updateTaskRow(fakeRow, { id: 'r1', kind: 'extract', progress: raw });
+    assert.equal(fill.style.width, expected + '%');
+    assert.equal(bar.attrs['aria-valuenow'], expected);
+  }
+});
+
+// —— 下载联动轮询切页清理与恢复 ——
+test('离开任务页清理下载轮询定时器，非任务页不请求，切回后恢复调度', async () => {
+  const app = setupTasks();
+  app.setTimeout = setTimeout;
+  app.clearTimeout = clearTimeout;
+  app.activeTab = 'tasks';
+  let requested = 0;
+  app.api = async () => { requested++; return { unchanged: true }; };
+  vm.runInContext(`
+    downloadStatus = { connected: true, checkInterval: 3, serverNow: 100, nextCheck: 103,
+      rules: [{ id: 'r', enabled: true }] };
+  `, app);
+  app.activeTab = 'settings';
+  await app.pollDownloadStatus();
+  assert.equal(requested, 0);
+
+  app.activeTab = 'tasks';
+  vm.runInContext('scheduleDownloadPoll()', app);
+  assert.notEqual(vm.runInContext('downloadPollTimer', app), null);
+  app.clearDownloadPoll();
+  assert.equal(vm.runInContext('downloadPollTimer', app), null);
+
+  const cleared = [], scheduled = [];
+  const ctx = vm.createContext({
+    URLSearchParams, location: { search: '' }, console,
+    window: { addEventListener() {}, matchMedia: () => ({ matches: true }) },
+    document: { querySelectorAll: () => [], addEventListener() {}, body: { scrollTo() {} },
+      documentElement: { dataset: {} } },
+    $: () => null, cfg: { settings: {} }, activeTab: 'tasks',
+    clearAutoStartPending() {}, maskVaultPasswords() {}, loadVault() {}, loadAuthorizations() {},
+    startMonitor() {}, loadRecoveries() {}, refreshDownloads() { scheduled.push('refresh'); },
+    clearDownloadPoll() { cleared.push(1); },
+    scheduleDownloadPoll() { scheduled.push('poll'); },
+  });
+  const tabsFile = path.join(__dirname, '../src/app_modules/02-tabs-status.js');
+  vm.runInContext(fs.readFileSync(tabsFile, 'utf8'), ctx, { filename: tabsFile });
+  ctx.showTab('tasks'); // 模块内 activeTab 初值为 extract，先切到 tasks
+  scheduled.length = 0;
+  ctx.showTab('extract');
+  assert.equal(cleared.length, 1);
+  ctx.showTab('tasks');
+  assert.deepEqual(scheduled, ['refresh', 'poll']);
+  ctx.showTab('settings');
+  assert.equal(cleared.length, 2);
+});
+
+// —— 连续确认弹窗冷却 ——
+test('createCallbackQueue 关闭后 250ms 内不弹出下一条，冷却后正常单击/键盘确认', () => {
+  const timers = [];
+  let now = 1000;
+  const ctx = vm.createContext({
+    setTimeout: (fn, ms) => { timers.push({ fn, at: now + ms }); return timers.length; },
+    clearTimeout() {},
+    Date: { now: () => now },
+    document: { addEventListener() {} },
+    $: () => ({ addEventListener() {} }),
+    navigator: {},
+  });
+  const file = path.join(__dirname, '../src/app_modules/03-modal.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
+  const seen = [];
+  const queue = ctx.createCallbackQueue(item => seen.push(item));
+  queue.push('a');
+  queue.push('b');
+  assert.deepEqual(seen, ['a']);
+  queue.finish(); // 双击第一击关闭 a
+  assert.deepEqual(seen, ['a'], '冷却内不能立刻投递 b');
+  now += 120;    // 双击第二击时刻（<250ms）
+  for (const t of timers.filter(t => t.at <= now)) t.fn();
+  assert.deepEqual(seen, ['a'], '双击第二击到达时 b 仍未弹出');
+  now = 1250;
+  for (const t of timers.splice(0).filter(t => t.at <= now)) t.fn();
+  assert.deepEqual(seen, ['a', 'b']);
+
+  // 正常间隔后的操作在冷却已过时立即投递。
+  now = 2000;
+  queue.push('c');
+  queue.finish(); // 结束 b，为排队的 c 排定 2250 冷却结束定时器
+  now = 2260;
+  for (const t of timers.splice(0).filter(t => t.at <= now)) t.fn();
+  queue.finish(); // 结束 c（当前无排队项）
+  now = 2600;
+  queue.push('d'); // 空闲且冷却已过，立即同步投递
+  assert.deepEqual(seen, ['a', 'b', 'c', 'd']);
+});
+
+// —— 密码库导出链接生命周期 ——
+test('密码库导出将临时 a 挂到 body、点击后移除并回收原 Blob URL', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/app_modules/05-vault.js'), 'utf8');
+  const start = src.indexOf("const a = document.createElement('a');");
+  const end = src.indexOf("toast('密码库备份已导出', 'success');");
+  assert.ok(start > 0 && end > start);
+  const snippet = src.slice(start, end);
+  const order = [];
+  let removed = false, revoked = null, delay = null, appended = false;
+  const a = {
+    click() { order.push('click'); assert.equal(removed, false); assert.equal(appended, true); },
+    remove() { removed = true; order.push('remove'); },
+  };
+  vm.runInNewContext(snippet, {
+    document: {
+      createElement: tag => (assert.equal(tag, 'a'), a),
+      body: { appendChild(el) { assert.equal(el, a); appended = true; order.push('append'); } },
+    },
+    URL: { createObjectURL: () => 'blob:mock-1', revokeObjectURL: u => { revoked = u; } },
+    setTimeout(fn, ms) { delay = ms; fn(); },
+    blob: {},
+  });
+  assert.deepEqual(order, ['append', 'click', 'remove']);
+  assert.equal(removed, true);
+  assert.equal(revoked, 'blob:mock-1');
+  assert.equal(delay, 30000);
+});
+
+// —— 启动兜底标记时序 ——
+test('13-init 成功/配置错误路径清理 data-starting，未预期异常留给 startupFailed 兜底', async () => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/app_modules/13-init.js'), 'utf8');
+  const tail = src.slice(src.indexOf('const startupConfigRequest ='));
+
+  async function runCase(impl, simulateWindow) {
+    const dataset = { starting: 'frame' };
+    const timers = [];
+    let startupFailedCalls = 0;
+    const startupPromise = Promise.resolve({ marker: 'startup-config' });
+    const ctx = {
+      window: { startupConfig: startupPromise },
+      document: { documentElement: { dataset } },
+      initializeAccount: (arg) => { ctx.receivedArg = arg; return impl(arg); },
+      setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
+    };
+    vm.runInNewContext(tail, ctx);
+    assert.equal(dataset.starting, 'frame', '同步阶段不应提前删除 data-starting');
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    if (simulateWindow) {
+      for (const t of timers.filter(t => t.ms === 0)) {
+        try { t.fn(); } catch (err) {
+          // 模拟 index.html startupFailed：仅在 data-starting 仍存在时清理。
+          if (dataset.starting !== undefined) { startupFailedCalls++; delete dataset.starting; }
+        }
+      }
+      for (const t of timers.filter(t => t.ms !== 0)) t.fn();
+    }
+    assert.equal(ctx.receivedArg, startupPromise,
+      'initializeAccount 必须收到原 startupConfig Promise 引用，不能因 delete window.startupConfig 收到 undefined');
+    return { dataset, startupFailedCalls, received: ctx.receivedArg };
+  }
+
+  const okRes = await runCase(() => Promise.resolve(), false);
+  assert.equal('starting' in okRes.dataset, false);
+
+  const cfgErr = await runCase(() => Promise.resolve(), false);
+  assert.equal('starting' in cfgErr.dataset, false);
+  assert.equal(cfgErr.startupFailedCalls, 0);
+
+  const pending = await runCase(() => new Promise(() => {}), false);
+  assert.equal(pending.dataset.starting, 'frame', '初始化未完成时标记保留');
+
+  const badRes = await runCase(() => Promise.reject(new Error('initFromUrl boom')), true);
+  assert.equal(badRes.startupFailedCalls, 1);
+  assert.equal('starting' in badRes.dataset, false);
+});
+
+// —— 提交幂等键：超时/断网重试复用，成功/明确错误/密码重试换新 ——
+test('startJob 超时/断网重试复用 clientRequestId，成功与明确 HTTP 错误后换新 id', async () => {
+  const app = setupTasks();
+  app.startMonitor = () => {};
+  app.toast = () => {};
+  app.refreshTasks = () => Promise.resolve([]);
+  const sent = [];
+  app.api = async (url, method, body) => {
+    sent.push({url, method, body: {...body}});
+    throw new Error('请求超时，请稍后重试');
+  };
+  await app.startJob('/api/extract', { path: '/vol1/a.zip' }, '解压');
+  await app.startJob('/api/extract', { path: '/vol1/a.zip' }, '解压');
+  assert.equal(sent.length, 2);
+  assert.match(sent[0].body.clientRequestId, /^[A-Za-z0-9_-]{8,80}$/);
+  assert.equal(sent[1].body.clientRequestId, sent[0].body.clientRequestId);
+  // 不同 payload 不复用
+  await app.startJob('/api/extract', { path: '/vol1/b.zip' }, '解压');
+  assert.notEqual(sent[2].body.clientRequestId, sent[0].body.clientRequestId);
+  // 成功后清理：同 payload 再次提交换新 id
+  app.api = async (url, method, body) => { sent.push({url, method, body: {...body}}); return { id: 'job-1' }; };
+  await app.startJob('/api/extract', { path: '/vol1/a.zip' }, '解压');
+  await app.startJob('/api/extract', { path: '/vol1/a.zip' }, '解压');
+  assert.notEqual(sent[4].body.clientRequestId, sent[3].body.clientRequestId);
+  // 明确 HTTP 错误清理 pending
+  app.api = async (url, method, body) => {
+    sent.push({url, method, body: {...body}});
+    const e = new Error('参数错误');
+    e.status = 400;
+    throw e;
+  };
+  await app.startJob('/api/extract', { path: '/vol1/c.zip' }, '解压');
+  await app.startJob('/api/extract', { path: '/vol1/c.zip' }, '解压');
+  assert.notEqual(sent[6].body.clientRequestId, sent[5].body.clientRequestId);
+  // 密码重试不复用旧 id，且不把密码写入提示
+  let asked;
+  app.askPassword = (message, ok) => { asked = ok; };
+  app.passwordModeForEndpoint = () => 'extract';
+  app.withPassword = (payload, pwd, enc) => ({...payload, password: pwd, passwordEncoding: enc});
+  app.api = async (url, method, body) => {
+    sent.push({url, method, body: {...body}});
+    if (body.password !== 'pw') { const e = new Error('需要密码'); e.needPassword = true; throw e; }
+    return { id: 'job-pw' };
+  };
+  await app.startJob('/api/extract', { path: '/vol1/d.zip', password: '' }, '解压');
+  const firstPwdId = sent.at(-1).body.clientRequestId;
+  asked('pw', 'utf-8');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.notEqual(sent.at(-1).body.clientRequestId, firstPwdId);
+  assert.equal(sent.at(-1).body.password, 'pw');
+});
+
+test('批量解压超时/断网复用 clientRequestId，成功后清理，明确 HTTP 错误保留原提示', async () => {
+  const paths = ['/vol1/a.zip', '/vol1/b.zip'];
+  const ctx = setupBatch(paths);
+  for (const mod of ['10-downloads', '10-tasks']) {
+    const file = path.join(__dirname, '../src/app_modules', mod + '.js');
+    vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
+  }
+  ctx.startMonitor = () => {};
+  ctx.refreshTasks = () => Promise.resolve([]);
+  const submitted = [];
+  let mode = 'timeout';
+  ctx.api = async (url, method, data) => {
+    if (url === '/api/batch-precheck') return { needPassword: false, wrongPassword: [], splitVolumes: [] };
+    assert.equal(url, '/api/batch-extract');
+    submitted.push({...data});
+    if (mode === 'timeout') throw new Error('请求超时，请稍后重试');
+    if (mode === 'http') { const e = new Error('磁盘空间不足'); e.status = 400; throw e; }
+    return { ids: ['batch-1', 'batch-2'], count: 2 };
+  };
+  await ctx.onBatchExtract();
+  await ctx.onBatchExtract();
+  assert.equal(submitted.length, 2);
+  assert.match(submitted[0].clientRequestId, /^[A-Za-z0-9_-]{8,80}$/);
+  assert.equal(submitted[1].clientRequestId, submitted[0].clientRequestId);
+  assert.equal(ctx.toasts.at(-1).type, 'warning');
+  mode = 'ok';
+  await ctx.onBatchExtract();
+  assert.equal(submitted.length, 3);
+  assert.equal(submitted[2].clientRequestId, submitted[0].clientRequestId);
+  await ctx.onBatchExtract();
+  assert.notEqual(submitted[3].clientRequestId, submitted[2].clientRequestId);
+  mode = 'http';
+  await ctx.onBatchExtract();
+  assert.match(ctx.alerts.at(-1)[1], /磁盘空间不足/);
+  assert.equal(ctx.alerts.at(-1)[0], '批量解压提交失败');
+  mode = 'ok';
+  await ctx.onBatchExtract();
+  assert.notEqual(submitted[5].clientRequestId, submitted[4].clientRequestId);
+});
